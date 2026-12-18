@@ -236,6 +236,30 @@ export class Symbol implements ProgramLifetime {
     if (node !== undefined || group !== undefined) this.rareFieldsOrNew().valueDeclaration = node;
   }
 
+  /** Copies instantiated checkFlags, declaration, valueDeclaration, and parent from `source` to a fresh symbol. */
+  initInstantiatedFrom(source: Symbol): void {
+    this.bits =
+      CheckFlags.Instantiated |
+      (source.bits &
+        (CheckFlags.Readonly |
+          CheckFlags.Late |
+          CheckFlags.OptionalParameter |
+          CheckFlags.RestParameter |
+          SymbolBits.ValueDeclarationIsFirst));
+    this.declaration = source.declaration;
+    this.parent = source.parent;
+    const srcRare = source.rareFields;
+    if (srcRare !== undefined) {
+      const more = srcRare.declarations;
+      const valDecl = srcRare.valueDeclaration;
+      if (more !== undefined || valDecl !== undefined) {
+        const dstRare = this.rareFieldsOrNew();
+        if (more !== undefined) dstRare.declarations = more;
+        if (valDecl !== undefined) dstRare.valueDeclaration = valDecl;
+      }
+    }
+  }
+
   /** Copies `declaration`, `valueDeclaration`, and `moreDeclarations` from `source` to a fresh symbol. */
   copyDeclarationsFrom(source: Symbol): void {
     this.declaration = source.declaration;

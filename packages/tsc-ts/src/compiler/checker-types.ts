@@ -2299,36 +2299,84 @@ export function getMappedType(t: Type, mapper: TypeMapper): Type {
   return getMappedTypeSlow(k, mapper, mk);
 }
 
+/** Devirtualized equivalent of `mapper.mapsThisOnly()`. */
+export function mapperMapsThisOnly(mapper: TypeMapper): boolean {
+  const mk = mapper.mapperKind | 0;
+  if (mk === TypeMapperKind.Simple) return isThisTypeParameter((mapper as SimpleTypeMapper).source);
+  if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ThisArgument || mk === TypeMapperKind.IndexedArray) {
+    const sources = (mapper as ArrayTypeMapper).sources;
+    return sources.length === 1 && isThisTypeParameter(sources[0]!);
+  }
+  if (mk === TypeMapperKind.ArrayToSingle) {
+    const sources = (mapper as ArrayToSingleTypeMapper).sources;
+    return sources.length === 1 && isThisTypeParameter(sources[0]!);
+  }
+  return false;
+}
+
 function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
   mk = mk | 0;
-  if (mk === TypeMapperKind.Simple) {
-    const sm = mapper as SimpleTypeMapper;
-    return k === sm.source ? sm.target : k;
+  for (;;) {
+    if (mk === TypeMapperKind.Merged) {
+      const mm = mapper as MergedTypeMapper;
+      const m1 = mm.m1;
+      const mk1 = m1.mapperKind | 0;
+      if (mk1 === TypeMapperKind.Simple) {
+        const sm = m1 as SimpleTypeMapper;
+        if (k === sm.source) k = sm.target;
+      } else if (mk1 === TypeMapperKind.Array) {
+        const am = m1 as ArrayTypeMapper;
+        const sources = am.sources;
+        const len = sources.length;
+        for (let i = 0; i < len; i = (i + 1) | 0) {
+          if (k === sources[i]) {
+            k = am.targets[i]!;
+            break;
+          }
+        }
+      } else {
+        k = getMappedTypeSlow(k, m1, mk1);
+      }
+      mapper = mm.m2;
+      mk = mapper.mapperKind | 0;
+      continue;
+    }
+    if (mk === TypeMapperKind.Simple) {
+      const sm = mapper as SimpleTypeMapper;
+      return k === sm.source ? sm.target : k;
+    }
+    if (mk === TypeMapperKind.Array) {
+      const am = mapper as ArrayTypeMapper;
+      const sources = am.sources;
+      const len = sources.length;
+      for (let i = 0; i < len; i = (i + 1) | 0) if (k === sources[i]) return am.targets[i]!;
+      return k;
+    }
+    if (mk === TypeMapperKind.ThisArgument) {
+      const tm = mapper as ThisArgumentTypeMapper;
+      const sources = tm.sources;
+      const last = (sources.length - 1) | 0;
+      for (let i = 0; i < last; i = (i + 1) | 0) if (k === sources[i]) return tm.targets[i]!;
+      return k === sources[last] ? tm.thisTarget : k;
+    }
+    if (mk === TypeMapperKind.ArrayToSingle) {
+      const am = mapper as ArrayToSingleTypeMapper;
+      const sources = am.sources;
+      const len = sources.length;
+      for (let i = 0; i < len; i = (i + 1) | 0) if (k === sources[i]) return am.target;
+      return k;
+    }
+    if (mk === TypeMapperKind.IndexedArray) {
+      const im = mapper as IndexedArrayTypeMapper;
+      const index = im.index;
+      if (index !== undefined && im.indexedLength === im.sources.length) {
+        const idx = index.get(k);
+        return idx !== undefined ? im.targets[idx]! : k;
+      }
+      return im.map(k);
+    }
+    return mapper.map(k);
   }
-  if (mk === TypeMapperKind.Array) {
-    const am = mapper as ArrayTypeMapper;
-    const sources = am.sources;
-    const targets = am.targets;
-    for (let i = 0; i < sources.length; i++) if (k === sources[i]) return targets[i]!;
-    return k;
-  }
-  if (mk === TypeMapperKind.ThisArgument) {
-    const tm = mapper as ThisArgumentTypeMapper;
-    const sources = tm.sources;
-    const last = sources.length - 1;
-    for (let i = 0; i < last; i++) if (k === sources[i]) return tm.targets[i]!;
-    return k === sources[last] ? tm.thisTarget : k;
-  }
-  if (mk === TypeMapperKind.Merged) {
-    const mm = mapper as MergedTypeMapper;
-    const m1 = mm.m1;
-    const m2 = mm.m2;
-    const mid = getMappedTypeSlow(k, m1, m1.mapperKind | 0);
-    return getMappedTypeSlow(mid, m2, m2.mapperKind | 0);
-  }
-  if (mk === TypeMapperKind.ArrayToSingle) return (mapper as ArrayToSingleTypeMapper).map(k);
-  if (mk === TypeMapperKind.IndexedArray) return (mapper as IndexedArrayTypeMapper).map(k);
-  return mapper.map(k);
 }
 
 /** `keyof T`. */

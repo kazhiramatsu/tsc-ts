@@ -56,6 +56,7 @@ import {
   typeListHash2,
   getMappedType,
   getNonDistributedTypeParameter,
+  mapperMapsThisOnly,
 } from './checker-types.js';
 import { isFastMode } from './fast-mode.js';
 import {
@@ -1419,7 +1420,7 @@ export function instantiateSymbol(c: Checker, symbol: Symbol, mapper: TypeMapper
  * is resolved yet, so lazily instantiated members record it when tsgo would instantiate them.
  */
 export function keepsSymbolUnderInstantiation(c: Checker, symbol: Symbol, mapper: TypeMapper): boolean {
-  if (mapper.mapsThisOnly() && isThisless(symbol)) {
+  if (mapperMapsThisOnly(mapper) && isThisless(symbol)) {
     getSymbolId(symbol);
     return true;
   }
@@ -1440,7 +1441,9 @@ export function keepsSymbolTypeUnderInstantiation(c: Checker, symbol: Symbol): b
     }
     return false;
   }
-  const type = c.symbolTypes.get(getSymbolId(symbol));
+  const sid = symbol.id | 0;
+  if (sid === 0) return false;
+  const type = c.symbolTypes.get(sid);
   if (type !== undefined && !couldContainTypeVariables(c, type)) {
     if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return true;
     const writeType = c.existingSymbolLinks(symbol)?.writeType;
@@ -1464,7 +1467,9 @@ export function settledKeepsSymbolType(c: Checker, symbol: Symbol): number {
     if (writeType === undefined) return 0;
     return couldContainTypeVariables(c, writeType) ? -1 : 1;
   }
-  const type = c.symbolTypes.get(getSymbolId(symbol));
+  const sid = symbol.id | 0;
+  if (sid === 0) return 0;
+  const type = c.symbolTypes.get(sid);
   if (type === undefined) return 0;
   if (couldContainTypeVariables(c, type)) return -1;
   if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return 1;
@@ -1485,15 +1490,13 @@ export function newInstantiatedSymbol(c: Checker, symbol: Symbol, mapper: TypeMa
     mapper = combineTypeMappers(c, c.symbolMappers.get(symbolId), mapper);
   }
   const result = c.newInstantiatedSymbol(symbol.flags, symbol.name, symbol, mapper);
-  result.checkFlags =
-    CheckFlags.Instantiated |
-    (symbol.checkFlags &
-      (CheckFlags.Readonly | CheckFlags.Late | CheckFlags.OptionalParameter | CheckFlags.RestParameter));
-  result.copyDeclarationsFrom(symbol);
-  result.parent = symbol.parent;
+  result.initInstantiatedFrom(symbol);
   if (c.symbolNameTypes.size !== 0) {
-    const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
-    if (nameType !== undefined) c.symbolNameTypes.set(getSymbolId(result), nameType);
+    const sid = symbol.id | 0;
+    if (sid !== 0) {
+      const nameType = c.symbolNameTypes.get(sid);
+      if (nameType !== undefined) c.symbolNameTypes.set(getSymbolId(result), nameType);
+    }
   }
   return result;
 }

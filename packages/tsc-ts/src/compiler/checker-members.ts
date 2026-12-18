@@ -48,6 +48,7 @@ import {
   LiteralType,
   PendingMembers,
   getMappedType,
+  mapperMapsThisOnly,
 } from './checker-types.js';
 import {
   UnionReduction,
@@ -1050,7 +1051,7 @@ function pendingInstantiatedTable(
   const members = plan.members;
   const named = plan.named;
   const count = members.length;
-  const thisOnly = mapper.mapsThisOnly();
+  const thisOnly = mapperMapsThisOnly(mapper);
   let states = thisOnly ? plan.thisOnlyStates : plan.normalStates;
   const pendingList = thisOnly ? plan.thisOnlyPending : plan.normalPending;
   if (states === undefined) {

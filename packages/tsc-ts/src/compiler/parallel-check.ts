@@ -924,10 +924,13 @@ function checkStructure(checked: CheckedProgram, order: number[] = checkedFiles(
   return new CheckStructure(order, libraries, edges);
 }
 
-function costOrder(checked: CheckedProgram): CheckCosts {
-  const structure = checkStructure(checked);
-  const order = structure.order;
-  const costs = checkCosts(checked, structure);
+function costOrder(
+  checked: CheckedProgram,
+  structure: CheckStructure = checkStructure(checked),
+  closureBudget = maxLibraryClosureEntries,
+): CheckCosts {
+  const order = structure.order.slice();
+  const costs = checkCosts(checked, structure, closureBudget, order);
   const cost = costs.cost;
   order.sort((a, b) => cost[b]! - cost[a]! || a - b);
   return costs;
@@ -956,10 +959,10 @@ function checkCosts(
   checked: CheckedProgram,
   structure: CheckStructure,
   closureBudget = maxLibraryClosureEntries,
+  order: number[] = structure.order,
 ): CheckCosts {
   const program = checked.program;
   const files = program.getSourceFiles();
-  const order = structure.order;
   const librariesOf = structure.libraries;
   const cost: number[] = [];
   const libraryReachCost: number[] = [];
@@ -969,12 +972,14 @@ function checkCosts(
   }
   const length = textLengths(program);
   for (const i of order) cost[i] = length[i]!;
-  const checkedFile: boolean[] = [];
-  for (let i = 0; i < files.length; i++) checkedFile.push(false);
-  for (const i of order) checkedFile[i] = true;
+  const checkedFile = new Uint8Array(files.length);
+  for (const i of order) checkedFile[i] = 1;
   // Libraries: unchecked modules that are not default libraries (globals every checker has).
-  const isLibrary = (i: number): boolean =>
-    !checkedFile[i]! && !program.isSourceFileDefaultLibrary(files[i]!.path) && isExternalModuleFile(files[i]!);
+  const isLib = new Uint8Array(files.length);
+  for (let i = 0; i < files.length; i++) {
+    if (checkedFile[i] === 0 && isExternalModuleFile(files[i]!) && !program.isSourceFileDefaultLibrary(files[i]!.path))
+      isLib[i] = 1;
+  }
   // The files each file imports: those it added to the program (`ProcessedFiles.addedFiles`).
   const edges = structure.imports;
   const importers = new Map<number, number>();
@@ -983,7 +988,7 @@ function checkCosts(
   const reach = new Map<number, number>();
   const libraryReach = new Map<number, Int32Array>();
   let closureEntries = 0;
-  let closureExceeded = false;
+  let closureExceeded = closureBudget <= 0;
   const reachOf = (root: number): number => {
     let total = reach.get(root);
     if (total !== undefined) return total;
@@ -994,7 +999,7 @@ function checkCosts(
       const k = stack.pop()!;
       total += length[k]!;
       for (const t of edges[k]!)
-        if (!seen.has(t) && isLibrary(t)) {
+        if (!seen.has(t) && isLib[t] !== 0) {
           seen.add(t);
           stack.push(t);
         }
@@ -3168,15 +3173,6 @@ export function startParallelCheck(
   const checkedOrder = checkedFiles(checked);
   let structure: CheckStructure | undefined = undefined;
   const structureOf = (): CheckStructure => (structure ??= checkStructure(checked, checkedOrder));
-  let costs: CheckCosts | undefined = undefined;
-  const costOf = (): CheckCosts => (costs ??= costOrder(checked));
-  // Checking and emitting take files from the shared queue (`planSchedule`): the costliest files first, groups of
-  // files that share costly declarations as a whole, then a range of neighboring files of its own, then the end of
-  // other checkers' ranges where that makes them finish earlier, so an idle checker takes the last heavy files of
-  // the slowest one. Checking's output does not depend on that order: diagnostics are a function of the program,
-  // except the ones an instantiation limit reports, which depend on what the checker resolved before (`finish`
-  // checks the program again on the fixed ranges when one is reported), and the declarations checkers share are
-  // resolved before checking starts. `TSC_TS_CHECK_DYNAMIC=0` keeps each checker's fixed range instead.
   const fast = isFastMode();
   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
   // In `--fast` mode: use directory-subtree locality + helped ranges (`planLocalityStaticSchedule`)
@@ -3185,6 +3181,9 @@ export function startParallelCheck(
   const localityEnv = process.env.TSC_TS_FAST_LOCALITY;
   const useFastLocality =
     fast && checking && !fixedRanges && localityEnv !== '0' && (localityEnv === '1' || checkedOrder.length >= 100);
+  let costs: CheckCosts | undefined = undefined;
+  const costOf = (): CheckCosts =>
+    (costs ??= costOrder(checked, structureOf(), useFastLocality ? 0 : maxLibraryClosureEntries));
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality

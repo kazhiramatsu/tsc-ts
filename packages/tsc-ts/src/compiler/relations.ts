@@ -5411,6 +5411,7 @@ function isDeeplyNestedInRange(
   start: number,
   end: number,
   maxDepth: number,
+  allKnown = false,
 ): boolean {
   const s0 = start | 0;
   const e0 = end | 0;
@@ -5419,14 +5420,41 @@ function isDeeplyNestedInRange(
   if ((target.flags & TypeFlags.Intersection) !== 0) {
     if (isEntry) identities[e0 - 1] = -1;
     const types = typesOf(target);
-    for (let i = 0; i < types.length; i = (i + 1) | 0)
-      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, s0, e0, md)) return true;
+    for (let i = 0; i < types.length; i = (i + 1) | 0) {
+      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, s0, e0, md, allKnown || i > 0)) return true;
+    }
     return false;
   }
   const identity = getRecursionIdentityFromTarget(target) | 0;
   if (isEntry) identities[e0 - 1] = identity;
   let count = 0;
   let lastTypeId = 0;
+  if (allKnown) {
+    for (let i = s0; i < e0; i = (i + 1) | 0) {
+      if (((count + (e0 - i)) | 0) < md) return false;
+      const known = identities[i]! | 0;
+      if (known >= 0) {
+        if (known !== identity) continue;
+        const sid = stack[i]!.id | 0;
+        if (sid >= lastTypeId) {
+          count = (count + 1) | 0;
+          if (count >= md) return true;
+        }
+        lastTypeId = sid;
+      } else {
+        const s = stack[i]!;
+        if (hasMatchingRecursionIdentity(c, s, identity)) {
+          const sid = s.id | 0;
+          if (sid >= lastTypeId) {
+            count = (count + 1) | 0;
+            if (count >= md) return true;
+          }
+          lastTypeId = sid;
+        }
+      }
+    }
+    return false;
+  }
   for (let i = s0; i < e0; i = (i + 1) | 0) {
     let known = identities[i]! | 0;
     if (known === 0) {
@@ -5435,7 +5463,7 @@ function isDeeplyNestedInRange(
       known =
         (sourceTarget.flags & TypeFlags.Intersection) !== 0 ? -1 : getRecursionIdentityFromTarget(sourceTarget) | 0;
       identities[i] = known;
-      if (known >= 0 ? known === identity : hasMatchingRecursionIdentity(c, s, identity)) {
+      if (known >= 0 ? known === identity : hasMatchingRecursionIdentityTarget(c, sourceTarget, identity)) {
         const sid = s.id | 0;
         if (sid >= lastTypeId) {
           count = (count + 1) | 0;
@@ -5447,8 +5475,7 @@ function isDeeplyNestedInRange(
     }
     if (known >= 0) {
       if (known !== identity) continue;
-      const s = stack[i]!;
-      const sid = s.id | 0;
+      const sid = stack[i]!.id | 0;
       if (sid >= lastTypeId) {
         count = (count + 1) | 0;
         if (count >= md) return true;
@@ -5509,8 +5536,7 @@ function getRecursionIdentityTarget(c: Checker, t: Type): Type {
   }
 }
 
-function hasMatchingRecursionIdentity(c: Checker, t: Type, identity: RecursionId): boolean {
-  const target = getRecursionIdentityTarget(c, t);
+function hasMatchingRecursionIdentityTarget(c: Checker, target: Type, identity: RecursionId): boolean {
   if ((target.flags & TypeFlags.Intersection) !== 0) {
     const types = typesOf(target);
     for (let i = 0; i < types.length; i++)
@@ -5518,6 +5544,10 @@ function hasMatchingRecursionIdentity(c: Checker, t: Type, identity: RecursionId
     return false;
   }
   return getRecursionIdentityFromTarget(target) === identity;
+}
+
+function hasMatchingRecursionIdentity(c: Checker, t: Type, identity: RecursionId): boolean {
+  return hasMatchingRecursionIdentityTarget(c, getRecursionIdentityTarget(c, t), identity);
 }
 
 /** An identity shared by instantiations of a type, so infinitely expanding instantiations can be detected. */
