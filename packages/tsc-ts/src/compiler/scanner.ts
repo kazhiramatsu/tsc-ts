@@ -3454,8 +3454,8 @@ function collectCommentRanges(text: string, pos: number, trailing: boolean): Com
 
 /** Start positions of each line, split at CR, LF, CRLF, LS and PS. */
 export function computeLineStarts(text: string): number[] {
-  // Most texts break lines at LF only, which a search finds fastest.
-  if (text.indexOf('\r') < 0 && text.indexOf('\u2028') < 0 && text.indexOf('\u2029') < 0) {
+  // Most texts break lines at LF only, or at CRLF, whose lines start after the LF as well: a search finds those fastest.
+  if (text.indexOf('\u2028') < 0 && text.indexOf('\u2029') < 0 && everyCarriageReturnBeforeLineFeed(text)) {
     const starts = [0];
     for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
     return starts;
@@ -3480,6 +3480,14 @@ export function computeLineStarts(text: string): number[] {
   }
   result.push(lineStart);
   return result;
+}
+
+/** Whether every CR of `text` is the first half of a CRLF. */
+function everyCarriageReturnBeforeLineFeed(text: string): boolean {
+  for (let i = text.indexOf('\r'); i >= 0; i = text.indexOf('\r', i + 1)) {
+    if (text.charCodeAt(i + 1) !== CharacterCodes.lineFeed) return false;
+  }
+  return true;
 }
 
 /** The zero-based line containing `pos`. */
