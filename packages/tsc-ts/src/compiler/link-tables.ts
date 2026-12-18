@@ -106,6 +106,8 @@ export class ClusteredLinkTable<T> {
   private readonly pages = new Map<number, (T | undefined)[]>();
   private lastIndex = -1;
   private lastPage: (T | undefined)[] | undefined = undefined;
+  private prevIndex = -1;
+  private prevPage: (T | undefined)[] | undefined = undefined;
 
   get(id: number): T | undefined {
     const page = this.pageOf(id >> LinkPaging.Bits);
@@ -126,8 +128,12 @@ export class ClusteredLinkTable<T> {
 
   private pageOf(index: number): (T | undefined)[] | undefined {
     if (index !== this.lastIndex) {
+      // the two pages of the last lookups: an emit's lookups alternate between the file's ids and the synthesized ones
+      const page = index === this.prevIndex ? this.prevPage : this.pages.get(index);
+      this.prevIndex = this.lastIndex;
+      this.prevPage = this.lastPage;
       this.lastIndex = index;
-      this.lastPage = this.pages.get(index);
+      this.lastPage = page;
     }
     return this.lastPage;
   }
@@ -138,6 +144,8 @@ export class ClusteredIntLinkTable {
   private readonly pages = new Map<number, Int32Array>();
   private lastIndex = -1;
   private lastPage: Int32Array | undefined = undefined;
+  private prevIndex = -1;
+  private prevPage: Int32Array | undefined = undefined;
 
   get(id: number): number {
     const page = this.pageOf(id >> LinkPaging.Bits);
@@ -158,8 +166,11 @@ export class ClusteredIntLinkTable {
 
   private pageOf(index: number): Int32Array | undefined {
     if (index !== this.lastIndex) {
+      const page = index === this.prevIndex ? this.prevPage : this.pages.get(index);
+      this.prevIndex = this.lastIndex;
+      this.prevPage = this.lastPage;
       this.lastIndex = index;
-      this.lastPage = this.pages.get(index);
+      this.lastPage = page;
     }
     return this.lastPage;
   }
