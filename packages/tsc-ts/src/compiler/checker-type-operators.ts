@@ -2135,6 +2135,7 @@ export function getConditionalType(
   for (;;) {
     if (tailCount === 1000) {
       c.instantiationLimitHits++;
+      if (c.onInstantiationLimit !== undefined) c.onInstantiationLimit();
       c.error(c.currentNode, Diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite);
       return c.errorType;
     }

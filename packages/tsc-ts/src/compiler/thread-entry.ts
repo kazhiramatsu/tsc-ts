@@ -11,6 +11,7 @@ import { compareReferencesOfThread, type ReferenceJob, referenceThreads } from '
 import {
   CheckerResult,
   checkFromQueue,
+  limitHitMessage,
   packResult,
   packsResults,
   parallelCheck,
@@ -250,6 +251,8 @@ function runCheckerThread(job: CheckerThreadData, drivers: ThreadDrivers): void 
     checked = new CheckedProgram(program);
     checked.globalsInFileDiagnostics = job.globalsInFileDiagnostics;
   }
+  // An instantiation-limit hit ends a round of the shared queue: the main thread hears of it at once.
+  parallelCheck.limitHit = () => parentPort!.postMessage(limitHitMessage);
   const result =
     checked === undefined
       ? new CheckerResult(job.index, [], [], [], [], 0, [])

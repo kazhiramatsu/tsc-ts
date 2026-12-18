@@ -212,6 +212,7 @@ export function instantiateTypeWithAlias(
     // instantiations nest three or more times. The hit is recorded with every other limit hit, reported
     // or suppressed, because it primes this checker's caches.
     c.instantiationLimitHits++;
+    if (c.onInstantiationLimit !== undefined) c.onInstantiationLimit();
     const circularTypeNames = getCircularTypeNames(c);
     if (circularTypeNames.length === 1)
       c.error(c.currentNode, Diagnostics.Instantiations_of_type_0_appear_infinitely_circular, circularTypeNames[0]!);

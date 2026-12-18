@@ -195,11 +195,28 @@ export class ParallelCheck {
    * starts each thread itself.
    */
   together: ((workers: readonly Worker[]) => void) | undefined = undefined;
+  /**
+   * On a checker thread: tells the thread that started it that this checker made an instantiation-limit
+   * hit (`limitHitMessage`). The round of the shared queue is unusable from the first hit on
+   * (`startParallelCheck`), so the main thread ends it there instead of at its end. Undefined where
+   * threads cannot post it.
+   */
+  limitHit: (() => void) | undefined = undefined;
   /** Where checkers write the files they emit (`checkersEmit`); set where they can write files. */
   writer: OutputWriter | undefined = undefined;
 }
 
 export const parallelCheck = new ParallelCheck();
+
+/** What a checker thread posts at its first instantiation-limit hit (`ParallelCheck.limitHit`). */
+export const limitHitMessage = { limitHit: true };
+
+/**
+ * Whether a round of the shared queue ends at its first instantiation-limit hit (TSC_TS_LIMIT_END=0 lets
+ * it run to its end, as before). Either way the program is checked again on the fixed ranges and that
+ * round is reported: what ends early is work whose results are not used.
+ */
+const endsAtLimit: boolean = process.env.TSC_TS_LIMIT_END !== '0';
 
 /**
  * What a checker thread sends back: the files it checked (indices) with their semantic diagnostics,
@@ -984,6 +1001,35 @@ const scheduleHeader = 8;
  */
 export const staticSchedule = -3;
 
+/**
+ * The `heavy` header word of the fixed ranges with help (`helpsRanges`): every checker checks its own
+ * range, in order, as in a static schedule, and one whose range is empty takes the back half of the
+ * largest range left (`takeHelpedPosition`). Word [0], which a schedule of ranges has no use for, says
+ * how far the round is the fixed ranges' own: 0 while no checker has taken another's files, 1 once one
+ * has, 2 once a checker made an instantiation-limit hit before any did, after which none does
+ * (`keepRangesFixed`). A round that ends on 0 or 2 checked every file on the checker and in the order the
+ * fixed ranges give it, so its instantiation limits are theirs and it is not checked again.
+ */
+export const helpedSchedule = -4;
+
+/**
+ * Whether a check that may take files in any order (`dynamicCheck`) starts on the fixed ranges with help
+ * instead of the shared queue (TSC_TS_CHECK_HELPED=0 for the queue). What the two report is the same;
+ * the difference is a program with an instantiation limit: the queue's round is thrown away at the hit
+ * and the program checked again on the fixed ranges, where these ranges, while nobody has helped yet,
+ * are that check already.
+ */
+const helpsRanges: boolean = process.env.TSC_TS_CHECK_HELPED !== '0';
+
+/**
+ * Whether the host is the one the fixed ranges with help and the round's end at a limit were made and
+ * measured under: the one that starts its threads together (`ParallelCheck.together`). Under any other
+ * (Node) a check is upstream's, on its schedule and to its end.
+ */
+function hostTakesHelp(): boolean {
+  return parallelCheck.together !== undefined;
+}
+
 export function newSchedule(count: number, positions = 0, libraries = 0, references = 0): SharedArrayBuffer {
   const words = (libraries + 31) >> 5;
   const plan = positions === 0 ? 0 : 3 * positions + 1 + references + libraries + count * words;
@@ -1126,6 +1172,7 @@ export function takePosition(
   if (reserved.length > 0) return reserved.shift()!;
   const heavy = Atomics.load(schedule, 2);
   if (heavy === staticSchedule) return takeOwnPosition(schedule, index);
+  if (heavy === helpedSchedule) return takeHelpedPosition(schedule, index, plan);
   if (heavy < 0) {
     const k = Atomics.add(schedule, 0, 1);
     return k < length ? k : -1;
@@ -1171,6 +1218,59 @@ function takeOwnPosition(schedule: Int32Array, index: number): number {
   if (lo >= Atomics.load(schedule, own + 1)) return -1;
   Atomics.store(schedule, own, lo + 1);
   return lo;
+}
+
+/**
+ * The next position of checker `index` on the fixed ranges with help (`helpedSchedule`): of its own range,
+ * or once that is empty of the back half of the largest range left, unless the ranges are kept fixed
+ * (`keepRangesFixed`). The end of a range is what its checker would check last, so the checker it is taken
+ * from goes on exactly as it would have. With the plan's costs (`helpedPlan`) it takes the end that brings
+ * the later of the two checkers' finishes furthest forward, counting the libraries it has not resolved,
+ * and nothing where that helps nobody (`takeCheapestEnd`): half a range by its file count went, in
+ * playwright, to a checker that then resolved the range's libraries for 200 ms.
+ */
+function takeHelpedPosition(schedule: Int32Array, index: number, plan: SchedulePlan | undefined): number {
+  while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
+    // Another checker is taking a file.
+  }
+  const own = scheduleHeader + 2 * index;
+  let lo = Atomics.load(schedule, own);
+  let hi = Atomics.load(schedule, own + 1);
+  if (lo >= hi) {
+    const taken =
+      Atomics.load(schedule, 0) === 2
+        ? undefined
+        : plan !== undefined
+          ? takeCheapestEnd(schedule, plan, index)
+          : takeBackHalf(schedule);
+    if (taken === undefined) {
+      Atomics.store(schedule, 1, 0);
+      return -1;
+    }
+    Atomics.store(schedule, 0, 1);
+    lo = taken[0]!;
+    hi = taken[1]!;
+  }
+  Atomics.store(schedule, own, lo + 1);
+  Atomics.store(schedule, own + 1, hi);
+  markResolved(schedule, plan, index, lo);
+  Atomics.store(schedule, 1, 0);
+  return lo;
+}
+
+/**
+ * At an instantiation-limit hit on the fixed ranges with help: keeps the ranges fixed from here on if no
+ * checker has taken another's files yet, and says whether the round is still the fixed ranges' own (false
+ * once one has: that round is checked again).
+ */
+function keepRangesFixed(schedule: Int32Array): boolean {
+  while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
+    // Another checker is taking a file.
+  }
+  const state = Atomics.load(schedule, 0);
+  if (state === 0) Atomics.store(schedule, 0, 2);
+  Atomics.store(schedule, 1, 0);
+  return state !== 1;
 }
 
 /** The rest of a group that checker `index` took from the shared queue, by checker index. */
@@ -1720,6 +1820,38 @@ export function planSchedule(
   return new CheckPlan(planned, heavyCount, ranges, lengths, libraries, libraryCosts, references, groupAt, units);
 }
 
+/**
+ * `plan`, a static schedule, as the fixed ranges with help (`helpedSchedule`): the same order and ranges,
+ * with the text length of each position's file and the libraries it imports, numbered in order of first
+ * use, as `planSchedule` gives a schedule of ranges (`takeCheapestEnd` reads them).
+ */
+function helpedPlan(checked: CheckedProgram, plan: CheckPlan, costs: CheckCosts): CheckPlan {
+  const textLength = textLengths(checked.program);
+  const libraryIds = new Map<number, number>();
+  const libraryCosts: number[] = [];
+  const lengths: number[] = [];
+  const libraries: number[][] = [];
+  const groups: number[] = [];
+  let references = 0;
+  for (const i of plan.order) {
+    lengths.push(textLength[i]!);
+    const ids: number[] = [];
+    for (const k of costs.libraries[i]!) {
+      let id = libraryIds.get(k);
+      if (id === undefined) {
+        id = libraryCosts.length;
+        libraryIds.set(k, id);
+        libraryCosts.push(costs.libraryReachCost[k]!);
+      }
+      ids.push(id);
+    }
+    libraries.push(ids);
+    references += ids.length;
+    groups.push(0);
+  }
+  return new CheckPlan(plan.order, helpedSchedule, plan.ranges, lengths, libraries, libraryCosts, references, groups, [], true);
+}
+
 /** Deterministic direct-edge static schedule used when transitive library closure expansion exceeds its budget. */
 function planDirectStaticSchedule(checked: CheckedProgram, count: number, checkedOrder: readonly number[]): CheckPlan {
   const files = checked.program.getSourceFiles();
@@ -2221,7 +2353,25 @@ export function checkFromQueue(
   // A checker in a static schedule never hands its files to another: whether a file's checker had
   // resolved a type before it reached the file is part of the file's diagnostics.
   const staticOrder = Atomics.load(counter, 2) === staticSchedule;
+  const helped = Atomics.load(counter, 2) === helpedSchedule;
   const retirement = staticOrder ? 0 : retirementMemory(index);
+  // A round of the shared queue is checked again on the fixed ranges once a checker made an
+  // instantiation-limit hit (`startParallelCheck`): the main thread hears of the first hit when it is made,
+  // not with this thread's result. Not where this thread writes files: the main thread lets such a round end.
+  if (endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
+    const post = parallelCheck.limitHit;
+    if (post !== undefined) {
+      const checker = checked.checker;
+      checker.onInstantiationLimit = () => {
+        checker.onInstantiationLimit = undefined;
+        mark('instantiation limit');
+        // On the fixed ranges with help, a hit before any checker took another's files leaves the round
+        // what the fixed ranges check: nothing to tell.
+        if (helped && keepRangesFixed(counter)) return;
+        post();
+      };
+    }
+  }
   let memoryReadAt = 0;
   let more = false;
   let left: number[] = [];
@@ -2255,7 +2405,14 @@ export function checkFromQueue(
     // Except on checker 0, read the process's memory every 20 ms at most.
     if (retirement > 0 && performance.now() - memoryReadAt >= 20) {
       memoryReadAt = performance.now();
-      if (retires(counter, index, retirement)) {
+      // On the fixed ranges with help the rest of a retired checker's range is taken by the others: that is
+      // taking another's files, which ranges kept fixed at an instantiation limit do not allow.
+      const resident = residentBytes();
+      if (
+        resident >= retirement &&
+        (!helped || takesOthersFiles(counter)) &&
+        retires(counter, index, retirement, resident)
+      ) {
         if (handoff !== undefined) Atomics.sub(handoff, 2, 1);
         break;
       }
@@ -2738,15 +2895,14 @@ export function startParallelCheck(
   // checks the program again on the fixed ranges when one is reported), and the declarations checkers share are
   // resolved before checking starts. `TSC_TS_CHECK_DYNAMIC=0` keeps each checker's fixed range instead.
   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
+  // Such a check starts on the fixed ranges, with help (`helpedSchedule`), unless the queue is asked for.
+  const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
+  const planFixed = (checkers: number): CheckPlan =>
+    planStaticSchedule(checked, checkers, checkedOrder, checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined);
+  // The plan upstream checks by, which is also what the number of checkers is decided from (`checkSignals`
+  // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
   const planFor = (checkers: number): CheckPlan =>
-    checking && !dynamicCheck
-      ? planStaticSchedule(
-          checked,
-          checkers,
-          checkedOrder,
-          checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
-        )
-      : planSchedule(checked, checkers, costOf(), false);
+    checking && !dynamicCheck ? planFixed(checkers) : planSchedule(checked, checkers, costOf(), false);
   let plan = planFor(count);
   // A fixed-range round keeps this run's count: the numbers and the sharing it holds are the run's, and
   // re-deciding them for the round could make its output differ from a run on the fixed ranges.
@@ -2791,10 +2947,18 @@ export function startParallelCheck(
       }
     }
   }
+  if (helped) plan = planFixed(count);
   const staticOrder = plan.staticOrder;
   const order = plan.order;
   const units = plan.units;
+  // The fixed ranges with help: the static plan with the costs a checker reads to take another's files.
+  if (helped && plan.staticOrder && count > 1 && checkedOrder.length > 0) plan = helpedPlan(checked, plan, costOf());
+  const helpedRound = plan.heavy === helpedSchedule;
   const counter = scheduleOf(plan, count);
+  const scheduleWords = new Int32Array(counter);
+  // TSC_TS_CHECK_HELPED=taken, for tests: the round starts as if a checker had taken another's files, so a
+  // hit ends it and the program is checked again on the fixed ranges, as when the hit comes late.
+  if (helpedRound && process.env.TSC_TS_CHECK_HELPED === 'taken') Atomics.store(scheduleWords, 0, 1);
   if (trace) {
     let top = '';
     for (let k = 0; k < Math.min(5, order.length); k++)
@@ -2833,6 +2997,8 @@ export function startParallelCheck(
   let ownDone = false;
   /** Whether any checker of this round made an instantiation-limit hit, reported or suppressed. */
   let limitHit = false;
+  /** Whether a checker thread of this round failed: what it had taken and not checked is checked on this thread. */
+  let threadFailed = false;
   /** The sharing window's timer, where the threads share results; cleared when they are done. */
   let shareStopTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   const finish = (): void => {
@@ -2861,7 +3027,15 @@ export function startParallelCheck(
       // ranges make a file's checker a function of the program, so when this round made a limit hit — reported
       // or suppressed by a directive or a skipped file — check the program again on them and report that round;
       // a program without a hit keeps the shared queue's output.
-      if (dynamicCheck && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
+      // On the fixed ranges with help, a round in which no checker took another's files after or before
+      // the hit (`helpedSchedule`) is the fixed ranges' check itself.
+      // Not where a thread failed: its files were checked by this thread's checker, not by the range's.
+      const fixedSoFar = helpedRound && !threadFailed && Atomics.load(scheduleWords, 0) !== 1;
+      if (helpedRound && trace)
+        process.stderr.write(
+          `checkers: fixed ranges with help: ${['no checker took another\'s files', 'checkers took others\' files', 'kept fixed at an instantiation limit'][Atomics.load(scheduleWords, 0)]}\n`,
+        );
+      if (dynamicCheck && !fixedSoFar && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
         checked.threadTypeCount = typesAtStart;
         checked.threadInstantiations = instantiationsAtStart;
         checked.threadSymbolCount = symbolsAtStart;
@@ -2944,6 +3118,47 @@ export function startParallelCheck(
   const threadDone = (): void => {
     remaining--;
     if (remaining === 0 && ownDone) finish();
+  };
+  // The round's threads, and whether it was ended at an instantiation-limit hit (`endAtLimit`).
+  const workers: Worker[] = [];
+  let ended = false;
+  /**
+   * Ends this round of the shared queue at the first instantiation-limit hit a checker thread posts
+   * (`ParallelCheck.limitHit`), and checks the program on the fixed ranges at once. `finish` does the same
+   * when the round is over: a round with a hit is not reported, so the rest of it is work for nothing (vue:
+   * the hit comes a third into a round whose every file is then checked again). Only where the threads
+   * write no files and this thread checks none; the threads still running are ended.
+   */
+  const endAtLimit = (i: number): void => {
+    if (ended || !dynamicCheck || !checking || mainChecks || emitsTo !== undefined || declarationsTo !== undefined) return;
+    if (checkersEmit(checked, emits)) return;
+    ended = true;
+    if (shareStopTimer !== undefined) {
+      clearTimeout(shareStopTimer);
+      shareStopTimer = undefined;
+    }
+    mark(`instantiation limit on c${i}: the round ends`);
+    for (const worker of workers) void worker.terminate();
+    checked.threadTypeCount = typesAtStart;
+    checked.threadInstantiations = instantiationsAtStart;
+    checked.threadSymbolCount = symbolsAtStart;
+    checked.parallelGlobalDiagnostics.length = globalsAtStart;
+    if (trace)
+      process.stderr.write(
+        `checkers: an instantiation limit hit on thread ${i} at ${(performance.now() - start).toFixed(1)}ms: checking on the fixed ranges\n`,
+      );
+    startParallelCheck(
+      checked,
+      count,
+      () => done(performance.now() - start),
+      emits,
+      emitKinds,
+      checking,
+      emitsTo,
+      declarationsTo,
+      config,
+      true,
+    );
   };
   const diagnosticFiles = new Map<string, DiagnosticFile>();
   // Whether checker threads share results (shared-results.ts), which the run's configuration decides;
@@ -3042,6 +3257,12 @@ export function startParallelCheck(
 // oxfmt-ignore
     worker.on('message', (message: unknown) => { // scriptc-allow SC6107 the value crosses the worker boundary untyped
 
+      // A round ended at an instantiation limit takes nothing more from its threads.
+      if (ended) return;
+      if ((message as { limitHit?: boolean }).limitHit === true) {
+        endAtLimit(i);
+        return;
+      }
       mark(`result from c${i}`);
       let result: CheckerResult;
       if (packsResults) {
@@ -3060,11 +3281,14 @@ export function startParallelCheck(
 // oxfmt-ignore
     worker.on('error', (error: unknown) => { // scriptc-allow SC6107 throwing builds an error whose constructor is resolved at run time
 
+      if (ended) return;
       // Sharing results (TSC_TS_SHARE) is still checked for such failures, which the main thread hides otherwise.
 // oxfmt-ignore
       if (trace || sharesResults) process.stderr.write(`checkers: thread ${i} failed: ${String(error)}\n`); // scriptc-allow SC6107 the callback comes from the Node worker runtime
+      threadFailed = true;
       threadDone();
     });
+    workers.push(worker);
     return worker;
   };
   const first: Worker[] = [];

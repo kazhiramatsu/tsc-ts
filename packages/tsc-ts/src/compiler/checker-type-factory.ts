@@ -2766,6 +2766,7 @@ export function getTemplateLiteralType(c: Checker, texts: string[], types: Type[
   if (!builder.addSpans(texts, types)) {
     if (builder.tooLarge) {
       c.instantiationLimitHits++;
+      if (c.onInstantiationLimit !== undefined) c.onInstantiationLimit();
       c.error(c.currentNode, Diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite);
       return c.errorType;
     }
