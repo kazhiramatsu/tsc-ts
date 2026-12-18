@@ -2272,7 +2272,7 @@ export function getMappedType(t: Type, mapper: TypeMapper): Type {
     const sm = mapper as SimpleTypeMapper;
     return k === sm.source ? sm.target : k;
   }
-  if (mk === TypeMapperKind.Prepend) {
+  if (mk === TypeMapperKind.Prepend || mk === TypeMapperKind.ImpurePrepend) {
     const pm = mapper as PrependTypeMapper;
     if (k === pm.source) {
       const target = pm.target;
@@ -2329,10 +2329,10 @@ export function mapperMapsThisOnly(mapper: TypeMapper): boolean {
   return false;
 }
 
-function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
+export function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
   mk = mk | 0;
   for (;;) {
-    if (mk === TypeMapperKind.Prepend) {
+    if (mk === TypeMapperKind.Prepend || mk === TypeMapperKind.ImpurePrepend) {
       const pm = mapper as PrependTypeMapper;
       if (k === pm.source) {
         k = pm.target;
@@ -2342,7 +2342,7 @@ function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
       mk = mapper.mapperKind | 0;
       continue;
     }
-    if (mk === TypeMapperKind.Merged) {
+    if (mk === TypeMapperKind.Merged || mk === TypeMapperKind.ImpureMerged) {
       const mm = mapper as MergedTypeMapper;
       const m1 = mm.m1;
       const mk1 = m1.mapperKind | 0;
@@ -2352,7 +2352,7 @@ function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
           k = sm.target;
           if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
         }
-      } else if (mk1 === TypeMapperKind.Prepend) {
+      } else if (mk1 === TypeMapperKind.Prepend || mk1 === TypeMapperKind.ImpurePrepend) {
         const pm = m1 as PrependTypeMapper;
         if (k === pm.source) {
           k = pm.target;
@@ -2370,6 +2370,23 @@ function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
             if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
             break;
           }
+        }
+      } else if (mk1 === TypeMapperKind.ThisArgument) {
+        const tm = m1 as ThisArgumentTypeMapper;
+        const sources = tm.sources;
+        const last = (sources.length - 1) | 0;
+        let matched = false;
+        for (let i = 0; i < last; i = (i + 1) | 0) {
+          if (k === sources[i]) {
+            k = tm.targets[i]!;
+            if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+            matched = true;
+            break;
+          }
+        }
+        if (!matched && k === sources[last]) {
+          k = tm.thisTarget;
+          if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
         }
       } else {
         k = getMappedTypeSlow(k, m1, mk1);
@@ -2814,6 +2831,7 @@ export const emptyIndexInfos: IndexInfo[] = [];
 
 export const enum TypeMapperKind {
   Unknown = 0,
+  /** Pure leaf / pure-combinator kinds occupy 1..7 so `((mk - 1) >>> 0) < 7` tests purity in one compare. */
   Simple = 1,
   Array = 2,
   Merged = 3,
@@ -2822,6 +2840,8 @@ export const enum TypeMapperKind {
   IndexedArray = 6,
   Prepend = 7,
   Composite = 8,
+  ImpureMerged = 9,
+  ImpurePrepend = 10,
 }
 
 /** Maps type parameters to types. Subclasses replace tsgo's function mappers. */
@@ -3014,9 +3034,16 @@ export class MergedTypeMapper extends TypeMapper {
 
   constructor(m1: TypeMapper, m2: TypeMapper) {
     super();
-    this.mapperKind = TypeMapperKind.Merged;
+    this.mapperKind =
+      ((m1.mapperKind - 1) >>> 0) < 7 && ((m2.mapperKind - 1) >>> 0) < 7
+        ? TypeMapperKind.Merged
+        : TypeMapperKind.ImpureMerged;
     this.m1 = m1;
     this.m2 = m2;
+  }
+
+  kind(): TypeMapperKind {
+    return TypeMapperKind.Merged;
   }
 
   map(type: Type): Type {
@@ -3032,10 +3059,15 @@ export class PrependTypeMapper extends TypeMapper {
 
   constructor(source: Type, target: Type, next: TypeMapper) {
     super();
-    this.mapperKind = TypeMapperKind.Prepend;
+    this.mapperKind =
+      ((next.mapperKind - 1) >>> 0) < 7 ? TypeMapperKind.Prepend : TypeMapperKind.ImpurePrepend;
     this.source = source;
     this.target = target;
     this.next = next;
+  }
+
+  kind(): TypeMapperKind {
+    return TypeMapperKind.Merged;
   }
 
   map(type: Type): Type {

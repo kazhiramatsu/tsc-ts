@@ -112,6 +112,7 @@ import {
   type MergedGlobals,
   TableChanges,
   borrowLibGlobals,
+  cloneDiagnostic,
   findLibGlobals,
   returnLibGlobals,
   setGlobal,
@@ -537,6 +538,10 @@ export class Checker implements TypeChecking {
   libGlobals: LibGlobals | undefined;
   /** The program's globals and module augmentations as another checker merged them, shared with it. */
   mergedGlobals: MergedGlobals | undefined;
+  /** True on the publishing checker (which already holds all merge diagnostics in `this.diagnostics`). */
+  hasAllMergedDiagnostics = false;
+  /** Files whose per-file merge diagnostics from `mergedGlobals` have been added to this checker. */
+  private mergedDiagnosticsLoaded: Set<string> | undefined = undefined;
   /**
    * The diagnostics and suggestions the merges reported: those of the globals, then those of the
    * ambient modules and module augmentations.
@@ -1189,8 +1194,32 @@ export class Checker implements TypeChecking {
 
   // ---- Public API
 
+  /** Lazily copies per-file merge diagnostics from `mergedGlobals` for `fileName` on first check. */
+  ensureMergedDiagnostics(fileName: string): void {
+    if (this.hasAllMergedDiagnostics) return;
+    const merged = this.mergedGlobals;
+    if (merged === undefined || (merged.diagnosticsByFile.size === 0 && merged.suggestionsByFile.size === 0)) return;
+    let loaded = this.mergedDiagnosticsLoaded;
+    if (loaded === undefined) {
+      loaded = new Set<string>();
+      this.mergedDiagnosticsLoaded = loaded;
+    } else if (loaded.has(fileName)) {
+      return;
+    }
+    loaded.add(fileName);
+    const diags = merged.diagnosticsByFile.get(fileName);
+    if (diags !== undefined) {
+      for (let i = 0; i < diags.length; i++) this.diagnostics.add(cloneDiagnostic(diags[i]!));
+    }
+    const suggs = merged.suggestionsByFile.get(fileName);
+    if (suggs !== undefined) {
+      for (let i = 0; i < suggs.length; i++) this.suggestionDiagnostics.add(cloneDiagnostic(suggs[i]!));
+    }
+  }
+
   /** Checks `file` if needed and returns its semantic diagnostics, sorted. */
   getDiagnostics(file: SourceFile): Diagnostic[] {
+    this.ensureMergedDiagnostics(file.fileName);
     const options = this.compilerOptions;
     checkSourceFile(this, file, options.noUnusedLocals === true || options.noUnusedParameters === true);
     return this.diagnostics.forFile(file.fileName);
@@ -1198,6 +1227,7 @@ export class Checker implements TypeChecking {
 
   /** Checks `file`, including unused identifiers, and returns its suggestion diagnostics. */
   getSuggestionDiagnostics(file: SourceFile): Diagnostic[] {
+    this.ensureMergedDiagnostics(file.fileName);
     checkSourceFile(this, file, true);
     checkObjectLiteralDeprecations(this, file);
     return this.suggestionDiagnostics.forFile(file.fileName);

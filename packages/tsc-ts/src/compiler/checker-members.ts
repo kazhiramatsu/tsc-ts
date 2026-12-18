@@ -2669,72 +2669,45 @@ function getPropertyOfPendingInstantiatedMembers(
 ): Symbol | undefined {
   const src = pending.sourceMembers;
   const srcLen = src.length | 0;
-  let hit: Symbol | undefined;
   if (srcLen === 0) {
     if ((pending.baseAndFlags >>> 8) !== 0) {
       return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
     }
-  } else {
-    hit = pending.firstInstantiated;
-    if (hit === undefined || hit.name !== name) {
-      const second = pending.secondInstantiated;
-      hit = second !== undefined && second.name === name ? second : undefined;
-    }
-    if (hit === undefined) {
-      let pos = -1;
-      if (srcLen <= 3) {
-        for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
-          if (src[i]!.name === name) {
-            pos = i;
-            break;
-          }
-        }
-      } else {
-        const position = pending.positions.get(name);
-        if (position !== undefined) pos = position | 0;
-      }
-      if (pos < 0) {
-        if ((pending.baseAndFlags >>> 8) !== 0) {
-          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
-        }
-      } else {
-        const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
-        const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
-        if (st === MemberState.Kept) {
-          hit = src[pos]!;
-          if (
-            includeTypeOnlyMembers ||
-            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
-              (hit.flags & SymbolFlags.Value) !== 0)
-          ) {
-            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
-            return rememberPendingHit(pending, hit, pos);
-          }
-        } else if (st === MemberState.Instantiated) {
-          const byPos = pending.instantiatedByPos;
-          if (byPos !== undefined) hit = byPos[pos];
-          if (hit === undefined)
-            return finishPendingInstantiate(
-              c,
-              t,
-              pending,
-              name,
-              pos,
-              skipObjectFunctionPropertyAugment,
-              includeTypeOnlyMembers,
-            );
-        } else if ((pending.baseAndFlags >>> 8) !== 0) {
-          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
-        }
-      }
-    }
+    return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
   }
-  if (hit !== undefined) {
-    if (includeTypeOnlyMembers) return hit;
-    const tSym = t.symbol;
-    if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
-      return hit;
+  const first = pending.firstInstantiated;
+  if (first !== undefined && first.name === name) {
+    if (
+      includeTypeOnlyMembers ||
+      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+        (first.flags & SymbolFlags.Value) !== 0)
+    )
+      return first;
+    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+  }
+  const second = pending.secondInstantiated;
+  if (second !== undefined && second.name === name) {
+    if (
+      includeTypeOnlyMembers ||
+      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+        (second.flags & SymbolFlags.Value) !== 0)
+    )
+      return second;
+    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+  }
+  let pos = -1;
+  if (srcLen <= 3) {
+    if (srcLen === 3 && src[2]!.name === name) pos = 2;
+    else if (srcLen >= 2 && src[1]!.name === name) pos = 1;
+    else if (src[0]!.name === name) pos = 0;
   } else {
+    const position = pending.positions.get(name);
+    if (position !== undefined) pos = position | 0;
+  }
+  if (pos < 0) {
+    if ((pending.baseAndFlags >>> 8) !== 0) {
+      return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+    }
     if (skipObjectFunctionPropertyAugment) return undefined;
     const allAug = c.augmentMemberNames;
     if (allAug !== undefined) {
@@ -2747,6 +2720,68 @@ function getPropertyOfPendingInstantiatedMembers(
         return undefined;
       if (!allAug.has(name)) return undefined;
     }
+    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+  }
+  const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+  const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+  if (st === MemberState.Kept) {
+    const hit = src[pos]!;
+    if (
+      includeTypeOnlyMembers ||
+      ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+        (hit.flags & SymbolFlags.Value) !== 0)
+    ) {
+      if (first !== undefined && second !== undefined) return hit;
+      return rememberPendingHit(pending, hit, pos);
+    }
+    return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+  }
+  if (st === MemberState.Instantiated) {
+    const byPos = pending.instantiatedByPos;
+    const hit = byPos !== undefined ? byPos[pos] : undefined;
+    if (hit !== undefined) {
+      if (
+        includeTypeOnlyMembers ||
+        ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+          (hit.flags & SymbolFlags.Value) !== 0)
+      )
+        return hit;
+      return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+    }
+    return finishPendingInstantiate(
+      c,
+      t,
+      pending,
+      name,
+      pos,
+      skipObjectFunctionPropertyAugment,
+      includeTypeOnlyMembers,
+    );
+  }
+  if ((pending.baseAndFlags >>> 8) !== 0) {
+    return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+  }
+  return getPropertyOfPendingMissing(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function getPropertyOfPendingMissing(
+  c: Checker,
+  t: StructuredType,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  if (skipObjectFunctionPropertyAugment) return undefined;
+  const allAug = c.augmentMemberNames;
+  if (allAug !== undefined) {
+    const len = name.length;
+    if (
+      len !== 0 &&
+      ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+        (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+    )
+      return undefined;
+    if (!allAug.has(name)) return undefined;
   }
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
 }
@@ -3255,6 +3290,19 @@ export function getDeclarationModifierFlagsFromSymbol(c: Checker, s: Symbol, isW
   return 0;
 }
 
+function canNameBeAugmented(c: Checker, name: string): boolean {
+  const allAug = c.augmentMemberNames;
+  if (allAug === undefined) return true;
+  const nlen = name.length | 0;
+  if (
+    nlen !== 0 &&
+    ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+      (c.augmentLastMask & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0)
+  )
+    return false;
+  return allAug.has(name);
+}
+
 export function createUnionOrIntersectionProperty(
   c: Checker,
   containingType: UnionOrIntersectionType,
@@ -3273,14 +3321,18 @@ export function createUnionOrIntersectionProperty(
   let optionalFlag = isUnion ? SymbolFlags.None : SymbolFlags.Optional;
   let syntheticFlag = CheckFlags.SyntheticMethod;
   let mergedInstantiations = false;
+  const skipLeafAugment = skipObjectFunctionPropertyAugment || !canNameBeAugmented(c, name);
+  const lateName = isUnion && isLateBoundName(name);
   for (const current of containingType.types) {
     let t: Type;
     let prop: Symbol | undefined;
+    let resolvedNoIndex = false;
     if (current.flags === TypeFlags.Object && (current.objectFlags & ObjectFlags.Mapped) === 0) {
       t = current;
       if ((current.objectFlags & ObjectFlags.MembersResolved) !== 0) {
         const resolved = current as StructuredType;
         if (resolved.pendingMembers === undefined) {
+          if (c.fastMode && resolved.indexInfos.length === 0) resolvedNoIndex = true;
           const members = resolved.membersValue;
           const sym = members !== undefined ? members.get(name) : undefined;
           if (sym !== undefined) {
@@ -3293,7 +3345,7 @@ export function createUnionOrIntersectionProperty(
             } else {
               prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
             }
-          } else if (skipObjectFunctionPropertyAugment) {
+          } else if (skipLeafAugment) {
             prop = undefined;
           } else {
             prop = getPropertyOfTypeEx(c, t, name, false, false);
@@ -3369,7 +3421,7 @@ export function createUnionOrIntersectionProperty(
       if ((modifiers & ModifierFlags.Static) !== 0) checkFlags |= CheckFlags.ContainsStatic;
       if (!isPrototypeProperty(prop)) syntheticFlag = CheckFlags.SyntheticProperty;
     } else if (isUnion) {
-      const indexInfo = !isLateBoundName(name) ? getApplicableIndexInfoForName(c, t, name) : undefined;
+      const indexInfo = !lateName && !resolvedNoIndex ? getApplicableIndexInfoForName(c, t, name) : undefined;
       if (indexInfo !== undefined) {
         propFlags = (propFlags & ~SymbolFlags.Accessor) | SymbolFlags.Property;
         checkFlags |= CheckFlags.WritePartial | (indexInfo.isReadonly ? CheckFlags.Readonly : 0);

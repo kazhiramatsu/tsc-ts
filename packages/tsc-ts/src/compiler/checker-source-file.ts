@@ -207,6 +207,7 @@ function checkSourceFileWorker(c: Checker, file: SourceFile): void {
  * and a check that a symbol's first declaration runs reports on all its declarations.
  */
 export function checkSourceFileRange(c: Checker, file: SourceFile, start: number, end: number): boolean {
+  c.ensureMergedDiagnostics(file.fileName);
   const statements = getStatements(file)!;
   // A range of a file's statements is part of its module body: narrowing stopped by a body too large for
   // control flow analysis (flowAnalysisDisabled, checker-narrowing.ts) starts over in the next range.

@@ -56,6 +56,7 @@ import {
   TypeListCache,
   typeListHash2,
   getMappedType,
+  getMappedTypeSlow,
   getNonDistributedTypeParameter,
   mapperMapsThisOnly,
 } from './checker-types.js';
@@ -338,8 +339,10 @@ function instantiateTypeWithAliasMiss(
       mk === TypeMapperKind.ThisArgument ||
       mk === TypeMapperKind.IndexedArray ||
       mk === TypeMapperKind.ArrayToSingle
-    )
-      return getMappedType(type, mapper);
+    ) {
+      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+      return getMappedTypeSlow(tp, mapper, mk);
+    }
   }
   let depth = 0;
   let aliasCacheKey: string | undefined = undefined;
@@ -358,47 +361,30 @@ function instantiateTypeWithAliasMiss(
       if (cached !== undefined) return cached;
     }
   } else {
-    // Leaf TypeParameter lookup on a top-level Simple/Array/ArrayToSingle mapper cannot recurse or touch any cache.
+    // Leaf TypeParameter lookup on any pure top-level mapper cannot recurse or touch any cache.
     if (isTypeParam) {
       const mk = mapper.mapperKind | 0;
-      if (mk === TypeMapperKind.Simple) {
-        c.instantiationCount++;
-        c.totalInstantiations++;
-        const sm = mapper as SimpleTypeMapper;
-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        return tp === sm.source ? sm.target : tp;
-      }
-      if (mk === TypeMapperKind.Array) {
-        c.instantiationCount++;
-        c.totalInstantiations++;
-        const am = mapper as ArrayTypeMapper;
-        const sources = am.sources;
-        const targets = am.targets;
-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        if (sources.length === 2)
-          return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
-        return am.map(tp);
-      }
-      if (mk === TypeMapperKind.ThisArgument) {
-        c.instantiationCount++;
-        c.totalInstantiations++;
-        const tm = mapper as ThisArgumentTypeMapper;
-        const sources = tm.sources;
-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        if (sources.length === 2)
-          return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
-        return tm.map(tp);
-      }
-      if (mk === TypeMapperKind.IndexedArray) {
+      if (((mk - 1) >>> 0) < 7) {
         c.instantiationCount++;
         c.totalInstantiations++;
         const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        return (mapper as IndexedArrayTypeMapper).map(tp);
-      }
-      if (mk === TypeMapperKind.ArrayToSingle) {
-        c.instantiationCount++;
-        c.totalInstantiations++;
-        return getMappedType(type, mapper);
+        if (mk === TypeMapperKind.Simple) {
+          const sm = mapper as SimpleTypeMapper;
+          return tp === sm.source ? sm.target : tp;
+        }
+        if (mk === TypeMapperKind.Array) {
+          const am = mapper as ArrayTypeMapper;
+          const sources = am.sources;
+          const targets = am.targets;
+          if (sources.length === 2)
+            return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+        } else if (mk === TypeMapperKind.ThisArgument) {
+          const tm = mapper as ThisArgumentTypeMapper;
+          const sources = tm.sources;
+          if (sources.length === 2)
+            return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+        }
+        return getMappedTypeSlow(tp, mapper, mk);
       }
     }
     depth = c.activeMapperDepth | 0;

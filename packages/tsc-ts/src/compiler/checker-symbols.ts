@@ -993,8 +993,11 @@ export class MergedGlobals {
   readonly patternAmbientModuleAugmentationTargets: Map<string, Symbol>;
   /** Whether the global `undefined` is the checker's own (no declaration of `undefined` merged). */
   readonly ownUndefined: boolean;
-  /** Copies of the checker's `mergeDiagnostics`. */
+  /** Global (file-less) merge diagnostics, indexed by step (`2*step` errors, `2*step+1` suggestions). */
   readonly diagnostics: Diagnostic[][] = [];
+  /** Per-file merge diagnostics, lazily injected only for files a worker actually checks. */
+  readonly diagnosticsByFile = new Map<string, Diagnostic[]>();
+  readonly suggestionsByFile = new Map<string, Diagnostic[]>();
 
   constructor(c: Checker) {
     this.fileIndex = c.fileIndex;
@@ -1014,24 +1017,51 @@ export class MergedGlobals {
     // Shared symbols are never written, so they need their ids now.
     for (const target of this.mergedSymbols.values()) getSymbolId(target);
     // The checker can add related information to its diagnostics later.
-    for (const list of c.mergeDiagnostics) this.diagnostics.push(copyDiagnostics(list));
+    for (let idx = 0; idx < c.mergeDiagnostics.length; idx++) {
+      const list = c.mergeDiagnostics[idx]!;
+      const globalsOnly: Diagnostic[] = [];
+      const byFile = (idx & 1) === 0 ? this.diagnosticsByFile : this.suggestionsByFile;
+      for (let i = 0; i < list.length; i++) {
+        const copy = cloneDiagnostic(list[i]!);
+        const file = copy.file;
+        if (file === undefined) {
+          globalsOnly.push(copy);
+        } else {
+          let arr = byFile.get(file.fileName);
+          if (arr === undefined) {
+            arr = [];
+            byFile.set(file.fileName, arr);
+          }
+          arr.push(copy);
+        }
+      }
+      this.diagnostics.push(globalsOnly);
+    }
   }
+}
+
+export function cloneDiagnostic(diagnostic: Diagnostic): Diagnostic {
+  const copy = diagnostic.clone();
+  copy.relatedInformation = diagnostic.relatedInformation.slice();
+  return copy;
 }
 
 function copyDiagnostics(list: readonly Diagnostic[]): Diagnostic[] {
   const result: Diagnostic[] = [];
-  for (const diagnostic of list) {
-    const copy = diagnostic.clone();
-    copy.relatedInformation = diagnostic.relatedInformation.slice();
-    result.push(copy);
-  }
+  for (let i = 0; i < list.length; i++) result.push(cloneDiagnostic(list[i]!));
   return result;
 }
 
-/** Adds the diagnostics and suggestions of `merged`'s merge `step` (0: globals, 1: augmentations). */
+/** Adds the global (file-less) diagnostics and suggestions of `merged`'s merge `step` (0: globals, 1: augmentations). */
 function addMergeDiagnostics(c: Checker, merged: MergedGlobals, step: number): void {
-  for (const diagnostic of copyDiagnostics(merged.diagnostics[2 * step]!)) c.diagnostics.add(diagnostic);
-  for (const diagnostic of copyDiagnostics(merged.diagnostics[2 * step + 1]!)) c.suggestionDiagnostics.add(diagnostic);
+  const errs = merged.diagnostics[2 * step]!;
+  if (errs.length !== 0) {
+    for (const diagnostic of copyDiagnostics(errs)) c.diagnostics.add(diagnostic);
+  }
+  const suggs = merged.diagnostics[2 * step + 1]!;
+  if (suggs.length !== 0) {
+    for (const diagnostic of copyDiagnostics(suggs)) c.suggestionDiagnostics.add(diagnostic);
+  }
 }
 
 /**
@@ -1041,6 +1071,7 @@ function addMergeDiagnostics(c: Checker, merged: MergedGlobals, step: number): v
 export function shareMergedGlobals(c: Checker): MergedGlobals {
   const merged = new MergedGlobals(c);
   c.mergedGlobals = merged;
+  c.hasAllMergedDiagnostics = true;
   return merged;
 }
 
@@ -2202,15 +2233,16 @@ function sortSymbols(c: Checker, symbols: Symbol[]): void {
     }
     return;
   }
-  // Precompute (fileIndex, pos) once per symbol so the O(N log N) sort compares integers
-  // instead of walking parent chains / fileIndex on every comparison (`tsrs` Round 4).
+  // Precompute (fileIndex, pos) once per symbol and run a stable typed mergesort over Int32Array
+  // indices so O(N log N) comparisons stay unboxed with zero comparator closure / ts_call overhead.
   const fileIdx = new Int32Array(len);
   const declPos = new Int32Array(len);
-  const indices: number[] = new Array<number>(len);
+  const idx = new Int32Array(len);
+  const tmp = new Int32Array(len);
   let lastParent: Node | undefined;
   let lastFile = 0;
-  for (let i = 0; i < len; i++) {
-    indices[i] = i;
+  for (let i = 0; i < len; i = (i + 1) | 0) {
+    idx[i] = i;
     const d = symbols[i]!.declaration;
     if (d !== undefined) {
       const p = d.parent;
@@ -2227,14 +2259,65 @@ function sortSymbols(c: Checker, symbols: Symbol[]): void {
       declPos[i] = 0x7fffffff;
     }
   }
-  indices.sort(
-    (a, b) =>
-      fileIdx[a]! - fileIdx[b]! ||
-      declPos[a]! - declPos[b]! ||
-      compareSymbols(c, symbols[a]!, symbols[b]!),
-  );
+  const run = 16;
+  for (let start = 0; start < len; start = (start + run) | 0) {
+    const end = start + run < len ? (start + run) | 0 : len;
+    for (let i = (start + 1) | 0; i < end; i = (i + 1) | 0) {
+      const a = idx[i]! | 0;
+      const af = fileIdx[a]! | 0;
+      const ap = declPos[a]! | 0;
+      let j = (i - 1) | 0;
+      while (j >= start) {
+        const b = idx[j]! | 0;
+        const df = ((fileIdx[b]! | 0) - af) | 0;
+        const cmp = df !== 0 ? df : ((declPos[b]! | 0) - ap) | 0 || compareSymbols(c, symbols[b]!, symbols[a]!);
+        if (cmp <= 0) break;
+        idx[j + 1] = b;
+        j = (j - 1) | 0;
+      }
+      idx[j + 1] = a;
+    }
+  }
+  let src = idx;
+  let dst = tmp;
+  for (let width = run; width < len; width = (width << 1) | 0) {
+    for (let lo = 0; lo < len; lo = (lo + (width << 1)) | 0) {
+      const mid = lo + width < len ? (lo + width) | 0 : len;
+      const hi = lo + (width << 1) < len ? (lo + (width << 1)) | 0 : len;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      while (i < mid && j < hi) {
+        const a = src[i]! | 0;
+        const b = src[j]! | 0;
+        const df = ((fileIdx[a]! | 0) - (fileIdx[b]! | 0)) | 0;
+        const cmp = df !== 0 ? df : ((declPos[a]! | 0) - (declPos[b]! | 0)) | 0 || compareSymbols(c, symbols[a]!, symbols[b]!);
+        if (cmp <= 0) {
+          dst[k] = a;
+          i = (i + 1) | 0;
+        } else {
+          dst[k] = b;
+          j = (j + 1) | 0;
+        }
+        k = (k + 1) | 0;
+      }
+      while (i < mid) {
+        dst[k] = src[i]!;
+        i = (i + 1) | 0;
+        k = (k + 1) | 0;
+      }
+      while (j < hi) {
+        dst[k] = src[j]!;
+        j = (j + 1) | 0;
+        k = (k + 1) | 0;
+      }
+    }
+    const swap = src;
+    src = dst;
+    dst = swap;
+  }
   const copy = symbols.slice();
-  for (let i = 0; i < len; i++) symbols[i] = copy[indices[i]!]!;
+  for (let i = 0; i < len; i = (i + 1) | 0) symbols[i] = copy[src[i]! | 0]!;
 }
 
 // ---- Entity names

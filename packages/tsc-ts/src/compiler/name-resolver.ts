@@ -194,12 +194,14 @@ export class NameResolver {
     let current = location;
     loop: while (current !== undefined) {
       // An ancestor of a kind nothing below reads (an expression, mostly) is only stepped over.
-      let stop = stops[current.kind]! | 0;
+      let kind = current.kind | 0;
+      let stop = stops[kind]! | 0;
       while (stop === 0) {
         lastLocation = current;
         current = current.parent;
         if (current === undefined) break loop;
-        stop = stops[current.kind]! | 0;
+        kind = current.kind | 0;
+        stop = stops[kind]! | 0;
       }
       // `const` in `as const` is the expression's constant type, not a lookup.
       if ((stop & StopFlags.ConstAssert) !== 0 && name === 'const' && isConstAssertion(current)) return undefined;
@@ -212,10 +214,10 @@ export class NameResolver {
         lastLocation = current;
         current = current.parent;
         if (current === undefined) break;
-        stop = stops[current.kind]! | 0;
+        kind = current.kind | 0;
+        stop = stops[kind]! | 0;
         if (stop === 0) continue;
       }
-      const kind = current.kind | 0;
       if ((stop & StopFlags.HasLocals) !== 0) {
         const locals =
           kind === SyntaxKind.Block

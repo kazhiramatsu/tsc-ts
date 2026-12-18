@@ -3001,50 +3001,56 @@ function checkSignals(
   const structure = structureOf();
   const files = program.getSourceFiles();
   const length = textLengths(program);
-  const isChecked: boolean[] = [];
+  const nFiles = files.length;
+  const isLib = new Uint8Array(nFiles);
   let declarationFiles = 0;
   let nodeModulesFiles = 0;
-  for (let i = 0; i < files.length; i++) {
-    isChecked.push(false);
-    if (files[i]!.isDeclarationFile) declarationFiles++;
-    if (files[i]!.path.indexOf('/node_modules/') >= 0) nodeModulesFiles++;
+  for (let i = 0; i < nFiles; i++) {
+    const f = files[i]!;
+    if (f.isDeclarationFile) declarationFiles++;
+    if (f.path.indexOf('/node_modules/') >= 0) nodeModulesFiles++;
+    if (!program.isSourceFileDefaultLibrary(f.path) && isExternalModuleFile(f)) isLib[i] = 1;
   }
-  for (const i of structure.order) isChecked[i] = true;
+  for (let k = 0; k < structure.order.length; k++) isLib[structure.order[k]!] = 0;
   let library = 0;
   let own = 0;
   // The libraries every range reaches together, each counted once (`CheckSignals.redundancy`).
-  const union = new Set<number>();
+  const inUnion = new Uint8Array(nFiles);
+  const seen = new Int32Array(nFiles);
+  const stack: number[] = [];
   let unionChars = 0;
   for (let r = 0; r < ranges; r++) {
-    // The libraries the range's files import, and what they reach through other libraries (as checkCosts counts them).
-    const reached = new Set<number>();
-    const stack: number[] = [];
-    for (let p = plan.ranges[2 * r]!; p < plan.ranges[2 * r + 1]!; p++) {
+    const stamp = (r + 1) | 0;
+    const pEnd = plan.ranges[2 * r + 1]!;
+    for (let p = plan.ranges[2 * r]!; p < pEnd; p++) {
       const i = plan.order[p]!;
       own += length[i]!;
-      for (const k of structure.libraries[i]!)
-        if (!reached.has(k)) {
-          reached.add(k);
+      const libs = structure.libraries[i]!;
+      for (let j = 0; j < libs.length; j++) {
+        const k = libs[j]!;
+        if (seen[k] !== stamp) {
+          seen[k] = stamp;
           stack.push(k);
         }
+      }
     }
     while (stack.length > 0) {
       const k = stack.pop()!;
       library += length[k]!;
-      if (!union.has(k)) {
-        union.add(k);
+      if (inUnion[k] === 0) {
+        inUnion[k] = 1;
         unionChars += length[k]!;
       }
-      for (const t of structure.imports[k] ?? [])
-        if (
-          !reached.has(t) &&
-          !isChecked[t]! &&
-          !program.isSourceFileDefaultLibrary(files[t]!.path) &&
-          isExternalModuleFile(files[t]!)
-        ) {
-          reached.add(t);
-          stack.push(t);
+      const imps = structure.imports[k];
+      if (imps !== undefined) {
+        for (let j = 0; j < imps.length; j++) {
+          const t = imps[j]!;
+          if (seen[t] !== stamp && isLib[t] !== 0) {
+            seen[t] = stamp;
+            stack.push(t);
+          }
         }
+      }
     }
   }
   signals.library = library / ranges;

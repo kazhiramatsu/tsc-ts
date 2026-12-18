@@ -671,7 +671,7 @@ function normalizeMapperKind(r: TypeMapperKind): TypeMapperKind {
     ? TypeMapperKind.Unknown
     : r === TypeMapperKind.ThisArgument || r === TypeMapperKind.IndexedArray
       ? TypeMapperKind.Array
-      : r === TypeMapperKind.Prepend
+      : r === TypeMapperKind.Prepend || r === TypeMapperKind.ImpurePrepend || r === TypeMapperKind.ImpureMerged
         ? TypeMapperKind.Merged
         : r;
 }
@@ -699,9 +699,11 @@ export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: T
       return r !== 0 ? r : compareMapperTargets(c, a, b);
     }
     case TypeMapperKind.Merged: {
-      if (r1 === TypeMapperKind.Prepend) {
+      const p1 = r1 === TypeMapperKind.Prepend || r1 === TypeMapperKind.ImpurePrepend;
+      const p2 = r2 === TypeMapperKind.Prepend || r2 === TypeMapperKind.ImpurePrepend;
+      if (p1) {
         const a = m1 as PrependTypeMapper;
-        if (r2 === TypeMapperKind.Prepend) {
+        if (p2) {
           const b = m2 as PrependTypeMapper;
           const rs = compareTypes(c, a.source, b.source);
           if (rs !== 0) return rs;
@@ -717,7 +719,7 @@ export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: T
         const rt = compareTypes(c, a.target, bs.target);
         return rt !== 0 ? rt : compareTypeMappers(c, a.next, b.m2);
       }
-      if (r2 === TypeMapperKind.Prepend) {
+      if (p2) {
         const a = m1 as MergedTypeMapper;
         const b = m2 as PrependTypeMapper;
         const ak1 = normalizeMapperKind(a.m1.mapperKind);

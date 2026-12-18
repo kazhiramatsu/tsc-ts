@@ -261,10 +261,8 @@ export const enum RelationComparisonResult {
  * interned id otherwise), so `hi === 0` marks a free slot. `lo` holds the remaining 26 key bits
  * shifted left by 6, leaving the low 6 bits for `RelationComparisonResult`.
  */
-const emptyRelationSlots = new Int32Array(2);
-
 export class Relation {
-  slots: Int32Array = emptyRelationSlots;
+  slots: Int32Array = new Int32Array(2);
   mask = 0;
   private count = 0;
   private growAt = 0;
@@ -5555,6 +5553,7 @@ function isDeeplyNestedInRange(
     return false;
   }
   for (let i = s0; i < e0; i = (i + 1) | 0) {
+    if (c.fastMode && isEntry && ((count + (e0 - i)) | 0) < md) return false;
     let known = identities[i]! | 0;
     if (known === 0) {
       const s = stack[i]!;

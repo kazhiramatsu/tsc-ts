@@ -841,21 +841,27 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
   let sharedFlow: FlowNode | undefined = undefined;
   let frameClearedShared = false;
   let frameSteps = 0;
+  let walk = f.walk;
+  const flowMemo = c.flowMemo;
+  const fMemoHash = f.memoHash | 0;
+  const memoSym = f.memoSymbol;
+  const refIdentName = memoSym !== undefined ? (f.reference as Identifier).identifierName : undefined;
+  const refIdentText = refIdentName !== undefined ? refIdentName.text : '';
+  const fastAssignReject = refIdentName !== undefined && refIdentText !== 'this';
   for (;;) {
-    f.steps++;
     if (++frameSteps === flowWalkAnchorSteps) {
       f.anchorSteps++;
       if (f.keepsWalk && !f.lookedUp) {
         f.lookedUp = true;
         if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
         if (f.refKey !== '' && !hasKeyCharacterInName(c, f.reference)) {
-          f.walk = c.flowWalks.get(f.refKey);
+          walk = c.flowWalks.get(f.refKey);
+          f.walk = walk;
           // Only the first frame's nodes have the walk's result as their type.
           if (f.depth === 1) f.anchor = flow;
         }
       }
     }
-    const walk = f.walk;
     const flags = flow.flags;
     if ((flags & FlowFlags.Shared) !== 0) {
       // Shared nodes are cached for the duration of one walk.
@@ -865,6 +871,7 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         if (sharedCount - sharedStart >= sharedFlowIndexThreshold) {
           const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
           if (i !== undefined) {
+            f.steps += frameSteps;
             takeSharedFlowHit(c, f, i);
             if (memo) {
               if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
@@ -879,6 +886,7 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
           const sharedNodes = c.sharedFlowNodes;
           for (let i = sharedStart; i < sharedCount; i++) {
             if (sharedNodes[i]! === flow) {
+              f.steps += frameSteps;
               takeSharedFlowHit(c, f, i);
               if (memo) {
                 if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
@@ -903,16 +911,17 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
       t = complete(f, f.initialType);
     } else {
       if (memo && !f.memoBlocked && walk === undefined) {
-        const e = c.flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
+        const e = flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + fMemoHash) >>> flowMemoShift]!;
         if (
           e.flow === flow &&
-          e.symbol === f.memoSymbol &&
+          e.symbol === memoSym &&
           e.declaredType === f.declaredType &&
           e.initialType === f.initialType &&
           e.flowContainer === f.flowContainer
         ) {
           hit = tryApplyFlowMemoHit(c, f, e, frameSteps);
           if (hit !== 0) {
+            f.steps += frameSteps;
             if ((e.flags & 2) !== 0) frameClearedShared = true;
             if (hit === 1) {
               if (e.sharedCount !== 0 || sharedFlow !== undefined) hitSkippedShared = true;
@@ -940,6 +949,39 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         if (nextMax > f.maxDepth) f.maxDepth = nextMax;
         t = complete(f, walk.type);
       } else if ((flags & FlowFlags.Assignment) !== 0) {
+        if (fastAssignReject) {
+          const node = flow.node!;
+          const nk = node.kind;
+          if (nk === SyntaxKind.Identifier) {
+            const nName = (node as Identifier).identifierName;
+            if (nName !== refIdentName && nName.text !== refIdentText) {
+              flow = flow.antecedent!;
+              continue;
+            }
+          } else if (nk === SyntaxKind.VariableDeclaration) {
+            const vname = (node as VariableDeclaration).name;
+            if (vname !== undefined && vname.kind === SyntaxKind.Identifier) {
+              const nName = (vname as Identifier).identifierName;
+              if (
+                nName !== refIdentName &&
+                nName.text !== refIdentText &&
+                node.parent!.parent!.kind !== SyntaxKind.ForInStatement
+              ) {
+                flow = flow.antecedent!;
+                continue;
+              }
+            }
+          } else if (nk === SyntaxKind.BindingElement) {
+            const bname = (node as BindingElement).name;
+            if (bname !== undefined && bname.kind === SyntaxKind.Identifier) {
+              const nName = (bname as Identifier).identifierName;
+              if (nName !== refIdentName && nName.text !== refIdentText) {
+                flow = flow.antecedent!;
+                continue;
+              }
+            }
+          }
+        }
         const assigned = getTypeAtFlowAssignment(c, f, flow);
         if (assigned === undefined) {
           flow = flow.antecedent!;
@@ -1006,6 +1048,7 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         t = complete(f, convertAutoToAny(c, f.declaredType));
       }
     }
+    if (hit === 0) f.steps += frameSteps;
     const height = f.maxDepth - f.depth + 1;
     let keep = false;
     let pure = false;
