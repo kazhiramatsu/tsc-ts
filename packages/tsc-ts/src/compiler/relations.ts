@@ -5280,8 +5280,11 @@ export function isDeeplyNestedStackEntry(
   end: number,
   maxDepth: number,
 ): boolean {
-  if (end - start < maxDepth) return false;
-  return isDeeplyNestedInRange(c, stack[end - 1]!, true, stack, identities, start, end, maxDepth);
+  const s0 = start | 0;
+  const e0 = end | 0;
+  const md = maxDepth | 0;
+  if (e0 - s0 < md) return false;
+  return isDeeplyNestedInRange(c, stack[e0 - 1]!, true, stack, identities, s0, e0, md);
 }
 
 function isDeeplyNestedInRange(
@@ -5294,19 +5297,22 @@ function isDeeplyNestedInRange(
   end: number,
   maxDepth: number,
 ): boolean {
+  const s0 = start | 0;
+  const e0 = end | 0;
+  const md = maxDepth | 0;
   const target = getRecursionIdentityTarget(c, t);
   if ((target.flags & TypeFlags.Intersection) !== 0) {
-    if (isEntry) identities[end - 1] = -1;
+    if (isEntry) identities[e0 - 1] = -1;
     const types = typesOf(target);
-    for (let i = 0; i < types.length; i++)
-      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, start, end, maxDepth)) return true;
+    for (let i = 0; i < types.length; i = (i + 1) | 0)
+      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, s0, e0, md)) return true;
     return false;
   }
   const identity = getRecursionIdentityFromTarget(target) | 0;
-  if (isEntry) identities[end - 1] = identity;
+  if (isEntry) identities[e0 - 1] = identity;
   let count = 0;
   let lastTypeId = 0;
-  for (let i = start; i < end; i++) {
+  for (let i = s0; i < e0; i = (i + 1) | 0) {
     let known = identities[i]! | 0;
     if (known === 0) {
       const s = stack[i]!;
@@ -5315,30 +5321,33 @@ function isDeeplyNestedInRange(
         (sourceTarget.flags & TypeFlags.Intersection) !== 0 ? -1 : getRecursionIdentityFromTarget(sourceTarget) | 0;
       identities[i] = known;
       if (known >= 0 ? known === identity : hasMatchingRecursionIdentity(c, s, identity)) {
-        if (s.id >= lastTypeId) {
-          count++;
-          if (count >= maxDepth) return true;
+        const sid = s.id | 0;
+        if (sid >= lastTypeId) {
+          count = (count + 1) | 0;
+          if (count >= md) return true;
         }
-        lastTypeId = s.id;
+        lastTypeId = sid;
       }
       continue;
     }
     if (known >= 0) {
       if (known !== identity) continue;
       const s = stack[i]!;
-      if (s.id >= lastTypeId) {
-        count++;
-        if (count >= maxDepth) return true;
+      const sid = s.id | 0;
+      if (sid >= lastTypeId) {
+        count = (count + 1) | 0;
+        if (count >= md) return true;
       }
-      lastTypeId = s.id;
+      lastTypeId = sid;
     } else {
       const s = stack[i]!;
       if (hasMatchingRecursionIdentity(c, s, identity)) {
-        if (s.id >= lastTypeId) {
-          count++;
-          if (count >= maxDepth) return true;
+        const sid = s.id | 0;
+        if (sid >= lastTypeId) {
+          count = (count + 1) | 0;
+          if (count >= md) return true;
         }
-        lastTypeId = s.id;
+        lastTypeId = sid;
       }
     }
   }

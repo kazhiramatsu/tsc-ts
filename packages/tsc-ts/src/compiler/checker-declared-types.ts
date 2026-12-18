@@ -317,6 +317,11 @@ export function getInferTypeParameters(c: Checker, node: Node): Type[] {
 }
 
 export function getLocalTypeParametersOfClassOrInterfaceOrTypeAlias(c: Checker, symbol: Symbol): Type[] {
+  const existing = c.existingSymbolLinks(symbol);
+  if (existing !== undefined) {
+    const cached = existing.localTypeParameters;
+    if (cached !== undefined) return cached;
+  }
   let result: Type[] | undefined;
   for (let i = 0, n = declarationCount(symbol); i < n; i++) {
     const node = declarationAt(symbol, i);
@@ -333,7 +338,9 @@ export function getLocalTypeParametersOfClassOrInterfaceOrTypeAlias(c: Checker, 
       }
     }
   }
-  return result ?? emptyTypes;
+  const params = result ?? emptyTypes;
+  if (params.length !== 0) c.symbolLinks(symbol).localTypeParameters = params;
+  return params;
 }
 
 function appendLocalTypeParameters(c: Checker, types: Type[], symbol: Symbol): Type[] {

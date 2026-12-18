@@ -282,7 +282,9 @@ function resolveObjectTypeMembers(
     mapper =
       thisArgument !== undefined
         ? newThisArgumentTypeMapper(typeParameters, typeArguments, thisArgument)
-        : newTypeMapper(typeParameters, typeArguments);
+        : typeParameters.length === 1
+          ? c.getSimpleTypeMapper(typeParameters[0]!, typeArguments[0]!)
+          : newTypeMapper(typeParameters, typeArguments);
     pending = pendingInstantiatedTable(c, source, mapper);
     members = pending === undefined ? instantiateSymbolTable(c, declared.declaredMembers, mapper) : undefined;
     callSignatures = instantiateSignatures(c, declared.declaredCallSignatures, mapper);
@@ -295,7 +297,6 @@ function resolveObjectTypeMembers(
   if (c.fastMode && instantiated && pending === undefined && members === undefined && baseTypes.length !== 0) {
     pending = new PendingInstantiatedMembers(
       c,
-      undefined,
       emptySymbols,
       mapper!,
       emptyStateWords,
@@ -397,8 +398,6 @@ class PendingExtraBases {
 
 export class PendingInstantiatedMembers extends PendingMembers {
   readonly c: Checker;
-  /** References: the declared members of the class or interface, by name. */
-  readonly sourceTable: SymbolTable | undefined;
   /** Anonymous properties in their original list, or the declared members in table order. */
   readonly sourceMembers: Symbol[];
   readonly mapper: TypeMapper;
@@ -409,13 +408,10 @@ export class PendingInstantiatedMembers extends PendingMembers {
   /** Position of each member of the source by name (shared by all instantiations of the source). */
   readonly positions: Map<string, number>;
   /**
-   * What a reference inherits, per base type as far as resolution has come (`baseCount` bases): a
-   * base whose own pending table is complete (its properties are read on demand), or an intersection
-   * base in `--fast` mode, or else the base's properties as read when tsgo reads them.
+   * Low 8 bits: `PendingFlags`; upper 24 bits: `baseCount` (number of inherited bases recorded).
+   * Packing both into one int32 shrinks `PendingInstantiatedMembers` from 144B to 128B.
    */
-  baseCount: number;
-  /** Packed PendingFlags bitfield (replaces boxed boolean fields). */
-  pendingFlags: number;
+  baseAndFlags: number;
   /** Base 0: `Type` when `PendingFlags.FirstBaseIsType` is set, else `Symbol[]` properties. */
   firstBase: Type | Symbol[] | undefined;
   /** Bases 1+ and `--fast` cached orderedProperties, allocated on demand. */
@@ -431,7 +427,6 @@ export class PendingInstantiatedMembers extends PendingMembers {
 
   constructor(
     c: Checker,
-    sourceTable: SymbolTable | undefined,
     sourceMembers: Symbol[],
     mapper: TypeMapper,
     states: Int32Array,
@@ -442,17 +437,15 @@ export class PendingInstantiatedMembers extends PendingMembers {
   ) {
     super();
     this.sourceMembers = sourceMembers;
-    this.pendingFlags =
+    this.baseAndFlags =
       ((hasOwnMembers ? PendingFlags.HasOwnMembers : 0) |
         (hasRequiredOwnMembers ? PendingFlags.HasRequiredOwnMembers : 0)) |
       0;
     this.c = c;
-    this.sourceTable = sourceTable;
     this.mapper = mapper;
     this.states = states;
     this.state0 = state0 | 0;
     this.positions = positions;
-    this.baseCount = 0;
     this.firstBase = undefined;
     this.extraBases = undefined;
     this.firstPos = -1;
@@ -469,14 +462,16 @@ export class PendingInstantiatedMembers extends PendingMembers {
 
   /** Records the next base: `base` where its pending table is complete (or lazy intersection), else its `properties`. */
   addBase(base: Type | undefined, properties: Symbol[] | undefined): void {
-    const count = this.baseCount;
+    const bf = this.baseAndFlags;
+    const count = bf >>> 8;
+    let nextBf = bf;
     if (count === 0) {
       if (base !== undefined) {
         this.firstBase = base;
-        this.pendingFlags |= PendingFlags.FirstBaseIsType;
+        nextBf |= PendingFlags.FirstBaseIsType;
       } else {
         this.firstBase = properties;
-        this.pendingFlags &= ~PendingFlags.FirstBaseIsType;
+        nextBf &= ~PendingFlags.FirstBaseIsType;
       }
     } else if (count === 1) {
       const ex = this.ensureExtra();
@@ -491,12 +486,12 @@ export class PendingInstantiatedMembers extends PendingMembers {
       ex.otherBases.push(base);
       ex.otherBaseProperties.push(properties);
     }
-    this.baseCount = (count + 1) | 0;
+    this.baseAndFlags = (nextBf + 256) | 0;
   }
 
   /** The base at `index` where its pending table is complete (or lazy intersection), else undefined. */
   private baseAt(index: number): Type | undefined {
-    if (index === 0) return (this.pendingFlags & PendingFlags.FirstBaseIsType) !== 0 ? (this.firstBase as Type) : undefined;
+    if (index === 0) return (this.baseAndFlags & PendingFlags.FirstBaseIsType) !== 0 ? (this.firstBase as Type) : undefined;
     const ex = this.extraBases!;
     return index === 1 ? ex.secondBase : ex.otherBases[index - 2];
   }
@@ -572,7 +567,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
     return source;
   }
 
-  private ownMemberInstantiate(pos: number, source: Symbol): Symbol {
+  ownMemberInstantiate(pos: number, source: Symbol): Symbol {
     pos = pos | 0;
     const symbol = newInstantiatedSymbol(this.c, source, this.mapper);
     if (this.firstInstantiated === undefined) {
@@ -601,17 +596,29 @@ export class PendingInstantiatedMembers extends PendingMembers {
     if (first !== undefined && first.name === name) return first;
     const second = this.secondInstantiated;
     if (second !== undefined && second.name === name) return second;
-    if (this.baseCount === 0) return this.ownMember(name);
+    if ((this.baseAndFlags >>> 8) === 0) return this.ownMember(name);
     return this.getSlow(name);
   }
 
-  private getSlow(name: string): Symbol | undefined {
-    let existing = this.ownMember(name);
-    // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
-    if (existing !== undefined) return existing;
-    const count = this.baseCount;
-    // addInheritedMembers: a base property replaces a missing or non-value member.
-    for (let i = 0; i < count; i++) {
+  /** Looks up `name` in inherited bases only, after the caller already proved no own member matches. */
+  getInheritedOnly(name: string): Symbol | undefined {
+    const bf = this.baseAndFlags | 0;
+    const count = bf >>> 8;
+    if (count === 1) {
+      let inherited: Symbol | undefined;
+      if ((bf & PendingFlags.FirstBaseIsType) !== 0) {
+        const base = this.firstBase as Type;
+        inherited =
+          (base.flags & TypeFlags.Object) !== 0
+            ? getInheritedProperty(this.c, base as StructuredType, name)
+            : getPropertyOfTypeEx(this.c, base, name, true, false);
+      } else {
+        inherited = findProperty(this.c, this.firstBase as Symbol[], name);
+      }
+      return inherited !== undefined && !isStaticPrivateIdentifierProperty(inherited) ? inherited : undefined;
+    }
+    let existing: Symbol | undefined;
+    for (let i = 0; i < count; i = (i + 1) | 0) {
       if (existing !== undefined && (existing.flags & SymbolFlags.Value) !== 0) break;
       const base = this.baseAt(i);
       const inherited =
@@ -623,6 +630,13 @@ export class PendingInstantiatedMembers extends PendingMembers {
       if (inherited !== undefined && !isStaticPrivateIdentifierProperty(inherited)) existing = inherited;
     }
     return existing;
+  }
+
+  private getSlow(name: string): Symbol | undefined {
+    const existing = this.ownMember(name);
+    // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
+    if (existing !== undefined) return existing;
+    return this.getInheritedOnly(name);
   }
 
   /**
@@ -638,7 +652,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
       const position = this.positions.get(name);
       if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
     }
-    const count = this.baseCount;
+    const count = this.baseAndFlags >>> 8;
     if (count === 0) return false;
     for (let i = 0; i < count; i++) {
       const base = this.baseAt(i);
@@ -666,15 +680,15 @@ export class PendingInstantiatedMembers extends PendingMembers {
    * or when no lazy ordering is available.
    */
   lazyPropertiesInOrder(t: StructuredType): Symbol[] | undefined {
-    if ((this.pendingFlags & PendingFlags.Resolving) !== 0) return undefined;
-    if ((this.pendingFlags & PendingFlags.HasBases) === 0) {
+    if ((this.baseAndFlags & PendingFlags.Resolving) !== 0) return undefined;
+    if ((this.baseAndFlags & PendingFlags.HasBases) === 0) {
       const order = this.namedMemberOrder(t.symbol);
       return order !== undefined ? order.declaredProperties : undefined;
     }
     const ex = this.extraBases;
     if (ex !== undefined && ex.orderedProperties !== undefined) return ex.orderedProperties;
     const c = this.c;
-    const count = this.baseCount;
+    const count = this.baseAndFlags >>> 8;
     // Fast single-base reuse across instantiations of the same generic class/interface:
     // when the base returns the same cached property array reference, the sorted order is identical.
     let singleBaseProps: Symbol[] | undefined;
@@ -762,7 +776,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
   ownTable(): SymbolTable {
     const table = new Map<string, Symbol>();
     if (this.sourceMembers.length === 0) return table;
-    if (this.sourceTable === undefined) {
+    const sourceTable = this.owner !== undefined ? this.owner.declaredMembers : undefined;
+    if (sourceTable === undefined) {
       const list = this.sourceMembers;
       for (let i = 0; i < list.length; i++) {
         const source = list[i]!;
@@ -779,7 +794,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
       return table;
     }
     let i = 0;
-    for (const [id, source] of this.sourceTable) {
+    for (const [id, source] of sourceTable) {
       if (this.state(i) !== MemberState.Skipped) table.set(id, this.memberAt(i, source));
       i++;
     }
@@ -789,7 +804,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
   materialize(t: StructuredType): void {
     const c = this.c;
     t.pendingMembers = undefined;
-    const hasBases = (this.pendingFlags & PendingFlags.HasBases) !== 0;
+    const hasBases = (this.baseAndFlags & PendingFlags.HasBases) !== 0;
     if (!hasBases) {
       // The properties are the source's named members, in the order cached for the source
       // (`NamedMemberOrder`), and they are all of the table, which is built only when asked for.
@@ -826,9 +841,10 @@ export class PendingInstantiatedMembers extends PendingMembers {
     }
     // While the bases are resolved, tsgo's `properties` holds the own members and its table
     // grows by each base as it is resolved; the rest of resolution continues eagerly.
-    const resolving = (this.pendingFlags & PendingFlags.Resolving) !== 0;
+    const resolving = (this.baseAndFlags & PendingFlags.Resolving) !== 0;
     const ownProperties = resolving ? getNamedMembers(c, members, t.symbol) : undefined;
-    for (let i = 0; i < this.baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
+    const baseCount = this.baseAndFlags >>> 8;
+    for (let i = 0; i < baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
     t.membersValue = members;
     t.propertiesValue = ownProperties ?? getNamedMembers(c, members, t.symbol);
   }
@@ -1107,7 +1123,6 @@ function pendingInstantiatedTable(
   }
   const pending = new PendingInstantiatedMembers(
     c,
-    table,
     members,
     mapper,
     states,
@@ -1169,7 +1184,6 @@ function pendingInstantiatedList(c: Checker, list: Symbol[], mapper: TypeMapper)
     }
     return new PendingInstantiatedMembers(
       c,
-      undefined,
       list,
       mapper,
       emptyStateWords,
@@ -1194,7 +1208,6 @@ function pendingInstantiatedList(c: Checker, list: Symbol[], mapper: TypeMapper)
   if ((len & 15) !== 0) states[len >> 4] = word;
   return new PendingInstantiatedMembers(
     c,
-    undefined,
     list,
     mapper,
     states,
@@ -1282,7 +1295,7 @@ export function hasResolvedProperties(t: StructuredType): boolean {
   if (pending !== undefined && pending.materializedProperties === undefined) {
     // Own members are all properties; with none, what the bases add decides.
     if (pending instanceof PendingInstantiatedMembers) {
-      const pf = pending.pendingFlags;
+      const pf = pending.baseAndFlags;
       if ((pf & PendingFlags.Resolving) === 0) {
         if ((pf & PendingFlags.HasOwnMembers) !== 0) return true;
         if ((pf & PendingFlags.HasBases) === 0) return false;
@@ -1336,7 +1349,7 @@ export function resolvedPropertiesAreOptional(t: StructuredType): boolean {
   const pending = t.pendingMembers;
   if (pending !== undefined && pending.materializedProperties === undefined) {
     if (pending instanceof PendingInstantiatedMembers) {
-      const pf = pending.pendingFlags;
+      const pf = pending.baseAndFlags;
       if ((pf & PendingFlags.Resolving) === 0) {
         // A required own member is in the table whatever the bases add.
         if ((pf & PendingFlags.HasRequiredOwnMembers) !== 0) return false;
@@ -1377,7 +1390,7 @@ function resolvePendingObjectTypeMembers(
     return;
   }
   // The members are set once the bases are added: a recursive request for them resolves them again.
-  pending.pendingFlags = (pending.pendingFlags | PendingFlags.HasBases | PendingFlags.Resolving) | 0;
+  pending.baseAndFlags = (pending.baseAndFlags | PendingFlags.HasBases | PendingFlags.Resolving) | 0;
   for (const baseType of baseTypes) {
     const instantiatedBaseType =
       thisArgument !== undefined
@@ -1395,7 +1408,7 @@ function resolvePendingObjectTypeMembers(
         if (
           basePending !== undefined &&
           basePending.materializedProperties === undefined &&
-          !(basePending instanceof PendingInstantiatedMembers && (basePending.pendingFlags & PendingFlags.Resolving) !== 0)
+          !(basePending instanceof PendingInstantiatedMembers && (basePending.baseAndFlags & PendingFlags.Resolving) !== 0)
         )
           lazyBase = resolved;
       }
@@ -1422,7 +1435,7 @@ function resolvePendingObjectTypeMembers(
       if (added !== undefined) indexInfos = indexInfos.concat(added);
     }
   }
-  pending.pendingFlags = (pending.pendingFlags & ~PendingFlags.Resolving) | 0;
+  pending.baseAndFlags = (pending.baseAndFlags & ~PendingFlags.Resolving) | 0;
   setPendingStructuredTypeMembers(c, t, pending, callSignatures, constructSignatures, indexInfos);
 }
 
@@ -2465,10 +2478,8 @@ function getPropertyOfPendingMembers(
     if (hit === undefined) {
       const position = pending.positions.get(name);
       if (position === undefined) {
-        if (pending.baseCount === 0) {
-          if (skipObjectFunctionPropertyAugment) return undefined;
-          const allAug = c.augmentMemberNames;
-          if (allAug !== undefined && !allAug.has(name)) return undefined;
+        if ((pending.baseAndFlags >>> 8) !== 0) {
+          hit = pending.getInheritedOnly(name);
         }
       } else {
         const pos = position | 0;
@@ -2486,10 +2497,9 @@ function getPropertyOfPendingMembers(
         } else if (st === MemberState.Instantiated) {
           const byPos = pending.instantiatedByPos;
           if (byPos !== undefined) hit = byPos[pos];
-        } else if (st === MemberState.Skipped && pending.baseCount === 0) {
-          if (skipObjectFunctionPropertyAugment) return undefined;
-          const allAug = c.augmentMemberNames;
-          if (allAug !== undefined && !allAug.has(name)) return undefined;
+          if (hit === undefined) hit = pending.ownMemberInstantiate(pos, pending.sourceMembers[pos]!);
+        } else if ((pending.baseAndFlags >>> 8) !== 0) {
+          hit = pending.getInheritedOnly(name);
         }
       }
     }
@@ -2498,6 +2508,10 @@ function getPropertyOfPendingMembers(
       const tSym = t.symbol;
       if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
         return hit;
+    } else {
+      if (skipObjectFunctionPropertyAugment) return undefined;
+      const allAug = c.augmentMemberNames;
+      if (allAug !== undefined && !allAug.has(name)) return undefined;
     }
   } else if (pending instanceof PropertyMembers) {
     const names = pending.names;
@@ -2515,6 +2529,18 @@ function getPropertyOfPendingMembers(
         const allAug = c.augmentMemberNames;
         if (allAug !== undefined && !allAug.has(name)) return undefined;
       }
+    }
+  } else {
+    const hit = pending.get(name);
+    if (hit !== undefined) {
+      if (includeTypeOnlyMembers) return hit;
+      const tSym = t.symbol;
+      if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+        return hit;
+    } else {
+      if (skipObjectFunctionPropertyAugment) return undefined;
+      const allAug = c.augmentMemberNames;
+      if (allAug !== undefined && !allAug.has(name)) return undefined;
     }
   }
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
@@ -2539,7 +2565,7 @@ function getPropertyOfTypeExSlow(
       pending === undefined
         ? resolved.membersValue?.get(name)
         : pending instanceof PendingInstantiatedMembers
-          ? pending.baseCount === 0
+          ? (pending.baseAndFlags >>> 8) === 0
             ? pending.ownMember(name)
             : pending.get(name)
           : pending instanceof PropertyMembers
@@ -3218,10 +3244,16 @@ export function getSignaturesOfType(c: Checker, t: Type, kind: SignatureKind): S
 }
 
 export function getSignaturesOfStructuredType(c: Checker, t: Type, kind: SignatureKind): Signature[] {
-  if ((t.flags & TypeFlags.StructuredType) === 0) return emptySignatures;
+  const flags = t.flags;
+  if ((flags & TypeFlags.StructuredType) === 0) return emptySignatures;
+  const oflags = t.objectFlags;
   // Mapped types never have call or construct signatures; in `--fast` mode avoid resolving their
   // members solely to answer a signature query.
-  if (c.fastMode && (t.objectFlags & ObjectFlags.Mapped) !== 0) return emptySignatures;
+  if (c.fastMode && (oflags & ObjectFlags.Mapped) !== 0) return emptySignatures;
+  if ((flags & TypeFlags.Object) !== 0 && (oflags & (ObjectFlags.MembersResolved | ObjectFlags.SideState)) === ObjectFlags.MembersResolved) {
+    const st = t as StructuredType;
+    return kind === SignatureKind.Call ? st.callSignatures : st.constructSignatures;
+  }
   const resolved = resolveStructuredTypeMembers(c, t);
   return kind === SignatureKind.Call ? resolved.callSignatures : resolved.constructSignatures;
 }
@@ -3510,7 +3542,9 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
   const skipped = getCostliestConstituent(c, t);
   // The other constituents' properties by name, without repeating a symbol.
   // Most names appear in a single constituent: keep a single Symbol directly to avoid 1-element arrays.
-  const byName = new Map<string, Symbol | Symbol[]>();
+  let byName = c.neverPropByName;
+  if (byName !== undefined) c.neverPropByName = undefined;
+  else byName = new Map<string, Symbol | Symbol[]>();
   for (const current of t.types) {
     if (current === skipped) continue;
     for (const prop of getPropertiesOfType(c, current)) {
@@ -3529,6 +3563,7 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
     skippedType = getApparentType(c, skipped);
     if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
   }
+  let foundNever = false;
   for (const [name, entry] of byName) {
     let hasLiteralOrPrivate = false;
     if (Array.isArray(entry)) {
@@ -3545,9 +3580,14 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
     }
     if (!hasLiteralOrPrivate) continue;
     const combined = getPropertyOfUnionOrIntersectionType(c, t, name, true);
-    if (combined !== undefined && isNeverReducedProperty(c, combined)) return true;
+    if (combined !== undefined && isNeverReducedProperty(c, combined)) {
+      foundNever = true;
+      break;
+    }
   }
-  return false;
+  byName.clear();
+  if (c.neverPropByName === undefined) c.neverPropByName = byName;
+  return foundNever;
 }
 
 function isLiteralOrPrivateProperty(c: Checker, prop: Symbol): boolean {
@@ -3584,9 +3624,9 @@ function getCostliestConstituent(c: Checker, t: IntersectionType): Type | undefi
         costliestPending = size;
       }
     } else if (pending !== undefined && pending.materializedProperties === undefined) {
-      if (16 > costliestPending) {
+      if (64 > costliestPending) {
         costliest = current;
-        costliestPending = 16;
+        costliestPending = 64;
       }
     } else if (costliestPending === 0 && resolved.propertiesValue.length > costliestProperties) {
       costliest = current;

@@ -414,7 +414,7 @@ function diagnosticAtFirstToken(g: GrammarChecker, node: Node, message: Diagnost
 }
 
 function addRelated(diagnostic: Diagnostic, node: Node, message: DiagnosticMessage): void {
-  diagnostic.relatedInformation.push(createDiagnosticForNode(node, message, []));
+  diagnostic.addRelatedInfo(createDiagnosticForNode(node, message, []));
 }
 
 // ---- Dispatch
@@ -3985,7 +3985,7 @@ class RegularExpressionErrorReporter extends ScannerErrorReporter {
       start === lastError.pos &&
       length === lastError.end - lastError.pos
     ) {
-      lastError.relatedInformation.push(new Diagnostic(undefined, start, start + length, message, args));
+      lastError.addRelatedInfo(new Diagnostic(undefined, start, start + length, message, args));
     } else if (lastError === undefined || start !== lastError.pos) {
       const diagnostic = new Diagnostic(this.g.file.diagnosticFile(), start, start + length, message, args);
       this.lastError = diagnostic;

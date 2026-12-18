@@ -1224,12 +1224,19 @@ export class Parser extends ScannerErrorReporter {
   /** Appends `list` directly into `this.childNodes` and returns a `NodeList` without an intermediate array. */
   private closeNodeList(pos: number, list: Node[]): NodeList {
     this.listDepth--;
-    const length = list.length;
+    const length = list.length | 0;
     const end = this.nodePos();
     if (length === 0) return new NodeList(pos, end, emptyListNodes);
     const childNodes = this.childNodes;
-    const start = childNodes.length;
-    for (let i = 0; i < length; i++) childNodes.push(list[i]!);
+    const start = childNodes.length | 0;
+    if (length === 1) {
+      childNodes.push(list[0]!);
+    } else if (length === 2) {
+      childNodes.push(list[0]!);
+      childNodes.push(list[1]!);
+    } else {
+      for (let i = 0; i < length; i = (i + 1) | 0) childNodes.push(list[i]!);
+    }
     list.length = 0;
     return NodeList.fromSlots(childNodes, start, length, pos, end);
   }
@@ -2548,7 +2555,6 @@ export class Parser extends ScannerErrorReporter {
     jsdoc: JSDocScannerInfo,
     modifiers: ModifierList | undefined,
   ): Node | undefined {
-    const state = this.mark();
     if (
       this.token() === SyntaxKind.ConstructorKeyword ||
       (this.token() === SyntaxKind.StringLiteral &&
@@ -2568,7 +2574,6 @@ export class Parser extends ScannerErrorReporter {
       this.checkJSSyntax(result);
       return result;
     }
-    this.rewind(state);
     return undefined;
   }
 
@@ -3451,12 +3456,16 @@ export class Parser extends ScannerErrorReporter {
   }
 
   tryParseConstraintOfInferType(): TypeNode | undefined {
-    const state = this.mark();
-    if (this.parseOptional(SyntaxKind.ExtendsKeyword)) {
-      const constraint = this.parseTypeInConditionalContext(true);
-      if (this.inDisallowConditionalTypesContext() || this.token() !== SyntaxKind.QuestionToken) return constraint;
+    if (this.token() !== SyntaxKind.ExtendsKeyword) return undefined;
+    const state = this.beginSpeculation();
+    this.nextToken();
+    const constraint = this.parseTypeInConditionalContext(true);
+    if (this.inDisallowConditionalTypesContext() || this.token() !== SyntaxKind.QuestionToken) {
+      this.endSpeculation(state);
+      return constraint;
     }
     this.rewind(state);
+    this.endSpeculation(state);
     return undefined;
   }
 
@@ -4916,9 +4925,10 @@ export class Parser extends ScannerErrorReporter {
       token === SyntaxKind.LessThanToken ||
       token === SyntaxKind.AsyncKeyword
     ) {
-      const state = this.mark();
+      const state = this.beginSpeculation();
       const result = this.nextIsParenthesizedArrowFunctionExpression();
       this.rewind(state);
+      this.endSpeculation(state);
       return result;
     }
     // Error recovery: a standalone `=>` is likely an arrow function.
@@ -4995,9 +5005,10 @@ export class Parser extends ScannerErrorReporter {
     // A definite arrow function doesn't need a following `=>` or `{`. Otherwise parse without
     // ambiguity, returning undefined if this could be an expression.
     if (tristate === Tristate.True) return this.parseParenthesizedArrowFunctionExpression(true, true);
-    const state = this.mark();
+    const state = this.beginSpeculation();
     const result = this.parsePossibleParenthesizedArrowFunctionExpression(allowReturnTypeInArrowFunction);
     if (result === undefined) this.rewind(state);
+    this.endSpeculation(state);
     return result;
   }
 
@@ -5866,7 +5877,7 @@ export class Parser extends ScannerErrorReporter {
       (this.token() !== SyntaxKind.LessThanToken && this.token() !== SyntaxKind.LessThanLessThanToken)
     )
       return undefined;
-    const state = this.mark();
+    const state = this.beginSpeculation();
     if (this.reScanLessThanToken() === SyntaxKind.LessThanToken) {
       this.nextToken();
       const typeArguments = this.parseDelimitedList(ParsingContext.TypeArguments, ListElement.Type);
@@ -5875,10 +5886,14 @@ export class Parser extends ScannerErrorReporter {
         this.nextToken();
         // Followed by `(` or a template, as in `f<number>(42)`, prefer type arguments over a
         // relational expression.
-        if (this.canFollowTypeArgumentsInExpression()) return typeArguments;
+        if (this.canFollowTypeArgumentsInExpression()) {
+          this.endSpeculation(state);
+          return typeArguments;
+        }
       }
     }
     this.rewind(state);
+    this.endSpeculation(state);
     return undefined;
   }
 

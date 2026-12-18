@@ -2968,6 +2968,16 @@ export class SymbolLinks implements ProgramLifetime {
     this.rare().typeParameters = value;
   }
 
+  get localTypeParameters(): Type[] | undefined {
+    const rare = this.rareLinks;
+    return rare === undefined ? undefined : rare.localTypeParameters;
+  }
+
+  set localTypeParameters(value: Type[] | undefined) {
+    if (value === undefined && this.rareLinks === undefined) return;
+    this.rare().localTypeParameters = value;
+  }
+
   get instantiations(): Map<string, Type> | undefined {
     const rare = this.rareLinks;
     return rare === undefined ? undefined : rare.instantiations;
@@ -3131,6 +3141,8 @@ export class RareSymbolLinks implements ProgramLifetime {
   lateSymbol: Symbol | undefined;
   /** Type parameters of a type alias. */
   typeParameters: Type[] | undefined;
+  /** Cached local type parameters for `getLocalTypeParametersOfClassOrInterfaceOrTypeAlias`. */
+  localTypeParameters: Type[] | undefined;
   /** Instantiations of a generic type alias. */
   instantiations: Map<string, Type> | undefined;
   interfaceChecked: boolean;
@@ -3160,6 +3172,7 @@ export class RareSymbolLinks implements ProgramLifetime {
     this.exportsChecked = false;
     this.lateSymbol = undefined;
     this.typeParameters = undefined;
+    this.localTypeParameters = undefined;
     this.instantiations = undefined;
     this.interfaceChecked = false;
     this.indexSignaturesChecked = false;

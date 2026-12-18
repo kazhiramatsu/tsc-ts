@@ -799,7 +799,11 @@ export function getSignatureInstantiationWithoutFillingInTypeArguments(
 export function createSignatureInstantiation(c: Checker, sig: Signature, typeArguments: Type[]): Signature {
   const typeParameters: Type[] = [];
   for (const tp of sig.typeParameters) typeParameters.push(instantiateType(c, tp, (tp as TypeParameter).mapper));
-  return instantiateSignatureEx(c, sig, newTypeMapper(typeParameters, typeArguments), true);
+  const mapper =
+    typeParameters.length === 1
+      ? c.getSimpleTypeMapper(typeParameters[0]!, typeArguments[0]!)
+      : newTypeMapper(typeParameters, typeArguments);
+  return instantiateSignatureEx(c, sig, mapper, true);
 }
 
 export function getErasedSignature(c: Checker, signature: Signature): Signature {

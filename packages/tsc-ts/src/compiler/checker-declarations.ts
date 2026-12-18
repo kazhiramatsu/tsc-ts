@@ -145,6 +145,7 @@ import { checkJSDocFullSignature, checkJSDocFullSignatureType } from './checker-
 import { checkAliasSymbol } from './checker-modules.js';
 import { checkDecorators } from './checker-decorators.js';
 import {
+  declarationAt,
   declarationCount,
   getDeclarations,
   getSymbolId,
@@ -870,16 +871,20 @@ export function checkEnumDeclaration(c: Checker, node: Node): void {
   const links = c.symbolLinks(symbol);
   if (links.enumChecked) return;
   links.enumChecked = true;
-  if (declarationCount(symbol) > 1) {
+  const declCount = declarationCount(symbol);
+  if (declCount > 1) {
     // Reported against the first enum declaration, whichever declaration is checked first.
     const enumIsConst = isEnumConst(getDeclarationOfKind(symbol, SyntaxKind.EnumDeclaration)!);
-    for (const d of getDeclarations(symbol))
+    for (let i = 0; i < declCount; i++) {
+      const d = declarationAt(symbol, i);
       if (d.kind === SyntaxKind.EnumDeclaration && isEnumConst(d) !== enumIsConst)
         c.error(getNameOfDeclaration(d), Diagnostics.Enum_declarations_must_all_be_const_or_non_const);
+    }
   }
   // Only one declaration of a merged enum may continue automatic numbering from zero.
   let seenEnumMissingInitialInitializer = false;
-  for (const d of getDeclarations(symbol)) {
+  for (let i = 0; i < declCount; i++) {
+    const d = declarationAt(symbol, i);
     if (d.kind !== SyntaxKind.EnumDeclaration) continue;
     const members = (d as EnumDeclaration).members;
     if (members.length === 0 || getInitializer(members.slots[members.start + 0]!) !== undefined) continue;

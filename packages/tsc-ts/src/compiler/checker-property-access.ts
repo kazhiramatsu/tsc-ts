@@ -101,7 +101,7 @@ import {
   getResolvedSymbol,
 } from './checker-expressions.js';
 import { isJSLiteralType, isThisPropertyAccessInConstructor } from './checker-javascript.js';
-import { CheckFlags, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+import { CheckFlags, declarationAt, declarationCount, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
 
 export function checkPropertyAccessExpressionOrQualifiedName(
   c: Checker,
@@ -612,7 +612,7 @@ function checkPropertyAccessibilityAtLocation(
 }
 
 function hasClassInstancePropertyDeclaration(symbol: Symbol): boolean {
-  for (const d of getDeclarations(symbol)) if (isClassInstanceProperty(d)) return true;
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) if (isClassInstanceProperty(declarationAt(symbol, i))) return true;
   return false;
 }
 

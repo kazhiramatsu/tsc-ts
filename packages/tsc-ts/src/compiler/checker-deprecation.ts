@@ -218,7 +218,10 @@ function isUncalledFunctionReference(c: Checker, node: Node, symbol: Symbol): bo
       node.kind === SyntaxKind.Identifier &&
       hasMatchingArgument(c, parent, node)
     );
-  for (const d of getDeclarations(symbol)) if (isFunctionLikeKind(d.kind) && !isDeprecatedDeclaration(d)) return false;
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
+    if (isFunctionLikeKind(d.kind) && !isDeprecatedDeclaration(d)) return false;
+  }
   return true;
 }
 

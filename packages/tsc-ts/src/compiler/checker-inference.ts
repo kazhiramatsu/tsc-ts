@@ -471,8 +471,10 @@ export function someInferenceHasCandidatesOrDefault(inferences: InferenceInfo[])
 function hasTypeParameterDefault(tp: Type): boolean {
   const symbol = tp.symbol;
   if (symbol === undefined) return false;
-  for (const d of getDeclarations(symbol))
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (d.kind === SyntaxKind.TypeParameter && (d as TypeParameterDeclaration).defaultType !== undefined) return true;
+  }
   return false;
 }
 
@@ -503,9 +505,122 @@ class FastInferEntry {
   }
 }
 
-const FastInferSlots = 2048;
-const FastInferMask = FastInferSlots - 1;
-const FastInferStride = 16;
+const FastInferMaxInfos = 8;
+const FastInferMaxKeyWords = 128;
+
+/**
+ * Exact open-addressed word-arena hash table for `--fast` inference memoization (ported from tsrs
+ * `infermemo.rs`): supports up to 8 inference infos and non-empty initial candidate lists without
+ * string key allocation or direct-mapped evictions.
+ */
+export class FastInferMemo {
+  private slots = new Int32Array(256);
+  private mask = 255;
+  private growAt = 128;
+  private words = new Int32Array(1024);
+  private wordsLen = 0;
+  private starts = new Int32Array(128);
+  private lens = new Int32Array(128);
+  private hashes = new Int32Array(128);
+  private entries: (FastInferEntry | undefined)[] = [];
+  readonly keyPool: Int32Array[] = [];
+
+  lookup(hash: number, key: Int32Array, keyLen: number): number {
+    const h = hash | 0;
+    const slots = this.slots;
+    const mask = this.mask;
+    const hashes = this.hashes;
+    const lens = this.lens;
+    const starts = this.starts;
+    const words = this.words;
+    let i = (h ^ (h >>> 15)) & mask;
+    for (;;) {
+      const e1 = slots[i]! | 0;
+      if (e1 === 0) return -1;
+      const idx = (e1 - 1) | 0;
+      if ((hashes[idx]! | 0) === h && (lens[idx]! | 0) === keyLen) {
+        const st = starts[idx]! | 0;
+        let k = 0;
+        for (; k < keyLen; k = (k + 1) | 0) {
+          if ((words[(st + k) | 0]! | 0) !== (key[k]! | 0)) break;
+        }
+        if (k === keyLen) return idx;
+      }
+      i = (i + 1) & mask;
+    }
+  }
+
+  entryAt(idx: number): FastInferEntry | undefined {
+    return this.entries[idx];
+  }
+
+  invalidate(idx: number): void {
+    this.entries[idx] = undefined;
+  }
+
+  set(hash: number, key: Int32Array, keyLen: number, entry: FastInferEntry): void {
+    const h = hash | 0;
+    const existing = this.lookup(h, key, keyLen);
+    if (existing >= 0) {
+      this.entries[existing] = entry;
+      return;
+    }
+    const idx = this.entries.length | 0;
+    if (idx === this.starts.length) {
+      const ncap = idx << 1;
+      const ns = new Int32Array(ncap);
+      ns.set(this.starts);
+      this.starts = ns;
+      const nl = new Int32Array(ncap);
+      nl.set(this.lens);
+      this.lens = nl;
+      const nh = new Int32Array(ncap);
+      nh.set(this.hashes);
+      this.hashes = nh;
+    }
+    const need = (this.wordsLen + keyLen) | 0;
+    if (need > this.words.length) {
+      let ncap = this.words.length << 1;
+      while (ncap < need) ncap <<= 1;
+      const nw = new Int32Array(ncap);
+      nw.set(this.words);
+      this.words = nw;
+    }
+    const st = this.wordsLen | 0;
+    const words = this.words;
+    for (let k = 0; k < keyLen; k = (k + 1) | 0) words[(st + k) | 0] = key[k]! | 0;
+    this.wordsLen = need;
+    this.starts[idx] = st;
+    this.lens[idx] = keyLen | 0;
+    this.hashes[idx] = h;
+    this.entries.push(entry);
+    const slots = this.slots;
+    const mask = this.mask;
+    let i = (h ^ (h >>> 15)) & mask;
+    while ((slots[i]! | 0) !== 0) i = (i + 1) & mask;
+    slots[i] = (idx + 1) | 0;
+    if (this.entries.length > this.growAt) this.grow();
+  }
+
+  private grow(): void {
+    const oldSlots = this.slots;
+    const newCap = oldSlots.length << 1;
+    const slots = new Int32Array(newCap);
+    const mask = (newCap - 1) | 0;
+    const hashes = this.hashes;
+    for (let j = 0; j < oldSlots.length; j = (j + 1) | 0) {
+      const e1 = oldSlots[j]! | 0;
+      if (e1 === 0) continue;
+      const h = hashes[(e1 - 1) | 0]! | 0;
+      let i = (h ^ (h >>> 15)) & mask;
+      while ((slots[i]! | 0) !== 0) i = (i + 1) & mask;
+      slots[i] = e1;
+    }
+    this.slots = slots;
+    this.mask = mask;
+    this.growAt = newCap >> 1;
+  }
+}
 
 /** Infers from `source` to `target` for the type parameters of `inferences`. */
 export function inferTypes(
@@ -522,7 +637,7 @@ export function inferTypes(
     c.varianceStack.length !== 0 ||
     c.flowTypeCache !== undefined ||
     n === 0 ||
-    n > 3
+    n > FastInferMaxInfos
   ) {
     const state = new InferenceState(c, inferences, target, priority, contravariant);
     state.inferFromTypes(source, target);
@@ -536,92 +651,86 @@ export function inferTypes(
     if (caches.inferSteps - steps0 >= 16) caches.longInferTargets.add(target);
     return;
   }
-  const i0 = inferences[0]!;
-  if (i0.candidates.length !== 0 || i0.contraCandidates.length !== 0) {
-    const state = new InferenceState(c, inferences, target, priority, contravariant);
-    state.inferFromTypes(source, target);
-    return;
-  }
-  const tp0 = i0.typeParameter.id | 0;
-  const p0 = i0.priority | 0;
-  const f0 = ((i0.topLevel ? 1 : 0) | (i0.isFixed ? 2 : 0)) | 0;
-  const a0 = i0.impliedArity | 0;
-  let tp1 = 0;
-  let p1 = 0;
-  let f1 = 0;
-  let a1 = 0;
-  let tp2 = 0;
-  let p2 = 0;
-  let f2 = 0;
-  let a2 = 0;
-  if (n >= 2) {
-    const i1 = inferences[1]!;
-    if (i1.candidates.length !== 0 || i1.contraCandidates.length !== 0) {
-      const state = new InferenceState(c, inferences, target, priority, contravariant);
-      state.inferFromTypes(source, target);
-      return;
-    }
-    tp1 = i1.typeParameter.id | 0;
-    p1 = i1.priority | 0;
-    f1 = ((i1.topLevel ? 1 : 0) | (i1.isFixed ? 2 : 0)) | 0;
-    a1 = i1.impliedArity | 0;
-    if (n === 3) {
-      const i2 = inferences[2]!;
-      if (i2.candidates.length !== 0 || i2.contraCandidates.length !== 0) {
-        const state = new InferenceState(c, inferences, target, priority, contravariant);
-        state.inferFromTypes(source, target);
-        return;
-      }
-      tp2 = i2.typeParameter.id | 0;
-      p2 = i2.priority | 0;
-      f2 = ((i2.topLevel ? 1 : 0) | (i2.isFixed ? 2 : 0)) | 0;
-      a2 = i2.impliedArity | 0;
-    }
-  }
+  let memo = caches.fastInferMemo;
+  const key = memo !== undefined && memo.keyPool.length !== 0 ? memo.keyPool.pop()! : new Int32Array(FastInferMaxKeyWords);
   const sid = source.id | 0;
   const tid = target.id | 0;
   const pri = priority | 0;
   const meta = ((contravariant ? 1 : 0) | (n << 1)) | 0;
-  let h = Math.imul(sid, 0x9e3779b1) ^ Math.imul(tid, 0x85ebca6b) ^ Math.imul(pri ^ tp0, 0xc2b2ae35) ^ meta;
-  h = (h ^ (h >>> 16)) & FastInferMask;
-  const base = h << 4;
-  let keys = caches.fastInferKeys;
-  let vals = caches.fastInferVals;
-  if (keys !== undefined && vals !== undefined) {
-    const known = vals[h];
-    if (
-      known !== undefined &&
-      keys[base] === sid &&
-      keys[base + 1] === tid &&
-      keys[base + 2] === pri &&
-      keys[base + 3] === meta &&
-      keys[base + 4] === tp0 &&
-      keys[base + 5] === p0 &&
-      keys[base + 6] === f0 &&
-      keys[base + 7] === a0 &&
-      (n < 2 || (keys[base + 8] === tp1 && keys[base + 9] === p1 && keys[base + 10] === f1 && keys[base + 11] === a1)) &&
-      (n < 3 || (keys[base + 12] === tp2 && keys[base + 13] === p2 && keys[base + 14] === f2 && keys[base + 15] === a2))
-    ) {
-      if (!havePropertiesResolved(c, known.searched)) {
-        for (let k = 0; k < n; k++) {
-          const info = inferences[k]!;
-          const saved = known.infos[k]!;
-          info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
-          info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
-          info.priority = saved.priority;
-          info.topLevel = saved.topLevel;
+  key[0] = sid;
+  key[1] = tid;
+  key[2] = pri;
+  key[3] = meta;
+  let h = Math.imul(sid, 0x9e3779b1 | 0) ^ Math.imul(tid, 0x85ebca6b | 0) ^ Math.imul(pri ^ meta, 0xc2b2ae35 | 0);
+  let pos = 4;
+  for (let k = 0; k < n; k = (k + 1) | 0) {
+    const info = inferences[k]!;
+    const cands = info.candidates;
+    const ccands = info.contraCandidates;
+    const clen = cands.length | 0;
+    const cclen = ccands.length | 0;
+    if (pos + 6 + clen + cclen > FastInferMaxKeyWords) {
+      if (memo !== undefined) memo.keyPool.push(key);
+      const state = new InferenceState(c, inferences, target, priority, contravariant);
+      state.inferFromTypes(source, target);
+      return;
+    }
+    const tp = info.typeParameter.id | 0;
+    const ip = info.priority | 0;
+    const fl = ((info.topLevel ? 1 : 0) | (info.isFixed ? 2 : 0)) | 0;
+    const ar = info.impliedArity | 0;
+    key[pos] = tp;
+    key[pos + 1] = ip;
+    key[pos + 2] = fl;
+    key[pos + 3] = ar;
+    key[pos + 4] = clen;
+    key[pos + 5] = cclen;
+    h = Math.imul(h ^ tp, 0x9e3779b1 | 0) ^ Math.imul(ip ^ fl ^ (ar << 2), 0x85ebca6b | 0) ^ (clen | (cclen << 16));
+    pos = (pos + 6) | 0;
+    for (let j = 0; j < clen; j = (j + 1) | 0) {
+      const id = cands[j]!.id | 0;
+      key[pos] = id;
+      h = Math.imul(h ^ id, 0x9e3779b1 | 0);
+      pos = (pos + 1) | 0;
+    }
+    for (let j = 0; j < cclen; j = (j + 1) | 0) {
+      const id = ccands[j]!.id | 0;
+      key[pos] = id;
+      h = Math.imul(h ^ id, 0xc2b2ae35 | 0);
+      pos = (pos + 1) | 0;
+    }
+  }
+  if (memo !== undefined) {
+    const hitIdx = memo.lookup(h, key, pos);
+    if (hitIdx >= 0) {
+      const known = memo.entryAt(hitIdx);
+      if (known !== undefined) {
+        if (!havePropertiesResolved(c, known.searched)) {
+          for (let k = 0; k < n; k = (k + 1) | 0) {
+            const info = inferences[k]!;
+            const saved = known.infos[k]!;
+            info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
+            info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
+            info.priority = saved.priority;
+            info.topLevel = saved.topLevel;
+            info.impliedArity = saved.impliedArity;
+          }
+          if (known.cleared) clearCachedInferences(inferences);
+          const outer = c.unresolvedPropertySearches;
+          if (outer !== undefined) for (let i = 0; i < known.searched.length; i++) outer.push(known.searched[i]!);
+          c.reliabilityFlags |= known.reliabilityFlags;
+          memo.keyPool.push(key);
+          return;
         }
-        if (known.cleared) clearCachedInferences(inferences);
-        const outer = c.unresolvedPropertySearches;
-        if (outer !== undefined) for (let i = 0; i < known.searched.length; i++) outer.push(known.searched[i]!);
-        c.reliabilityFlags |= known.reliabilityFlags;
-        return;
+        memo.invalidate(hitIdx);
       }
-      vals[h] = undefined;
     }
   }
   const steps0 = caches.inferSteps;
   const saveDepth = c.instantiationDepth;
+  const saveActiveMappers = c.activeMapperDepth;
+  const saveResDepth = c.resolutionDepth;
+  const saveExplicitSize = c.resolvingExplicitTypeOfSymbol.size;
   const saveTypes = c.typeCount;
   const saveSigs = c.signatureCount;
   const saveSyms = c.symbolCount;
@@ -630,6 +739,9 @@ export function inferTypes(
   const saveImpure = c.unionImpureCount;
   const saveReports = c.reports;
   const saveCycles = c.resolutionCycleCount;
+  const saveFlowTransients = c.flowTransients;
+  const saveFlowOneShot = c.flowOneShotWrites;
+  const saveFlowInstResets = c.flowInstResets;
   const saveRel = c.reliabilityFlags;
   const outerSearches = c.unresolvedPropertySearches;
   const searches: Type[] = [];
@@ -641,8 +753,12 @@ export function inferTypes(
   c.reliabilityFlags = saveRel | walkFlags;
   c.unresolvedPropertySearches = outerSearches;
   if (outerSearches !== undefined) for (let i = 0; i < searches.length; i++) outerSearches.push(searches[i]!);
+  memo = caches.fastInferMemo;
   if (
     saveDepth === 0 &&
+    saveActiveMappers === 0 &&
+    saveResDepth === 0 &&
+    saveExplicitSize === 0 &&
     caches.inferSteps - steps0 >= 16 &&
     c.typeCount === saveTypes &&
     c.signatureCount === saveSigs &&
@@ -652,35 +768,21 @@ export function inferTypes(
     c.unionImpureCount === saveImpure &&
     c.reports === saveReports &&
     c.resolutionCycleCount === saveCycles &&
+    c.flowTransients === saveFlowTransients &&
+    c.flowOneShotWrites === saveFlowOneShot &&
+    c.flowInstResets === saveFlowInstResets &&
     c.flowTypeCache === undefined
   ) {
-    if (keys === undefined || vals === undefined) {
-      keys = new Int32Array(FastInferSlots * FastInferStride);
-      vals = new Array<FastInferEntry | undefined>(FastInferSlots);
-      caches.fastInferKeys = keys;
-      caches.fastInferVals = vals;
+    if (memo === undefined) {
+      memo = new FastInferMemo();
+      caches.fastInferMemo = memo;
     }
     const snapshot: InferenceInfo[] = [];
-    for (let k = 0; k < n; k++) snapshot.push(inferences[k]!.clone());
+    for (let k = 0; k < n; k = (k + 1) | 0) snapshot.push(inferences[k]!.clone());
     const uniqSearched = searches.length <= 1 ? searches : [...new Set(searches)];
-    keys[base] = sid;
-    keys[base + 1] = tid;
-    keys[base + 2] = pri;
-    keys[base + 3] = meta;
-    keys[base + 4] = tp0;
-    keys[base + 5] = p0;
-    keys[base + 6] = f0;
-    keys[base + 7] = a0;
-    keys[base + 8] = tp1;
-    keys[base + 9] = p1;
-    keys[base + 10] = f1;
-    keys[base + 11] = a1;
-    keys[base + 12] = tp2;
-    keys[base + 13] = p2;
-    keys[base + 14] = f2;
-    keys[base + 15] = a2;
-    vals[h] = new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched);
+    memo.set(h, key, pos, new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched));
   }
+  if (memo !== undefined) memo.keyPool.push(key);
 }
 
 /** Whether no inference has a candidate or an inferred type, or is fixed, as in a new context. */
@@ -2105,7 +2207,8 @@ function isTopLevelClassStaticSide(t: Type): boolean {
     declarationCount(symbol) === 0
   )
     return false;
-  for (const d of getDeclarations(symbol)) {
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (
       d.kind !== SyntaxKind.ClassDeclaration &&
       d.kind !== SyntaxKind.InterfaceDeclaration &&
@@ -3321,8 +3424,7 @@ export class InferenceCaches {
   /** `--fast` general inference memo state (`inferTypes`). */
   inferSteps = 0;
   readonly longInferTargets = new Set<Type>();
-  fastInferKeys: Int32Array | undefined = undefined;
-  fastInferVals: (FastInferEntry | undefined)[] | undefined = undefined;
+  fastInferMemo: FastInferMemo | undefined = undefined;
 }
 
 // ---- Constraints of `infer` type parameters
@@ -3375,7 +3477,8 @@ export function getInferredTypeParameterConstraint(c: Checker, t: Type, omitType
   const inferences: Type[] = [];
   const symbol = t.symbol;
   if (symbol !== undefined)
-    for (const declaration of getDeclarations(symbol)) {
+    for (let di = 0, dn = declarationCount(symbol); di < dn; di++) {
+      const declaration = declarationAt(symbol, di);
       if (declaration.parent === undefined || declaration.parent.kind !== SyntaxKind.InferType) continue;
       let child: Node = declaration.parent;
       let parent = child.parent;

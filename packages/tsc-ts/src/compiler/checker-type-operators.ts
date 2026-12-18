@@ -74,6 +74,7 @@ import {
   VarianceFlags,
   getMappedType,
   TypeListCache,
+  typeListHash2,
   getNonDistributedTypeParameter,
 } from './checker-types.js';
 import {
@@ -2369,18 +2370,64 @@ export function resolveMappedTypeMembers(c: Checker, t: MappedType): void {
   const mappedType = mappedTypeTarget(t);
   const nameType = getNameTypeFromMappedType(c, mappedType);
   const shouldLinkPropDeclarations = getMappedTypeNameTypeKind(c, mappedType) !== MappedTypeNameTypeKind.Remapping;
-  const templateType = getTemplateTypeFromMappedType(c, mappedType);
   const modifiersType = getApparentType(c, getModifiersTypeFromMappedType(c, t));
   const templateModifiers = getMappedTypeModifiers(t);
+  const templateType = getTemplateTypeFromMappedType(c, mappedType);
   const isHomomorphic = isMappedTypeWithKeyofConstraintDeclaration(c, t);
-  if (c.fastMode && nameType === undefined) {
-    if (isHomomorphic) {
-      const reduced = getReducedApparentType(c, modifiersType);
-      if ((reduced.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
-        for (const info of getIndexInfosOfType(c, modifiersType)) {
+  if (c.fastMode && nameType === undefined && isHomomorphic) {
+    const reduced = getReducedApparentType(c, modifiersType);
+    if ((reduced.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+      for (const info of getIndexInfosOfType(c, modifiersType)) {
+        if (
+          !isTypeUsableAsPropertyName(info.keyType) &&
+          (isValidIndexKeyType(c, info.keyType) || (info.keyType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
+        )
+          indexInfos = addMappedIndexInfoForKey(
+            c,
+            t,
+            typeParameter,
+            templateType,
+            modifiersType,
+            templateModifiers,
+            indexInfos,
+            info.keyType,
+            info.keyType,
+          );
+      }
+      setPendingStructuredTypeMembers(
+        c,
+        t,
+        new PendingHomomorphicMappedMembers(c, t, reduced, templateModifiers, shouldLinkPropDeclarations),
+        emptySignatures,
+        emptySignatures,
+        indexInfos,
+      );
+      return;
+    }
+  }
+  if (c.fastMode && nameType === undefined && !isHomomorphic) {
+    const lowerBound = getLowerBoundOfKeyType(c, constraintType);
+    if ((lowerBound.flags & TypeFlags.Union) !== 0 && typesOf(lowerBound).length > 4) {
+      const keyTypes = new Map<string, Type>();
+      let hasDuplicate = false;
+      const unionTypes = typesOf(lowerBound);
+      for (let i = 0; i < unionTypes.length; i++) {
+        const u = unionTypes[i]!;
+        if (isTypeUsableAsPropertyName(u)) {
+          const propName = getPropertyNameFromType(u);
+          if (keyTypes.has(propName)) {
+            hasDuplicate = true;
+            break;
+          }
+          keyTypes.set(propName, u);
+        }
+      }
+      if (!hasDuplicate && keyTypes.size > 4) {
+        for (let i = 0; i < unionTypes.length; i++) {
+          const u = unionTypes[i]!;
           if (
-            !isTypeUsableAsPropertyName(info.keyType) &&
-            (isValidIndexKeyType(c, info.keyType) || (info.keyType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
+            !isTypeUsableAsPropertyName(u) &&
+            (isValidIndexKeyType(c, u) || (u.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
           )
             indexInfos = addMappedIndexInfoForKey(
               c,
@@ -2390,66 +2437,19 @@ export function resolveMappedTypeMembers(c: Checker, t: MappedType): void {
               modifiersType,
               templateModifiers,
               indexInfos,
-              info.keyType,
-              info.keyType,
+              u,
+              u,
             );
         }
         setPendingStructuredTypeMembers(
           c,
           t,
-          new PendingHomomorphicMappedMembers(c, t, reduced, templateModifiers, shouldLinkPropDeclarations),
+          new PendingKeyMappedMembers(c, t, modifiersType, templateModifiers, shouldLinkPropDeclarations, keyTypes),
           emptySignatures,
           emptySignatures,
           indexInfos,
         );
         return;
-      }
-    } else {
-      const lowerBound = getLowerBoundOfKeyType(c, constraintType);
-      if ((lowerBound.flags & TypeFlags.Union) !== 0 && typesOf(lowerBound).length > 4) {
-        const keyTypes = new Map<string, Type>();
-        let hasDuplicate = false;
-        const unionTypes = typesOf(lowerBound);
-        for (let i = 0; i < unionTypes.length; i++) {
-          const u = unionTypes[i]!;
-          if (isTypeUsableAsPropertyName(u)) {
-            const propName = getPropertyNameFromType(u);
-            if (keyTypes.has(propName)) {
-              hasDuplicate = true;
-              break;
-            }
-            keyTypes.set(propName, u);
-          }
-        }
-        if (!hasDuplicate && keyTypes.size > 4) {
-          for (let i = 0; i < unionTypes.length; i++) {
-            const u = unionTypes[i]!;
-            if (
-              !isTypeUsableAsPropertyName(u) &&
-              (isValidIndexKeyType(c, u) || (u.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
-            )
-              indexInfos = addMappedIndexInfoForKey(
-                c,
-                t,
-                typeParameter,
-                templateType,
-                modifiersType,
-                templateModifiers,
-                indexInfos,
-                u,
-                u,
-              );
-          }
-          setPendingStructuredTypeMembers(
-            c,
-            t,
-            new PendingKeyMappedMembers(c, t, modifiersType, templateModifiers, shouldLinkPropDeclarations, keyTypes),
-            emptySignatures,
-            emptySignatures,
-            indexInfos,
-          );
-          return;
-        }
       }
     }
   }
@@ -2894,9 +2894,31 @@ export function getConditionalTypeInstantiationCombined(
   if (m1 === undefined) return getConditionalTypeInstantiation(c, t, m2, forConstraint, alias);
   const root = t.root;
   const outer = root.outerTypeParameters;
-  if (outer.length === 0) return t;
+  const outerLen = outer.length | 0;
+  if (outerLen === 0) return t;
+  if (!forConstraint && alias === undefined) {
+    if (outerLen === 1) {
+      const tp0 = outer[0]!;
+      const t1 = getMappedType(tp0, m1);
+      const a0 = t1 !== tp0 ? instantiateType(c, t1, m2) : getMappedType(tp0, m2);
+      const cached = root.instantiations.get1(a0);
+      if (cached !== undefined) return cached;
+      return finishConditionalInstantiation1(c, root, tp0, a0);
+    }
+    if (outerLen === 2) {
+      const tp0 = outer[0]!;
+      const tp1 = outer[1]!;
+      const t0 = getMappedType(tp0, m1);
+      const a0 = t0 !== tp0 ? instantiateType(c, t0, m2) : getMappedType(tp0, m2);
+      const t1 = getMappedType(tp1, m1);
+      const a1 = t1 !== tp1 ? instantiateType(c, t1, m2) : getMappedType(tp1, m2);
+      const cached = root.instantiations.get2(a0, a1);
+      if (cached !== undefined) return cached;
+      return finishConditionalInstantiation2(c, root, a0, a1);
+    }
+  }
   const typeArguments = c.freeTypeLists.pop() ?? [];
-  for (let i = 0; i < outer.length; i++) {
+  for (let i = 0; i < outerLen; i = (i + 1) | 0) {
     const tp = outer[i]!;
     const t1 = getMappedType(tp, m1);
     typeArguments.push(t1 !== tp ? instantiateType(c, t1, m2) : getMappedType(tp, m2));
@@ -2913,10 +2935,99 @@ export function getConditionalTypeInstantiation(
 ): Type {
   const root = t.root;
   const outer = root.outerTypeParameters;
-  if (outer.length === 0) return t;
+  const outerLen = outer.length | 0;
+  if (outerLen === 0) return t;
+  if (!forConstraint && alias === undefined) {
+    if (outerLen === 1) {
+      const tp0 = outer[0]!;
+      const a0 = getMappedType(tp0, mapper);
+      const cached = root.instantiations.get1(a0);
+      if (cached !== undefined) return cached;
+      return finishConditionalInstantiation1(c, root, tp0, a0);
+    }
+    if (outerLen === 2) {
+      const a0 = getMappedType(outer[0]!, mapper);
+      const a1 = getMappedType(outer[1]!, mapper);
+      const cached = root.instantiations.get2(a0, a1);
+      if (cached !== undefined) return cached;
+      return finishConditionalInstantiation2(c, root, a0, a1);
+    }
+  }
   const typeArguments = c.freeTypeLists.pop() ?? [];
-  for (let i = 0; i < outer.length; i++) typeArguments.push(mapper.map(outer[i]!));
+  for (let i = 0; i < outerLen; i = (i + 1) | 0) typeArguments.push(mapper.map(outer[i]!));
   return getConditionalTypeInstantiationWithArgs(c, root, typeArguments, forConstraint, alias);
+}
+
+function finishConditionalInstantiation1(c: Checker, root: ConditionalRoot, tp0: Type, a0: Type): Type {
+  const newMapper = c.getSimpleTypeMapper(tp0, a0);
+  const checkType = root.checkType;
+  const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
+  let result: Type;
+  if (
+    distributionType !== undefined &&
+    checkType !== distributionType &&
+    (distributionType.flags & (TypeFlags.Union | TypeFlags.Never)) !== 0
+  ) {
+    const distributed = c.distributedConditionals;
+    const typeArguments = distributed !== undefined ? [a0] : undefined;
+    result = mapTypeWithAlias(
+      c,
+      distributionType,
+      (u) => {
+        const member = getConditionalType(c, root, prependTypeMapping(checkType, u, newMapper), false, undefined);
+        if (distributed !== undefined && (member.flags & TypeFlags.Conditional) !== 0) {
+          if (!distributed.has(member))
+            distributed.set(member, new DistributedConditional(typeArguments!.slice(), undefined, 0, u));
+          c.distributedByKey!.set(distributedKey(root.node.id, typeArguments!, undefined, 0, u), member);
+        }
+        return member;
+      },
+      undefined,
+    );
+  } else {
+    result = getConditionalType(c, root, newMapper, false, undefined);
+  }
+  root.instantiations.set1(a0, result);
+  const results = c.conditionalResults;
+  if (results !== undefined && (result.flags & TypeFlags.Conditional) !== 0 && !results.has(result))
+    results.set(result, new ConditionalResultKey(root, [a0], undefined, 0));
+  return result;
+}
+
+function finishConditionalInstantiation2(c: Checker, root: ConditionalRoot, a0: Type, a1: Type): Type {
+  const typeArguments = [a0, a1];
+  const newMapper = newTypeMapper(root.outerTypeParameters, typeArguments);
+  const checkType = root.checkType;
+  const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
+  let result: Type;
+  if (
+    distributionType !== undefined &&
+    checkType !== distributionType &&
+    (distributionType.flags & (TypeFlags.Union | TypeFlags.Never)) !== 0
+  ) {
+    const distributed = c.distributedConditionals;
+    result = mapTypeWithAlias(
+      c,
+      distributionType,
+      (u) => {
+        const member = getConditionalType(c, root, prependTypeMapping(checkType, u, newMapper), false, undefined);
+        if (distributed !== undefined && (member.flags & TypeFlags.Conditional) !== 0) {
+          if (!distributed.has(member))
+            distributed.set(member, new DistributedConditional(typeArguments.slice(), undefined, 0, u));
+          c.distributedByKey!.set(distributedKey(root.node.id, typeArguments, undefined, 0, u), member);
+        }
+        return member;
+      },
+      undefined,
+    );
+  } else {
+    result = getConditionalType(c, root, newMapper, false, undefined);
+  }
+  root.instantiations.set2(a0, a1, typeListHash2(a0.id | 0, a1.id | 0), typeArguments, result);
+  const results = c.conditionalResults;
+  if (results !== undefined && (result.flags & TypeFlags.Conditional) !== 0 && !results.has(result))
+    results.set(result, new ConditionalResultKey(root, typeArguments.slice(), undefined, 0));
+  return result;
 }
 
 function getConditionalTypeInstantiationWithArgs(
@@ -2934,7 +3045,10 @@ function getConditionalTypeInstantiationWithArgs(
     c.freeTypeLists.push(typeArguments);
   } else {
     // The mapper and the cache now own this list.
-    const newMapper = newTypeMapper(root.outerTypeParameters, typeArguments);
+    const newMapper =
+      root.outerTypeParameters.length === 1
+        ? c.getSimpleTypeMapper(root.outerTypeParameters[0]!, typeArguments[0]!)
+        : newTypeMapper(root.outerTypeParameters, typeArguments);
     const checkType = root.checkType;
     const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
     // Distributive conditional types distribute over unions.

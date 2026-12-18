@@ -157,8 +157,8 @@ export class CheckerNameResolver extends NameResolver {
       if (id < sharedRef.length) {
         if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
       } else {
-        for (const d of getDeclarations(symbol)) {
-          const s = getSymbol(d);
+        for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+          const s = getSymbol(declarationAt(symbol, i));
           if (s !== undefined) {
             const sid = getSymbolId(s);
             if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning)

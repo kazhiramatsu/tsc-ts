@@ -118,7 +118,7 @@ import { checkExpression, checkExpressionCached, getResolvedSymbol } from './che
 import { checkExpressionWithTypeArguments } from './checker-calls.js';
 import { getIntendedTypeFromJSDocTypeReference } from './checker-jsdoc.js';
 import { getCombinedNodeFlags, hasSyntacticModifier } from './binder-utilities.js';
-import { CheckFlags, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+import { CheckFlags, declarationAt, declarationCount, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
 import { isStatement } from './printer/utilities.js';
 
 export function getTypeFromTypeNode(c: Checker, node: Node): Type {
@@ -839,7 +839,8 @@ export function getAliasSymbolForTypeNode(c: Checker, node: Node): Symbol | unde
 
 function isLocalTypeAlias(symbol: Symbol): boolean {
   let declaration: Node | undefined;
-  for (const d of getDeclarations(symbol)) {
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (isTypeAlias(d)) {
       declaration = d;
       break;

@@ -195,15 +195,16 @@ export class NameResolver {
         stop = stops[current.kind]! | 0;
         if (stop === 0) continue;
       }
+      const kind = current.kind | 0;
       // A module's import attributes type sees neither the module's locals nor its exports.
       const isModuleAttributes =
-        current.kind === SyntaxKind.ModuleDeclaration &&
+        kind === SyntaxKind.ModuleDeclaration &&
         (current as ModuleDeclaration).attributes !== undefined &&
         lastLocation === (current as ModuleDeclaration).attributes;
       if ((stop & StopFlags.HasLocals) !== 0) {
-        const locals = current.kind === SyntaxKind.Block ? (current as Block).locals : getLocalsOf(current);
+        const locals = kind === SyntaxKind.Block ? (current as Block).locals : getLocalsOf(current);
         // Locals of a global source file are merged into the globals.
-        if (locals !== undefined && !isGlobalSourceFile(current)) {
+        if (locals !== undefined && (kind !== SyntaxKind.SourceFile || !isGlobalSourceFile(current))) {
           if (interceptsMisses) {
             result = this.lookup(locals, name, meaning);
           } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {

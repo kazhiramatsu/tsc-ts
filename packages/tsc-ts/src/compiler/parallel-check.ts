@@ -3164,11 +3164,7 @@ export function startParallelCheck(
   // while preserving 5/5 diagnostic parity (avoiding cold-checker TS5115 drift on zod).
   const localityEnv = process.env.TSC_TS_FAST_LOCALITY;
   const useFastLocality =
-    fast &&
-    checking &&
-    !fixedRanges &&
-    localityEnv !== '0' &&
-    (localityEnv === '1' || checkedOrder.length >= 100);
+    fast && checking && !fixedRanges && localityEnv !== '0' && (localityEnv === '1' || checkedOrder.length >= 100);
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality
@@ -3179,7 +3175,6 @@ export function startParallelCheck(
           checkedOrder,
           checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
           maxLibraryClosureEntries,
-          false,
         );
   // The plan upstream checks by, which is also what the number of checkers is decided from (`checkSignals`
   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
@@ -3680,7 +3675,40 @@ export function startParallelCheck(
     workers.push(worker);
     return worker;
   };
-  for (let i = firstThread; i < count; i++) spawn(i, [], true);
+  const spawnOrder: number[] = [];
+  for (let i = firstThread; i < count; i++) spawnOrder.push(i);
+  if (spawnOrder.length > 4 && plan.ranges.length >= 2 * count && checkedOrder.length < 600) {
+    const smallProject = checkedOrder.length < 250;
+    const cInfo = smallProject ? costOf() : costs;
+    const fileCost = cInfo !== undefined ? cInfo.cost : textLengths(checked.program);
+    const fileLen = cInfo !== undefined ? cInfo.libraryCost : undefined;
+    const fileImp = cInfo !== undefined ? cInfo.imports : undefined;
+    const bMax: number[] = [];
+    const bSum: number[] = [];
+    for (let i = 0; i < count; i++) {
+      let mx = 0;
+      let sm = 0;
+      const lo = plan.ranges[2 * i]!;
+      const hi = plan.ranges[2 * i + 1]!;
+      for (let p = lo; p < hi; p++) {
+        const idx = order[p]!;
+        if (idx < 0) continue;
+        let w = fileCost[idx]!;
+        if (smallProject && fileImp !== undefined && fileLen !== undefined) {
+          const imps = fileImp[idx];
+          if (imps !== undefined) {
+            for (let k = 0; k < imps.length; k++) w += 0.5 * fileLen[imps[k]!]!;
+          }
+        }
+        if (w > mx) mx = w;
+        sm += w;
+      }
+      bMax.push(mx);
+      bSum.push(sm);
+    }
+    spawnOrder.sort((a, b) => bMax[b]! - bMax[a]! || bSum[b]! - bSum[a]! || a - b);
+  }
+  for (let k = 0; k < spawnOrder.length; k++) spawn(spawnOrder[k]!, [], true);
   // One after another, each freshly created checker starts most of a millisecond after the one before it.
   if (first.length > 0 && parallelCheck.together !== undefined) parallelCheck.together(first);
   parallelCheck.drainWarm?.();

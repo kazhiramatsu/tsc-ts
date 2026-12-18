@@ -739,13 +739,9 @@ function getObjectTypeInstantiation(
           const typeMapper = type.mapper;
           if (tpLen === 1) {
             const tp = typeParameters[0]!;
-            let singleArg: Type;
-            if (typeMapper === undefined) {
-              singleArg = getMappedType(tp, mapper);
-            } else {
-              const t1 = getMappedType(tp, typeMapper);
-              singleArg = t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper);
-            }
+            if (typeMapper !== undefined)
+              return getObjectTypeInstantiationMapped1(c, type, target, typeParameters, instantiations, typeMapper, mapper, tp);
+            const singleArg = getMappedType(tp, mapper);
             const cached = instantiations.get1(singleArg);
             if (cached !== undefined) return cached;
             return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
@@ -753,17 +749,10 @@ function getObjectTypeInstantiation(
           if (tpLen === 2) {
             const tp0 = typeParameters[0]!;
             const tp1 = typeParameters[1]!;
-            let a0: Type;
-            let a1: Type;
-            if (typeMapper === undefined) {
-              a0 = getMappedType(tp0, mapper);
-              a1 = getMappedType(tp1, mapper);
-            } else {
-              const t0 = getMappedType(tp0, typeMapper);
-              a0 = t0 !== tp0 ? instantiateType(c, t0, mapper) : getMappedType(tp0, mapper);
-              const t1 = getMappedType(tp1, typeMapper);
-              a1 = t1 !== tp1 ? instantiateType(c, t1, mapper) : getMappedType(tp1, mapper);
-            }
+            if (typeMapper !== undefined)
+              return getObjectTypeInstantiationMapped2(c, type, target, typeParameters, instantiations, typeMapper, mapper, tp0, tp1);
+            const a0 = getMappedType(tp0, mapper);
+            const a1 = getMappedType(tp1, mapper);
             const cached = instantiations.get2(a0, a1);
             if (cached !== undefined) return cached;
             return getObjectTypeInstantiationMiss2(c, type, target, typeParameters, instantiations, mapper, a0, a1);
@@ -773,6 +762,43 @@ function getObjectTypeInstantiation(
     }
   }
   return getObjectTypeInstantiationSlow(c, type, declaration, target, mapper, alias);
+}
+
+function getObjectTypeInstantiationMapped1(
+  c: Checker,
+  type: ObjectType,
+  target: ObjectType,
+  typeParameters: Type[],
+  instantiations: TypeListCache<Type>,
+  typeMapper: TypeMapper,
+  mapper: TypeMapper,
+  tp: Type,
+): Type {
+  const t1 = getMappedType(tp, typeMapper);
+  const singleArg = t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper);
+  const cached = instantiations.get1(singleArg);
+  if (cached !== undefined) return cached;
+  return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
+}
+
+function getObjectTypeInstantiationMapped2(
+  c: Checker,
+  type: ObjectType,
+  target: ObjectType,
+  typeParameters: Type[],
+  instantiations: TypeListCache<Type>,
+  typeMapper: TypeMapper,
+  mapper: TypeMapper,
+  tp0: Type,
+  tp1: Type,
+): Type {
+  const t0 = getMappedType(tp0, typeMapper);
+  const a0 = t0 !== tp0 ? instantiateType(c, t0, mapper) : getMappedType(tp0, mapper);
+  const t1 = getMappedType(tp1, typeMapper);
+  const a1 = t1 !== tp1 ? instantiateType(c, t1, mapper) : getMappedType(tp1, mapper);
+  const cached = instantiations.get2(a0, a1);
+  if (cached !== undefined) return cached;
+  return getObjectTypeInstantiationMiss2(c, type, target, typeParameters, instantiations, mapper, a0, a1);
 }
 
 function finishObjectTypeInstantiation(
@@ -1057,7 +1083,8 @@ class ReferenceFinder extends NodeVisitor {
           if (tpDeclaration.kind === SyntaxKind.TypeParameter) scope = tpDeclaration.parent;
           else if (tp.isThisType) scope = tpDeclaration;
           if (scope !== undefined) {
-            for (const d of getDeclarations(symbol)) if (isNodeDescendantOf(d, scope)) return true;
+            for (let di = 0, dn = declarationCount(symbol); di < dn; di++)
+              if (isNodeDescendantOf(declarationAt(symbol, di), scope)) return true;
             const args = getTypeArgumentNodes(node);
             if (args !== undefined)
               for (
@@ -1301,7 +1328,11 @@ export function instantiateSignatureEx(
     // Map the type parameters to fresh copies, which keep the mapper for their constraints.
     freshTypeParameters = [];
     for (const tp of sig.typeParameters) freshTypeParameters.push(cloneTypeParameter(c, tp));
-    mapper = combineTypeMappers(c, newTypeMapper(sig.typeParameters, freshTypeParameters), mapper);
+    const freshMapper =
+      sig.typeParameters.length === 1
+        ? c.getSimpleTypeMapper(sig.typeParameters[0]!, freshTypeParameters[0]!)
+        : newTypeMapper(sig.typeParameters, freshTypeParameters);
+    mapper = combineTypeMappers(c, freshMapper, mapper);
     for (const tp of freshTypeParameters) (tp as TypeParameter).mapper = mapper;
   }
   // The return type and predicate are computed lazily so inferences aren't fixed early.
@@ -1398,12 +1429,13 @@ export function newInstantiatedSymbol(c: Checker, symbol: Symbol, mapper: TypeMa
     CheckFlags.Instantiated |
     (symbol.checkFlags &
       (CheckFlags.Readonly | CheckFlags.Late | CheckFlags.OptionalParameter | CheckFlags.RestParameter));
-  copyDeclarations(result, symbol);
+  result.copyDeclarationsFrom(symbol);
   result.parent = symbol.parent;
-  result.valueDeclaration = symbol.valueDeclaration;
   const id = getSymbolId(result);
-  const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
-  if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
+  if (c.symbolNameTypes.size !== 0) {
+    const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
+    if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
+  }
   return result;
 }
 

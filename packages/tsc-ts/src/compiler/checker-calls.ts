@@ -222,8 +222,8 @@ import {
 import { isCommonJSRequire, resolveExternalModuleTypeByLiteral } from './checker-javascript.js';
 import {
   copyDeclarations,
+  declarationAt,
   declarationCount,
-  getDeclarations,
   InternalSymbolName,
   type Symbol,
   SymbolFlags,
@@ -1278,7 +1278,10 @@ function checkTypeArguments(
     getMinTypeArgumentCount(c, typeParameters),
     isInJSFile(signature.declaration),
   );
-  const mapper = newTypeMapper(typeParameters, typeArgumentTypes);
+  const mapper =
+    typeParameters.length === 1
+      ? c.getSimpleTypeMapper(typeParameters[0]!, typeArgumentTypes[0]!)
+      : newTypeMapper(typeParameters, typeArgumentTypes);
   for (let i = 0; i < typeArgumentNodes.length; i++) {
     const constraint = getConstraintOfTypeParameter(c, typeParameters[i]!);
     if (constraint === undefined) continue;
@@ -1798,7 +1801,8 @@ function addImplementationSuccessElaboration(
   const symbol = failed.declaration !== undefined ? getSymbol(failed.declaration) : undefined;
   if (symbol === undefined || declarationCount(symbol) <= 1) return;
   let implementation: Node | undefined;
-  for (const d of getDeclarations(symbol)) {
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (isFunctionLikeDeclarationKind(d.kind) && nodeIsPresent(getBody(d))) {
       implementation = d;
       break;

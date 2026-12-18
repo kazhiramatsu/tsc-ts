@@ -236,6 +236,24 @@ export class Symbol implements ProgramLifetime {
     if (node !== undefined || group !== undefined) this.rareFieldsOrNew().valueDeclaration = node;
   }
 
+  /** Copies `declaration`, `valueDeclaration`, and `moreDeclarations` from `source` to a fresh symbol. */
+  copyDeclarationsFrom(source: Symbol): void {
+    this.declaration = source.declaration;
+    if ((source.bits & SymbolBits.ValueDeclarationIsFirst) !== 0) {
+      this.bits |= SymbolBits.ValueDeclarationIsFirst;
+    }
+    const srcRare = source.rareFields;
+    if (srcRare !== undefined) {
+      const more = srcRare.declarations;
+      const valDecl = srcRare.valueDeclaration;
+      if (more !== undefined || valDecl !== undefined) {
+        const dstRare = this.rareFieldsOrNew();
+        if (more !== undefined) dstRare.declarations = more;
+        if (valDecl !== undefined) dstRare.valueDeclaration = valDecl;
+      }
+    }
+  }
+
   protected rareFieldsOrNew(): SymbolRareFields {
     let group = this.rareFields;
     if (group === undefined) {

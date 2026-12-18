@@ -1224,7 +1224,7 @@ export class Scanner {
     this.fullStartPos = pos;
     let flags = TokenFlags.None;
     if (this.skipTrivia) {
-      for (; pos < end; pos++) {
+      for (; pos < end; pos = (pos + 1) | 0) {
         const c = chars[pos] | 0;
         if (c === CharacterCodes.space || c === CharacterCodes.tab) {
         } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
@@ -1240,6 +1240,9 @@ export class Scanner {
       const curPos = this.pos | 0;
       const ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
       this.tokenStart = curPos;
+      if ((((ch | 32) - 97) >>> 0) < 26) {
+        return this.scanAsciiIdentifier(ch, curPos, end);
+      }
       switch (ch) {
         case CharacterCodes.tab:
         case CharacterCodes.verticalTab:

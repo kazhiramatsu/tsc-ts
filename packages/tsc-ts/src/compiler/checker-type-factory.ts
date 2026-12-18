@@ -1263,6 +1263,10 @@ export function isErrorType(c: Checker, type: Type): boolean {
   return type === c.errorType || ((type.flags & TypeFlags.Any) !== 0 && type.alias !== undefined);
 }
 
+const UnionFrontSlots = 1024;
+const UnionFrontMask = UnionFrontSlots - 1;
+const UnionFrontStride = 8; // [meta, w0..w6]
+
 export function getUnionType(c: Checker, types: Type[]): Type {
   return getUnionTypeEx(c, types, UnionReduction.Literal, undefined, undefined);
 }
@@ -1274,15 +1278,174 @@ export function getUnionTypeEx(
   alias: TypeAlias | undefined,
   origin: Type | undefined,
 ): Type {
-  if (types.length === 0) return c.neverType;
-  if (types.length === 1) return types[0]!;
+  const len = types.length | 0;
+  if (len === 0) return c.neverType;
+  if (len === 1) return types[0]!;
+  // Direct-mapped front cache (`tsrs` `unioncache.rs`): answers repeated short unions (2..7 key
+  // words including optional alias symbol + type arguments) without Map/TypeListCache probing,
+  // string key building, or `types.slice()`. Exactness guard ensures no difference in type counts,
+  // instantiation counts, impure reductions, or error reporting.
+  if (origin === undefined) {
+    if (len === 2 && alias === undefined) {
+      const id0 = types[0]!.id | 0;
+      const id1 = types[1]!.id | 0;
+      const meta = (1 | (unionReduction << 1) | (2 << 3)) | 0;
+      let h = Math.imul(meta ^ id0, 0x9e3779b1 | 0) ^ Math.imul(id1, 0x85ebca6b | 0);
+      const slot = (h ^ (h >>> 16)) & UnionFrontMask;
+      const base = slot << 3;
+      let fkeys = c.unionFrontKeys;
+      let fvals = c.unionFrontVals;
+      if (
+        fkeys !== undefined &&
+        fkeys[base] === meta &&
+        fkeys[base + 1] === id0 &&
+        fkeys[base + 2] === id1
+      ) {
+        return fvals![slot]!;
+      }
+      const saveTypes = c.typeCount;
+      const saveInst = c.instantiationCount;
+      const saveTotalInst = c.totalInstantiations;
+      const saveImpure = c.unionImpureCount;
+      const result = getUnionTypeExMiss(c, types, unionReduction, undefined);
+      if (
+        result !== c.errorType &&
+        (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
+        c.instantiationCount === saveInst &&
+        c.totalInstantiations === saveTotalInst &&
+        c.unionImpureCount === saveImpure
+      ) {
+        if (fkeys === undefined) {
+          fkeys = new Int32Array(UnionFrontSlots * UnionFrontStride);
+          fvals = new Array<Type | undefined>(UnionFrontSlots);
+          c.unionFrontKeys = fkeys;
+          c.unionFrontVals = fvals;
+        }
+        fkeys[base] = meta;
+        fkeys[base + 1] = id0;
+        fkeys[base + 2] = id1;
+        fvals![slot] = result;
+      }
+      return result;
+    }
+    const aliasArgs = alias !== undefined ? alias.typeArguments : undefined;
+    const totalWords = (len + (alias !== undefined ? 1 + aliasArgs!.length : 0)) | 0;
+    if (totalWords <= 7) {
+      return getUnionTypeExFront(c, types, len, unionReduction, alias, aliasArgs, totalWords);
+    }
+    return getUnionTypeExMiss(c, types, unionReduction, alias);
+  }
+  return getUnionTypeWorker(c, types, unionReduction, alias, origin);
+}
+
+function getUnionTypeExFront(
+  c: Checker,
+  types: Type[],
+  len: number,
+  unionReduction: UnionReduction,
+  alias: TypeAlias | undefined,
+  aliasArgs: Type[] | undefined,
+  totalWords: number,
+): Type {
+  const hasAlias = alias !== undefined;
+  const alen = hasAlias ? (aliasArgs!.length | 0) : 0;
+  const meta = (1 | (unionReduction << 1) | (len << 3) | (hasAlias ? 128 : 0) | (alen << 8)) | 0;
+  let h = meta;
+  for (let i = 0; i < len; i = (i + 1) | 0) {
+    h = Math.imul(h ^ (types[i]!.id | 0), 0x9e3779b1 | 0);
+  }
+  let aliasSymId = 0;
+  if (hasAlias) {
+    aliasSymId = getSymbolId(alias!.symbol) | 0;
+    h = Math.imul(h ^ aliasSymId, 0x9e3779b1 | 0);
+    const alen = aliasArgs!.length | 0;
+    for (let i = 0; i < alen; i = (i + 1) | 0) {
+      h = Math.imul(h ^ (aliasArgs![i]!.id | 0), 0x9e3779b1 | 0);
+    }
+  }
+  const slot = (h ^ (h >>> 16)) & UnionFrontMask;
+  const base = slot << 3;
+  let fkeys = c.unionFrontKeys;
+  let fvals = c.unionFrontVals;
+  if (fkeys !== undefined && fkeys[base] === meta) {
+    let match = true;
+    let p = (base + 1) | 0;
+    for (let i = 0; i < len; i = (i + 1) | 0) {
+      if (fkeys[p] !== (types[i]!.id | 0)) {
+        match = false;
+        break;
+      }
+      p = (p + 1) | 0;
+    }
+    if (match && hasAlias) {
+      if (fkeys[p] !== aliasSymId) {
+        match = false;
+      } else {
+        p = (p + 1) | 0;
+        const alen = aliasArgs!.length | 0;
+        for (let i = 0; i < alen; i = (i + 1) | 0) {
+          if (fkeys[p] !== (aliasArgs![i]!.id | 0)) {
+            match = false;
+            break;
+          }
+          p = (p + 1) | 0;
+        }
+      }
+    }
+    if (match) return fvals![slot]!;
+  }
+  const saveTypes = c.typeCount;
+  const saveInst = c.instantiationCount;
+  const saveTotalInst = c.totalInstantiations;
+  const saveImpure = c.unionImpureCount;
+  const result = getUnionTypeExMiss(c, types, unionReduction, alias);
+  if (
+    result !== c.errorType &&
+    (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
+    c.instantiationCount === saveInst &&
+    c.totalInstantiations === saveTotalInst &&
+    c.unionImpureCount === saveImpure
+  ) {
+    if (fkeys === undefined) {
+      fkeys = new Int32Array(UnionFrontSlots * UnionFrontStride);
+      fvals = new Array<Type | undefined>(UnionFrontSlots);
+      c.unionFrontKeys = fkeys;
+      c.unionFrontVals = fvals;
+    }
+    fkeys[base] = meta;
+    let p = (base + 1) | 0;
+    for (let i = 0; i < len; i = (i + 1) | 0) {
+      fkeys[p] = types[i]!.id | 0;
+      p = (p + 1) | 0;
+    }
+    if (hasAlias) {
+      fkeys[p] = aliasSymId;
+      p = (p + 1) | 0;
+      const alen = aliasArgs!.length | 0;
+      for (let i = 0; i < alen; i = (i + 1) | 0) {
+        fkeys[p] = aliasArgs![i]!.id | 0;
+        p = (p + 1) | 0;
+      }
+    }
+    for (let i = totalWords; i < 7; i = (i + 1) | 0) fkeys[(base + 1 + i) | 0] = 0;
+    fvals![slot] = result;
+  }
+  return result;
+}
+
+function getUnionTypeExMiss(
+  c: Checker,
+  types: Type[],
+  unionReduction: UnionReduction,
+  alias: TypeAlias | undefined,
+): Type {
   // Unioning two types is the common case, both a union with some other type, like `undefined`, and
   // two constituents of a list, and the same pairs recur. The union is a function of the two types,
   // the reduction and the alias, so the result is cached by the pair. A union that exceeded the
   // complexity limit was reported at the expression that needed it and comes back as the error
   // type: caching that would silence the report at the next expression with the same input list, so
   // an error result is not cached.
-  if (types.length === 2 && origin === undefined) {
+  if (types.length === 2) {
     const t0 = types[0]!;
     const t1 = types[1]!;
     let id1 = t0.id;
@@ -1322,17 +1485,14 @@ export function getUnionTypeEx(
   // Longer lists recur too, from nested unions and from constituents mapped in the same order.
   // Normalizing a list costs a sort of its constituents and the reductions, and the union is a
   // function of the list as given, the reduction and the alias, so the result is cached by the list.
-  if (origin === undefined) {
-    const hash = typeListHash(types, alias, unionReduction);
-    let result = c.unionTypesByInputList.get(hash, types, alias, unionReduction);
-    if (result === undefined) {
-      result = getUnionTypeWorker(c, types, unionReduction, alias, undefined);
-      if (result !== c.errorType && !hasConstrainedIntersection(types))
-        c.unionTypesByInputList.set(hash, types.slice(), alias, unionReduction, result);
-    }
-    return result;
+  const hash = typeListHash(types, alias, unionReduction);
+  let result = c.unionTypesByInputList.get(hash, types, alias, unionReduction);
+  if (result === undefined) {
+    result = getUnionTypeWorker(c, types, unionReduction, alias, undefined);
+    if (result !== c.errorType && !hasConstrainedIntersection(types))
+      c.unionTypesByInputList.set(hash, types.slice(), alias, unionReduction, result);
   }
-  return getUnionTypeWorker(c, types, unionReduction, alias, origin);
+  return result;
 }
 
 /** An intersection that `addTypeToUnion` reduces by resolving a type variable's constraint. */

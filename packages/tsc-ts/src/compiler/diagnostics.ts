@@ -333,6 +333,9 @@ export class RepopulateInfo {
  * `messageChain` holds the elaborations printed indented below the message; they are diagnostics
  * whose file and position are not printed, but recorded in build info.
  */
+const emptyDiagnostics: Diagnostic[] = [];
+const emptyArgs: readonly string[] = [];
+
 export class Diagnostic {
   file: DiagnosticFile | undefined;
   pos: number;
@@ -341,8 +344,8 @@ export class Diagnostic {
   category: DiagnosticCategory;
   readonly message: DiagnosticMessage;
   readonly args: readonly string[];
-  messageChain: Diagnostic[] = [];
-  relatedInformation: Diagnostic[] = [];
+  messageChain: Diagnostic[] = emptyDiagnostics;
+  relatedInformation: Diagnostic[] = emptyDiagnostics;
   readonly reportsUnnecessary: boolean;
   readonly reportsDeprecated: boolean;
   skippedOnNoEmit = false;
@@ -358,7 +361,7 @@ export class Diagnostic {
     pos: number,
     end: number,
     message: DiagnosticMessage,
-    args: readonly string[] = [],
+    args: readonly string[] = emptyArgs,
   ) {
     this.file = file;
     this.pos = pos;
@@ -376,12 +379,18 @@ export class Diagnostic {
   }
 
   addMessageChain(chain: Diagnostic | undefined): Diagnostic {
-    if (chain !== undefined) this.messageChain.push(chain);
+    if (chain !== undefined) {
+      if (this.messageChain === emptyDiagnostics) this.messageChain = [chain];
+      else this.messageChain.push(chain);
+    }
     return this;
   }
 
   addRelatedInfo(related: Diagnostic | undefined): Diagnostic {
-    if (related !== undefined) this.relatedInformation.push(related);
+    if (related !== undefined) {
+      if (this.relatedInformation === emptyDiagnostics) this.relatedInformation = [related];
+      else this.relatedInformation.push(related);
+    }
     return this;
   }
 
@@ -421,6 +430,7 @@ export function createDiagnostic(
   message: DiagnosticMessage,
   ...args: string[]
 ): Diagnostic {
+  if (args.length === 0) return new Diagnostic(file, pos, end, message, emptyArgs);
   const values: string[] = [];
   for (let i = 0; i < args.length; i++) values.push(args[i]!);
   return new Diagnostic(file, pos, end, message, values);

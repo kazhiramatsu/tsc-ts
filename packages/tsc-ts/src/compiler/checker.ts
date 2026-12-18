@@ -433,6 +433,8 @@ export class Checker implements TypeChecking {
   objectLastMask = -1;
   /** Pooled arrays for `getUnmatchedPropertyRecording` in `propertiesRelatedTo`. */
   readonly unmatchedFoundPool: (Symbol | undefined)[][] = [];
+  /** Reusable map for `hasNeverReducedProperty` (null while borrowed by an active call). */
+  neverPropByName: Map<string, Symbol | Symbol[]> | undefined = undefined;
   /** Direct-mapped cache from AST Node to (SourceFile, fileIndex) for `compareNodes` / `declarationPlaces`. */
   nodeFileCacheNodes: (Node | undefined)[] | undefined = undefined;
   nodeFileCacheFiles: (SourceFile | undefined)[] | undefined = undefined;
@@ -578,6 +580,9 @@ export class Checker implements TypeChecking {
   /** `unionOfUnionTypes` without an alias, by both ids and the reduction packed into one number. */
   readonly unionOfUnionTypesById = new Map<number, Type>();
   readonly unionTypesByInputList = new TypeListCache<Type>();
+  /** Direct-mapped 1024-slot front cache for `getUnionTypeEx` (ported from tsrs `unioncache.rs`). */
+  unionFrontKeys: Int32Array | undefined = undefined;
+  unionFrontVals: (Type | undefined)[] | undefined = undefined;
   /** Counter for impure union reductions (template-literal / constrained-type-var), matching tsrs `union_front_cache.impure`. */
   unionImpureCount = 0;
   readonly intersectionTypes = new TypeListCache<Type>();
@@ -1316,15 +1321,15 @@ export class Checker implements TypeChecking {
     return new InstantiatedSymbol(flags | SymbolFlags.Transient, name, target, mapper);
   }
 
-  /** Returns a `SimpleTypeMapper(source, target)`, reusing a 512-slot cache in `--fast` mode when inactive. */
+  /** Returns a `SimpleTypeMapper(source, target)`, reusing a 2048-slot cache in `--fast` mode when inactive. */
   getSimpleTypeMapper(source: Type, target: Type): SimpleTypeMapper {
     if (!this.fastMode) return new SimpleTypeMapper(source, target);
     let cache = this.simpleMapperCache;
     if (cache === undefined) {
-      cache = new Array<SimpleTypeMapper | undefined>(512);
+      cache = new Array<SimpleTypeMapper | undefined>(2048);
       this.simpleMapperCache = cache;
     }
-    const slot = (Math.imul(source.id, 0x9e3779b1 | 0) ^ Math.imul(target.id, 0x85ebca6b | 0)) >>> 23;
+    const slot = (Math.imul(source.id, 0x9e3779b1 | 0) ^ Math.imul(target.id, 0x85ebca6b | 0)) >>> 21;
     const cached = cache[slot];
     if (cached !== undefined && cached.source === source && cached.target === target && cached.activeSlot === -1) {
       return cached;
@@ -1430,6 +1435,8 @@ export function disposeChecker(c: Checker): void {
   c.unionOfUnionTypes.clear();
   c.unionOfUnionTypesById.clear();
   c.unionTypesByInputList.clear();
+  c.unionFrontKeys = undefined;
+  c.unionFrontVals = undefined;
   c.unionImpureCount = 0;
   c.nodeFileCacheNodes = undefined;
   c.nodeFileCacheFiles = undefined;
@@ -1483,8 +1490,7 @@ export function disposeChecker(c: Checker): void {
   c.relationComparers = [];
   c.inferenceCaches.unstartedInferences.clear();
   c.inferenceCaches.longInferTargets.clear();
-  c.inferenceCaches.fastInferKeys = undefined;
-  c.inferenceCaches.fastInferVals = undefined;
+  c.inferenceCaches.fastInferMemo = undefined;
 }
 
 export const enum VarianceReporting {
