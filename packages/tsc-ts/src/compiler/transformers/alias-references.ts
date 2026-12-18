@@ -93,10 +93,41 @@ export class AliasReferences extends NodeVisitor {
     return true;
   }
 
+  /** The nearest ancestors of the node being visited that `isUnresolvedIdentifier` asks about: it walked the
+   *  parents of every identifier up to the file, the file's depth for each of its identifiers. */
+  private readonly context: UnresolvedContext = new UnresolvedContext();
+
   visitNode(node: Node): boolean {
     // Imports are marked by their uses.
     if (node instanceof ImportEqualsDeclaration && !hasSyntacticModifier(node, ModifierFlags.Export)) return false;
     if (node.kind === SyntaxKind.ImportDeclaration || node.kind === SyntaxKind.JSImportDeclaration) return false;
+    if (
+      node instanceof MetaProperty ||
+      node.kind === SyntaxKind.Decorator ||
+      node instanceof ForInOrOfStatement ||
+      node instanceof ComputedPropertyName ||
+      node instanceof HeritageClause
+    ) {
+      const c = this.context;
+      const meta = c.meta;
+      const decorator = c.decorator;
+      const forNode = c.forNode;
+      const computedName = c.computedName;
+      const heritageClause = c.heritageClause;
+      if (node instanceof MetaProperty) c.meta = true;
+      else if (node.kind === SyntaxKind.Decorator) c.decorator = node;
+      else if (node instanceof ForInOrOfStatement) c.forNode = node;
+      else if (node instanceof ComputedPropertyName) c.computedName = node;
+      else c.heritageClause = node;
+      this.mark(node);
+      node.forEachChild(this);
+      c.meta = meta;
+      c.decorator = decorator;
+      c.forNode = forNode;
+      c.computedName = computedName;
+      c.heritageClause = heritageClause;
+      return false;
+    }
     this.mark(node);
     node.forEachChild(this);
     return false;
@@ -116,7 +147,7 @@ export class AliasReferences extends NodeVisitor {
       const parent = node.parent;
       if (
         parent === undefined ||
-        isUnresolvedIdentifier(node as Identifier, this.options.experimentalDecorators === true)
+        isUnresolvedIdentifier(node as Identifier, this.options.experimentalDecorators === true, this.context)
       )
         return false;
       if (
@@ -475,7 +506,16 @@ function shouldMarkIdentifier(node: Identifier): boolean {
  * decorated, in the expression of `for (var of x)`, in an invalid computed property name, in an interface's heritage
  * clause, or in a class's `extends` types after the first.
  */
-function isUnresolvedIdentifier(node: Identifier, legacyDecorators: boolean): boolean {
+/** The innermost meta property, decorator, `for..in`/`for..of`, computed name and heritage clause around a node. */
+class UnresolvedContext {
+  meta = false;
+  decorator: Node | undefined = undefined;
+  forNode: Node | undefined = undefined;
+  computedName: Node | undefined = undefined;
+  heritageClause: Node | undefined = undefined;
+}
+
+function isUnresolvedIdentifier(node: Identifier, legacyDecorators: boolean, context: UnresolvedContext): boolean {
   const parent = node.parent!;
   if (
     parent instanceof ShorthandPropertyAssignment &&
@@ -484,22 +524,11 @@ function isUnresolvedIdentifier(node: Identifier, legacyDecorators: boolean): bo
     !isAssignmentTarget(parent.parent!)
   )
     return true;
-  let decorator: Node | undefined = undefined;
-  let forNode: Node | undefined = undefined;
-  let computedName: Node | undefined = undefined;
-  let heritageClause: Node | undefined = undefined;
-  for (let current: Node | undefined = node; current !== undefined; current = current.parent) {
-    if (current instanceof MetaProperty) return true;
-    if (current.kind === SyntaxKind.Decorator) {
-      if (decorator === undefined) decorator = current;
-    } else if (current instanceof ForInOrOfStatement) {
-      if (forNode === undefined) forNode = current;
-    } else if (current instanceof ComputedPropertyName) {
-      if (computedName === undefined) computedName = current;
-    } else if (current instanceof HeritageClause) {
-      if (heritageClause === undefined) heritageClause = current;
-    }
-  }
+  if (context.meta) return true;
+  const decorator = context.decorator;
+  const forNode = context.forNode;
+  const computedName = context.computedName;
+  const heritageClause = context.heritageClause;
   if (decorator !== undefined) {
     const decorated = decorator.parent;
     if (
