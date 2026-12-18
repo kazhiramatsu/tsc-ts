@@ -20,9 +20,16 @@ import './drivers/lowering.js';
 /** An executable's API server, or undefined for the CLI-only executable. */
 export type ApiServer = (args: string[], defaultLibraryPath: string) => number;
 
-/** Runs the command line in `args`; `spawnThread` starts a worker that runs this executable's entry again. */
+/**
+ * Runs the command line in `args`; `spawnThread` starts a worker that runs this executable's entry again,
+ * or with `together` makes one that `together` starts with others (`startThreads`).
+ */
 // oxfmt-ignore
-export function runEntry(spawnThread: (data: ThreadData) => Worker, apiServer: ApiServer | undefined): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+export function runEntry( // scriptc-allow SC6107 the callback comes from the Node worker runtime
+  spawnThread: (data: ThreadData, together?: boolean) => Worker,
+  apiServer: ApiServer | undefined,
+  together: ((workers: readonly Worker[]) => void) | undefined = undefined,
+): void {
 
   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
   const defaultLibraryPath =
@@ -54,7 +61,7 @@ export function runEntry(spawnThread: (data: ThreadData) => Worker, apiServer: A
   const serves = apiServer !== undefined && args[0] === '--api';
   // The API serves each file's tree and symbols: it parses every library.
   if (serves) setLazyLibrariesAllowed(false);
-  if (!doctor && !serves) startThreads(spawnThread, drivers, args);
+  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together);
   const status = doctor
     ? runDoctor(args.slice(1))
     : serves

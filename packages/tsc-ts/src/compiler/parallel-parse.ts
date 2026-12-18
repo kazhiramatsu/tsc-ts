@@ -149,6 +149,12 @@ export class ParallelParse {
   readonly taken = new Set<string>();
   /** The `package.json` lookups of the parse threads' module resolution, of all prepared files. */
   packageJsons: PackageJsonLookup[] = [];
+  /**
+   * Starts the threads `spawn` made, together, where a host can start several at the cost of one
+   * (`startThreads`): `spawn` then returns threads that are not started, and a chunk posted to one
+   * reaches it once it runs. Undefined where `spawn` starts each thread itself.
+   */
+  together: ((workers: readonly Worker[]) => void) | undefined = undefined;
 }
 
 export const parallelParse = new ParallelParse();
@@ -504,6 +510,9 @@ export class ParseSession {
       const chunk = queue.next(count, true);
       if (chunk !== undefined) this.post(this.idle.pop()!, chunk);
     }
+    // Started one after another, the threads keep this thread half a millisecond each before it goes on
+    // matching the config's root files.
+    if (parallelParse.together !== undefined) parallelParse.together(this.workers);
     mark('parse threads spawned');
     this.dispatch();
   }

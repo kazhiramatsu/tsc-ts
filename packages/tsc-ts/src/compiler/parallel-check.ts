@@ -189,6 +189,12 @@ export type CheckerSpawn = (
 export class ParallelCheck {
   /** Set where checker threads can be started. */
   spawn: CheckerSpawn | undefined = undefined;
+  /**
+   * Starts the threads `spawn` made, together, where a host can start several at the cost of one
+   * (`startThreads`): `spawn` then returns threads that are not started. Undefined where `spawn`
+   * starts each thread itself.
+   */
+  together: ((workers: readonly Worker[]) => void) | undefined = undefined;
   /** Where checkers write the files they emit (`checkersEmit`); set where they can write files. */
   writer: OutputWriter | undefined = undefined;
 }
@@ -3015,7 +3021,7 @@ export function startParallelCheck(
     return sharing![i]!;
   };
   // oxfmt-ignore
-  const spawn = (i: number, reserved: number[]): void => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+  const spawn = (i: number, reserved: number[]): Worker => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
 
     const worker = parallelCheck.spawn!(
       shared ? program : undefined,
@@ -3046,8 +3052,10 @@ export function startParallelCheck(
         record(revival === undefined ? publish(result) : revival.result(result));
       }
       // A thread at its file limit hands its schedule index to a new one.
-      if (result.more) spawn(i, result.reserved);
-      else threadDone();
+      if (result.more) {
+        const next = spawn(i, result.reserved);
+        if (parallelCheck.together !== undefined) parallelCheck.together([next]);
+      } else threadDone();
     });
 // oxfmt-ignore
     worker.on('error', (error: unknown) => { // scriptc-allow SC6107 throwing builds an error whose constructor is resolved at run time
@@ -3057,8 +3065,12 @@ export function startParallelCheck(
       if (trace || sharesResults) process.stderr.write(`checkers: thread ${i} failed: ${String(error)}\n`); // scriptc-allow SC6107 the callback comes from the Node worker runtime
       threadDone();
     });
+    return worker;
   };
-  for (let i = firstThread; i < count; i++) spawn(i, []);
+  const first: Worker[] = [];
+  for (let i = firstThread; i < count; i++) first.push(spawn(i, []));
+  // One after another, each checker starts most of a millisecond after the one before it.
+  if (parallelCheck.together !== undefined) parallelCheck.together(first);
   mark('checkers spawned');
   // Without a shared program, this thread's checker (`CheckedProgram.checker`) merges the globals
   // while the threads start.
@@ -3088,7 +3100,8 @@ export function startParallelCheck(
     // A thread continues where this checker stopped (`checkFromQueue`).
     if (own.more) {
       remaining++;
-      spawn(0, own.reserved);
+      const next = spawn(0, own.reserved);
+      if (parallelCheck.together !== undefined) parallelCheck.together([next]);
     }
   }
   ownDone = true;

@@ -36,8 +36,11 @@ export interface ThreadDrivers {
   parseThreadOfCommandLine(args: readonly string[], configFileName: string): ParseThread | undefined;
 }
 
-/** Starts a worker that runs `runThread(data)`. */
-export type ThreadSpawn = (data: ThreadData) => Worker;
+/**
+ * Makes a worker that runs `runThread(data)`: started, or with `together` to be started with the other
+ * workers given to the `together` function of `startThreads`.
+ */
+export type ThreadSpawn = (data: ThreadData, together?: boolean) => Worker;
 
 /** The `workerData` of a thread of tsc-ts. */
 export type ThreadData = CheckerThreadData | EmitThreadData | ParseThreadData | ReferenceThreadData;
@@ -94,8 +97,18 @@ export interface ReferenceThreadData {
  * Lets `--checkers N` start checker threads that write the files they emit, and parse threads where
  * threads share objects; `args` is the command line the threads read.
  */
-export function startThreads(spawn: ThreadSpawn, drivers: ThreadDrivers, args: readonly string[]): void {
+export function startThreads(
+  spawn: ThreadSpawn,
+  drivers: ThreadDrivers,
+  args: readonly string[],
+  together: ((workers: readonly Worker[]) => void) | undefined = undefined,
+): void {
   parallelCheck.writer = drivers.outputWriter();
+  // Where the threads of one kind can be started together (`together`), the parse threads and the
+  // checker threads are made unstarted and started by the session that made them all.
+  parallelCheck.together = together;
+  parallelParse.together = together;
+  const unstarted = together !== undefined;
   parallelCheck.spawn = (
     program,
     index,
@@ -111,29 +124,32 @@ export function startThreads(spawn: ThreadSpawn, drivers: ThreadDrivers, args: r
     globalsInFileDiagnostics,
     sharing,
   ) =>
-    spawn({
-      kind: 'check',
-      program,
-      args,
-      index,
-      counter,
-      order,
-      nodeIds,
-      symbolIds,
-      reserved,
-      emits,
-      emitKinds,
-      checking,
-      units,
-      globalsInFileDiagnostics,
-      reportFormat: formattedReports.format,
-      sharing,
-    });
+    spawn(
+      {
+        kind: 'check',
+        program,
+        args,
+        index,
+        counter,
+        order,
+        nodeIds,
+        symbolIds,
+        reserved,
+        emits,
+        emitKinds,
+        checking,
+        units,
+        globalsInFileDiagnostics,
+        reportFormat: formattedReports.format,
+        sharing,
+      },
+      unstarted,
+    );
   if (sharesPublishedGraphs) {
     parallelEmit.spawn = (program, index, counter, files, kinds, nodeIds, symbolIds) =>
       spawn({ kind: 'emit', program, index, counter, files, kinds, nodeIds, symbolIds });
     parallelParse.spawn = (configFileName, counter, index) =>
-      spawn({ kind: 'parse', configFileName, args, counter, index });
+      spawn({ kind: 'parse', configFileName, args, counter, index }, unstarted);
     // The main thread compares the files a reference thread that failed did not.
     // oxfmt-ignore
     referenceThreads.spawn = (job) => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
