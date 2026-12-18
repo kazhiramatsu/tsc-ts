@@ -2650,8 +2650,11 @@ export function getInferredType(c: Checker, context: InferenceContext, index: nu
 }
 
 function clearActiveMapperCaches(c: Checker): void {
-  for (const cache of c.activeMapperCaches) if (cache !== undefined) cache.clear();
-  for (const cache of c.activeMapperAliasCaches) if (cache !== undefined) cache.clear();
+  for (let i = 0; i < c.activeMapperDepth; i++) {
+    c.activeMapperCaches[i]!.clear();
+    const aliases = c.activeMapperAliasCaches[i];
+    if (aliases !== undefined) aliases.clear();
+  }
 }
 
 function setNumberEntry(stack: number[], depth: number, value: number): void {

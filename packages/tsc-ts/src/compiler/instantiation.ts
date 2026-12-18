@@ -231,27 +231,22 @@ export function instantiateTypeWithAlias(
   let index = (depth - 1) | 0;
   while (index >= 0 && c.activeMapperIds[index]! !== mapperId) index = (index - 1) | 0;
   if (index === -1) {
-    // A newly active mapper has no cached instantiations; its cache is created when a nested
-    // instantiation with the same mapper stores one.
+    // The previous mapper at this depth cleared its slot on pop.
     if (depth === c.activeMapperIds.length) {
       const grown = new Int32Array(depth * 2);
       grown.set(c.activeMapperIds);
       c.activeMapperIds = grown;
     }
     c.activeMapperIds[depth] = mapperId;
-    if (depth < c.activeMapperCaches.length) {
-      c.activeMapperCaches[depth] = undefined;
-      c.activeMapperAliasCaches[depth] = undefined;
-    } else {
-      c.activeMapperCaches.push(undefined);
+    if (depth === c.activeMapperCaches.length) {
+      c.activeMapperCaches.push(new Map<number, Type>());
       c.activeMapperAliasCaches.push(undefined);
     }
     c.activeMapperDepth = depth + 1;
   } else {
     let cached: Type | undefined = undefined;
     if (alias === undefined) {
-      const cache = c.activeMapperCaches[index];
-      if (cache !== undefined) cached = cache.get(type.id);
+      cached = c.activeMapperCaches[index]!.get(type.id);
     } else {
       // The alias cache is keyed by the type and the alias; the key is built once, here, for the
       // lookup and the store below, since it is a string allocation on the hottest checker path.
@@ -270,29 +265,13 @@ export function instantiateTypeWithAlias(
   c.instantiationDepth = instantiationDepth + 1;
   const result = instantiateTypeWorker(c, type, mapper, alias);
   if (index === -1) {
-    // The mapper's slot stays until it is reused; its caches are released now.
     c.activeMapperDepth = depth;
-    const cache = c.activeMapperCaches[depth];
-    if (cache !== undefined) {
-      cache.clear();
-      const free = c.freeMapperCacheCount;
-      if (free < c.freeMapperCaches.length) c.freeMapperCaches[free] = cache;
-      else c.freeMapperCaches.push(cache);
-      c.freeMapperCacheCount = free + 1;
-      c.activeMapperCaches[depth] = undefined;
-    }
-    c.activeMapperAliasCaches[depth] = undefined;
+    const cache = c.activeMapperCaches[depth]!;
+    if (cache.size !== 0) cache.clear();
+    const aliases = c.activeMapperAliasCaches[depth];
+    if (aliases !== undefined && aliases.size !== 0) aliases.clear();
   } else if (alias === undefined) {
-    let cache = c.activeMapperCaches[index];
-    if (cache === undefined) {
-      const free = c.freeMapperCacheCount;
-      if (free !== 0) {
-        cache = c.freeMapperCaches[free - 1]!;
-        c.freeMapperCacheCount = free - 1;
-      } else cache = new Map<number, Type>();
-      c.activeMapperCaches[index] = cache;
-    }
-    cache.set(type.id, result);
+    c.activeMapperCaches[index]!.set(type.id, result);
   } else {
     let cache = c.activeMapperAliasCaches[index];
     if (cache === undefined) {
@@ -589,7 +568,8 @@ function getObjectTypeInstantiation(
     return cached;
   }
   // The cache and the instantiation's mapper keep the type arguments.
-  const typeArguments = c.typeLists.intern(typeListHash(mapped, undefined, 0), mapped.slice());
+  const listHash = newAlias === undefined && tag === 0 ? hash : typeListHash(mapped, undefined, 0);
+  const typeArguments = c.typeLists.intern(listHash, mapped, true);
   mapped.length = 0;
   c.freeTypeLists.push(mapped);
   let result: Type;

@@ -520,41 +520,32 @@ export class TypeListCache<V> {
  * and share one list for them. A list must not change once it is in the table.
  */
 export class TypeListTable {
-  private readonly heads = new Map<number, number>();
-  private readonly lists: Type[][] = [];
-  /** The next list with the same hash, or -1, once two lists share one. */
-  private nexts: number[] | undefined = undefined;
+  // Most hashes have exactly one list. Only collisions need a second lookup.
+  private readonly lists = new Map<number, Type[]>();
+  private collisions: Map<number, Type[][]> | undefined = undefined;
 
-  /**
-   * The list in the table with the types of `types`, in order, or `types` itself, which joins the
-   * table. `hash` is `typeListHash(types, undefined, 0)`.
-   */
-  intern(hash: number, types: Type[]): Type[] {
-    if (types.length === 0) return types;
-    const head = this.heads.get(hash);
-    const nexts = this.nexts;
-    if (head !== undefined)
-      for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1) {
-        const list = this.lists[entry]!;
-        if (sameTypeListParts(list, types)) return list;
+  /** A borrowed list is scratch space the caller will clear, even when it is empty. */
+  intern(hash: number, types: Type[], borrowed = false): Type[] {
+    if (types.length === 0) return borrowed ? [] : types;
+    const first = this.lists.get(hash);
+    if (first !== undefined) {
+      if (sameTypeListParts(first, types)) return first;
+      let collisions = this.collisions;
+      if (collisions === undefined) this.collisions = collisions = new Map<number, Type[][]>();
+      let others = collisions.get(hash);
+      if (others === undefined) {
+        others = [];
+        collisions.set(hash, others);
+      } else {
+        for (const list of others) if (sameTypeListParts(list, types)) return list;
       }
-    const entry = this.lists.length;
-    this.lists.push(types);
-    if (nexts !== undefined) nexts.push(-1);
-    if (head === undefined) {
-      this.heads.set(hash, entry);
-      return types;
+      const owned = borrowed ? types.slice() : types;
+      others.push(owned);
+      return owned;
     }
-    // A second list with this hash: chain it after the first.
-    let chain = nexts;
-    if (chain === undefined) {
-      chain = [];
-      for (let i = 0; i <= entry; i++) chain.push(-1);
-      this.nexts = chain;
-    }
-    chain[entry] = chain[head]!;
-    chain[head] = entry;
-    return types;
+    const owned = borrowed ? types.slice() : types;
+    this.lists.set(hash, owned);
+    return owned;
   }
 }
 
@@ -564,11 +555,16 @@ export class TypeListTable {
  * reference whose hash another reference has is kept in `collisions`.
  */
 export class ReferenceCache {
-  private readonly references = new Map<number, TypeReference>();
+  // A newly declared generic starts with a reference to itself. Delay the Map until a
+  // second reference is added, including when its hash collides with the first.
+  private firstHash = 0;
+  private first: TypeReference | undefined = undefined;
+  private references: Map<number, TypeReference> | undefined = undefined;
   private collisions: TypeListCache<TypeReference> | undefined = undefined;
 
   get(hash: number, typeArguments: readonly Type[]): TypeReference | undefined {
-    const reference = this.references.get(hash);
+    const references = this.references;
+    const reference = references === undefined ? (hash === this.firstHash ? this.first : undefined) : references.get(hash);
     if (reference === undefined) return undefined;
     if (sameTypeListParts(reference.resolvedTypeArguments!, typeArguments)) return reference;
     const collisions = this.collisions;
@@ -577,8 +573,20 @@ export class ReferenceCache {
 
   /** Adds `reference`, whose type arguments `get` did not find. */
   add(hash: number, reference: TypeReference): void {
-    if (this.references.get(hash) === undefined) {
-      this.references.set(hash, reference);
+    let references = this.references;
+    if (references === undefined) {
+      const first = this.first;
+      if (first === undefined) {
+        this.firstHash = hash;
+        this.first = reference;
+        return;
+      }
+      this.references = references = new Map<number, TypeReference>();
+      references.set(this.firstHash, first);
+      this.first = undefined;
+    }
+    if (references.get(hash) === undefined) {
+      references.set(hash, reference);
       return;
     }
     let collisions = this.collisions;

@@ -703,16 +703,9 @@ export class Checker implements TypeChecking {
   /** Ids of the mappers of the instantiations in progress: the first `activeMapperDepth` entries are live. */
   activeMapperIds = new Int32Array(16);
   activeMapperDepth = 0;
-  /** Per active mapper: its instantiations by type id, created on the first nested write. */
-  readonly activeMapperCaches: (Map<number, Type> | undefined)[] = [];
-  /** Per active mapper: its instantiations with an alias, by type id and alias key. */
+  // Each stack slot keeps its two maps. Pop and inference both invalidate the live entries.
+  readonly activeMapperCaches: Map<number, Type>[] = [];
   readonly activeMapperAliasCaches: (Map<string, Type> | undefined)[] = [];
-  /**
-   * Cleared caches of popped mappers, reused as tsgo's pushActiveMapper reuses the maps
-   * popActiveMapper clears: the first `freeMapperCacheCount` are free.
-   */
-  readonly freeMapperCaches: Map<number, Type>[] = [];
-  freeMapperCacheCount = 0;
   /** Empty lists for type arguments that are compared with cached instantiations before any is kept. */
   readonly freeTypeLists: Type[][] = [];
   /**
