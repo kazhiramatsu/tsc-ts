@@ -2272,6 +2272,21 @@ export function getMappedType(t: Type, mapper: TypeMapper): Type {
     const sm = mapper as SimpleTypeMapper;
     return k === sm.source ? sm.target : k;
   }
+  if (mk === TypeMapperKind.Prepend) {
+    const pm = mapper as PrependTypeMapper;
+    if (k === pm.source) {
+      const target = pm.target;
+      if ((target.flags & TypeFlags.TypeParameter) === 0) return target;
+      return getMappedTypeSlow(target, pm.next, pm.next.mapperKind);
+    }
+    const next = pm.next;
+    const nmk = next.mapperKind | 0;
+    if (nmk === TypeMapperKind.Simple) {
+      const sm = next as SimpleTypeMapper;
+      return k === sm.source ? sm.target : k;
+    }
+    return getMappedTypeSlow(k, next, nmk);
+  }
   if (mk === TypeMapperKind.Array) {
     const am = mapper as ArrayTypeMapper;
     const sources = am.sources;
@@ -2317,13 +2332,34 @@ export function mapperMapsThisOnly(mapper: TypeMapper): boolean {
 function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
   mk = mk | 0;
   for (;;) {
+    if (mk === TypeMapperKind.Prepend) {
+      const pm = mapper as PrependTypeMapper;
+      if (k === pm.source) {
+        k = pm.target;
+        if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+      }
+      mapper = pm.next;
+      mk = mapper.mapperKind | 0;
+      continue;
+    }
     if (mk === TypeMapperKind.Merged) {
       const mm = mapper as MergedTypeMapper;
       const m1 = mm.m1;
       const mk1 = m1.mapperKind | 0;
       if (mk1 === TypeMapperKind.Simple) {
         const sm = m1 as SimpleTypeMapper;
-        if (k === sm.source) k = sm.target;
+        if (k === sm.source) {
+          k = sm.target;
+          if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+        }
+      } else if (mk1 === TypeMapperKind.Prepend) {
+        const pm = m1 as PrependTypeMapper;
+        if (k === pm.source) {
+          k = pm.target;
+          if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+        }
+        k = getMappedTypeSlow(k, pm.next, pm.next.mapperKind);
+        if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
       } else if (mk1 === TypeMapperKind.Array) {
         const am = m1 as ArrayTypeMapper;
         const sources = am.sources;
@@ -2331,11 +2367,13 @@ function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
         for (let i = 0; i < len; i = (i + 1) | 0) {
           if (k === sources[i]) {
             k = am.targets[i]!;
+            if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
             break;
           }
         }
       } else {
         k = getMappedTypeSlow(k, m1, mk1);
+        if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
       }
       mapper = mm.m2;
       mk = mapper.mapperKind | 0;
@@ -2782,6 +2820,8 @@ export const enum TypeMapperKind {
   ArrayToSingle = 4,
   ThisArgument = 5,
   IndexedArray = 6,
+  Prepend = 7,
+  Composite = 8,
 }
 
 /** Maps type parameters to types. Subclasses replace tsgo's function mappers. */
@@ -2984,6 +3024,27 @@ export class MergedTypeMapper extends TypeMapper {
   }
 }
 
+/** Applies `source -> target`, then `next` (fused `MergedTypeMapper(SimpleTypeMapper(source, target), next)`). */
+export class PrependTypeMapper extends TypeMapper {
+  readonly source: Type;
+  readonly target: Type;
+  readonly next: TypeMapper;
+
+  constructor(source: Type, target: Type, next: TypeMapper) {
+    super();
+    this.mapperKind = TypeMapperKind.Prepend;
+    this.source = source;
+    this.target = target;
+    this.next = next;
+  }
+
+  map(type: Type): Type {
+    const k = type === this.source ? this.target : type;
+    if ((k.flags & TypeFlags.TypeParameter) === 0) return k;
+    return getMappedTypeSlow(k, this.next, this.next.mapperKind);
+  }
+}
+
 export function newTypeMapper(sources: Type[], targets: Type[]): TypeMapper {
   if (sources.length === 1) return new SimpleTypeMapper(sources[0]!, targets[0]!);
   return sources.length >= indexedTypeMapperThreshold
@@ -3008,8 +3069,8 @@ export function mergeTypeMappers(m1: TypeMapper | undefined, m2: TypeMapper): Ty
 }
 
 export function prependTypeMapping(source: Type, target: Type, mapper: TypeMapper | undefined): TypeMapper {
-  const simple = new SimpleTypeMapper(getNonDistributedTypeParameter(source), target);
-  return mapper === undefined ? simple : new MergedTypeMapper(simple, mapper);
+  const k = getNonDistributedTypeParameter(source);
+  return mapper === undefined ? new SimpleTypeMapper(k, target) : new PrependTypeMapper(k, target, mapper);
 }
 
 export function appendTypeMapping(mapper: TypeMapper | undefined, source: Type, target: Type): TypeMapper {

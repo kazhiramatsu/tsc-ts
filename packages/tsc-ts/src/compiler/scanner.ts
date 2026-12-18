@@ -786,7 +786,7 @@ export class Scanner {
   private languageVariant: LanguageVariant;
   private scriptTarget: ScriptTarget;
   private onError: ScannerErrorReporter | undefined;
-  private skipTrivia: boolean;
+  private skipTriviaFlag: number;
 
   // Writes of the token offsets below are coerced with `| 0` where the compiler can't bound the
   // value, so native builds store them as 32-bit integers. `pos` too: every write (also in the
@@ -882,7 +882,7 @@ export class Scanner {
     this.languageVariant = LanguageVariant.Standard;
     this.scriptTarget = ScriptTarget.None;
     this.onError = undefined;
-    this.skipTrivia = true;
+    this.skipTriviaFlag = 1 | 0;
     this.pos = 0;
     this.fullStartPos = 0;
     this.tokenStart = 0;
@@ -1035,7 +1035,7 @@ export class Scanner {
 
   /** When false, `scan` returns whitespace, newline and comment trivia tokens. */
   setSkipTrivia(skip: boolean): void {
-    this.skipTrivia = skip;
+    this.skipTriviaFlag = (skip ? 1 : 0) | 0;
   }
 
   /** Nests skipping of JSDoc leading `*` after line breaks; balance every `true` with a `false`. */
@@ -1300,7 +1300,7 @@ export class Scanner {
     this.fullStartPos = curPos;
     let flags = TokenFlags.None;
     let ch = CharacterCodes.EOF;
-    if (this.skipTrivia) {
+    if (this.skipTriviaFlag !== 0) {
       for (; curPos < end; curPos = (curPos + 1) | 0) {
         const c = chars[curPos]! | 0;
         if (c > CharacterCodes.space) {
@@ -1437,7 +1437,7 @@ export class Scanner {
         case CharacterCodes.verticalTab:
         case CharacterCodes.formFeed:
         case CharacterCodes.space:
-          if (this.skipTrivia) {
+          if (this.skipTriviaFlag !== 0) {
             let pos = (curPos + 1) | 0;
             while (pos < end) {
               const c = chars[pos] | 0;
@@ -1454,7 +1454,7 @@ export class Scanner {
         case CharacterCodes.lineFeed:
         case CharacterCodes.carriageReturn:
           this.tokenFlags |= TokenFlags.PrecedingLineBreak;
-          if (this.skipTrivia) {
+          if (this.skipTriviaFlag !== 0) {
             let pos = (curPos + 1) | 0;
             while (pos < end) {
               const c = chars[pos] | 0;
@@ -1588,7 +1588,7 @@ export class Scanner {
             const pos = this.lineCommentEnd((curPos + 2) | 0);
             this.pos = pos;
             this.processCommentDirective(curPos, pos, false);
-            if (this.skipTrivia) break;
+            if (this.skipTriviaFlag !== 0) break;
             return (this.token = SyntaxKind.SingleLineCommentTrivia);
           }
           if (next === CharacterCodes.asterisk) {
@@ -1781,7 +1781,7 @@ export class Scanner {
           if (isWhiteSpaceSingleLine(codePoint)) {
             curPos = (curPos + 1) | 0;
             this.pos = curPos;
-            if (codePoint === CharacterCodes.nextLine || this.skipTrivia) break;
+            if (codePoint === CharacterCodes.nextLine || this.skipTriviaFlag !== 0) break;
             while (curPos < end && isWhiteSpaceSingleLine(chars[curPos] | 0)) curPos = (curPos + 1) | 0;
             this.pos = curPos;
             return (this.token = SyntaxKind.WhitespaceTrivia);
@@ -2007,7 +2007,7 @@ export class Scanner {
     this.tokenFlags = flags;
     this.processCommentDirective(lastLineStart, pos, true);
     if (!closed) this.error(Diagnostics.Asterisk_Slash_expected);
-    if (this.skipTrivia) return true;
+    if (this.skipTriviaFlag !== 0) return true;
     if (!closed) this.tokenFlags |= TokenFlags.Unterminated;
     return false;
   }
@@ -2015,7 +2015,7 @@ export class Scanner {
   /** Scans a merge conflict marker; returns true if it is skipped as trivia. */
   private scanConflictMarker(): boolean {
     this.pos = scanConflictMarkerTrivia(this.text, this.pos, this) | 0;
-    return this.skipTrivia;
+    return this.skipTriviaFlag !== 0;
   }
 
   private processCommentDirective(start: number, end: number, multiline: boolean): void {

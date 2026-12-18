@@ -48,6 +48,7 @@ import {
   emptyTypes,
   newTypeMapper,
   SimpleTypeMapper,
+  PrependTypeMapper,
   ArrayTypeMapper,
   ThisArgumentTypeMapper,
   IndexedArrayTypeMapper,
@@ -126,6 +127,7 @@ export class CompositeTypeMapper extends TypeMapper {
 
   constructor(c: Checker, m1: TypeMapper, m2: TypeMapper) {
     super();
+    this.mapperKind = TypeMapperKind.Composite;
     this.c = c;
     this.m1 = m1;
     this.m2 = m2;
@@ -246,7 +248,10 @@ export function instantiateTypeWithAlias(
       const sm = mapper as SimpleTypeMapper;
       return tp === sm.source ? sm.target : tp;
     }
-    if (mk === TypeMapperKind.Array) {
+    if (mk === TypeMapperKind.Prepend) {
+      const pm = mapper as PrependTypeMapper;
+      if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
+    } else if (mk === TypeMapperKind.Array) {
       const am = mapper as ArrayTypeMapper;
       const sources = am.sources;
       const targets = am.targets;

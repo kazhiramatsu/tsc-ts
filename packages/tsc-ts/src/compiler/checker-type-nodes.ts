@@ -125,39 +125,151 @@ export function getTypeFromTypeNode(c: Checker, node: Node): Type {
   return getConditionalFlowTypeOfType(c, getTypeFromTypeNodeWorker(c, node), node);
 }
 
+// Precomputed per-SyntaxKind classification for getConditionalFlowTypeOfType:
+// 0 = skip, 1 = statement-like (stop), 2 = Parameter (flip variance), 3 = ConditionalType, 4 = MappedType.
+const conditionalFlowKind = new Uint8Array(SyntaxKind.Count);
+{
+  const stops = [
+    SyntaxKind.Block,
+    SyntaxKind.BreakStatement,
+    SyntaxKind.ContinueStatement,
+    SyntaxKind.DebuggerStatement,
+    SyntaxKind.DoStatement,
+    SyntaxKind.ExpressionStatement,
+    SyntaxKind.EmptyStatement,
+    SyntaxKind.ForInStatement,
+    SyntaxKind.ForOfStatement,
+    SyntaxKind.ForStatement,
+    SyntaxKind.IfStatement,
+    SyntaxKind.LabeledStatement,
+    SyntaxKind.ReturnStatement,
+    SyntaxKind.SwitchStatement,
+    SyntaxKind.ThrowStatement,
+    SyntaxKind.TryStatement,
+    SyntaxKind.VariableStatement,
+    SyntaxKind.WhileStatement,
+    SyntaxKind.WithStatement,
+    SyntaxKind.NotEmittedStatement,
+    SyntaxKind.JSDoc,
+    SyntaxKind.FunctionDeclaration,
+    SyntaxKind.MissingDeclaration,
+    SyntaxKind.ClassDeclaration,
+    SyntaxKind.InterfaceDeclaration,
+    SyntaxKind.TypeAliasDeclaration,
+    SyntaxKind.JSTypeAliasDeclaration,
+    SyntaxKind.EnumDeclaration,
+    SyntaxKind.ModuleDeclaration,
+    SyntaxKind.ImportDeclaration,
+    SyntaxKind.JSImportDeclaration,
+    SyntaxKind.ImportEqualsDeclaration,
+    SyntaxKind.ExportDeclaration,
+    SyntaxKind.ExportAssignment,
+    SyntaxKind.NamespaceExportDeclaration,
+  ];
+  for (let i = 0; i < stops.length; i++) conditionalFlowKind[stops[i]!] = 1;
+  conditionalFlowKind[SyntaxKind.Parameter] = 2;
+  conditionalFlowKind[SyntaxKind.ConditionalType] = 3;
+  conditionalFlowKind[SyntaxKind.MappedType] = 4;
+}
+
 /**
  * `t` with the constraints implied by enclosing conditional types, as a substitution type: in
  * `T extends string ? X : Y`, references to T in X are known to be strings.
  */
 function getConditionalFlowTypeOfType(c: Checker, t: Type, start: Node): Type {
-  let constraints: Type[] | undefined;
+  const table = conditionalFlowKind;
+  if ((table[start.kind]! | 0) === 1) return t;
+  // Unroll 2 parent hops in the frameless entry: most type nodes sit 1-2 hops inside a
+  // declaration/statement (PropertySignature, Parameter, VariableDeclaration, TypeAliasDeclaration).
+  const p0: Node | undefined = start.parent;
+  if (p0 === undefined) return t;
+  const f0 = table[p0.kind]! | 0;
+  if (f0 === 1) return t;
+  let node: Node = start;
   let covariant = true;
-  const tFlags = t.flags;
+  if (f0 === 0) {
+    const p1: Node | undefined = p0.parent;
+    if (p1 === undefined) return t;
+    const f1 = table[p1.kind]! | 0;
+    if (f1 === 1) return t;
+    node = p0;
+  } else if (f0 === 2) {
+    const p1: Node | undefined = p0.parent;
+    if (p1 === undefined) return t;
+    const f1 = table[p1.kind]! | 0;
+    if (f1 === 1) return t;
+    node = p0;
+    covariant = false;
+  }
+  return getConditionalFlowTypeOfTypeLoop(c, t, node, covariant);
+}
+
+function getConditionalFlowTypeOfTypeLoop(c: Checker, t: Type, startNode: Node, covariant: boolean): Type {
+  const table = conditionalFlowKind;
+  const tFlags = t.flags | 0;
   const isTypeVar = (tFlags & TypeFlags.TypeVariable) !== 0;
   const isTypeParam = (tFlags & TypeFlags.TypeParameter) !== 0;
-  for (let node: Node | undefined = start; node !== undefined && !isStatementLike(node); node = node.parent) {
+  let node: Node = startNode;
+  while (true) {
     const parent: Node | undefined = node.parent;
-    if (parent === undefined) break;
-    const pk = parent.kind;
-    // Only parameter positions flip variance; `keyof` is mostly used invariantly in indexed accesses.
-    if (pk === SyntaxKind.Parameter) {
+    if (parent === undefined) return t;
+    const pFlag = table[parent.kind]! | 0;
+    if (pFlag === 0) {
+      node = parent;
+      continue;
+    }
+    if (pFlag === 1) return t;
+    if (pFlag === 2) {
       covariant = !covariant;
+      node = parent;
+      continue;
+    }
+    if (pFlag === 3) {
+      if ((covariant || isTypeVar) && node === (parent as ConditionalTypeNode).trueType)
+        return getConditionalFlowTypeOfTypeSlow(c, t, node, covariant, isTypeVar, isTypeParam);
     } else if (
-      pk === SyntaxKind.ConditionalType &&
-      (covariant || isTypeVar) &&
-      node === (parent as ConditionalTypeNode).trueType
-    ) {
-      // Type variables always substitute, as even contravariant positions may rely on their constraints.
-      const conditional = parent as ConditionalTypeNode;
-      const constraint = getImpliedConstraint(c, t, conditional.checkType, conditional.extendsType);
-      if (constraint !== undefined) (constraints ??= []).push(constraint);
-    } else if (
-      pk === SyntaxKind.MappedType &&
       isTypeParam &&
       (parent as MappedTypeNode).nameType === undefined &&
       node === (parent as MappedTypeNode).type
     ) {
-      // Homomorphic mapped types over arrays and tuples map numeric keys only.
+      return getConditionalFlowTypeOfTypeSlow(c, t, node, covariant, isTypeVar, isTypeParam);
+    }
+    node = parent;
+  }
+}
+
+function getConditionalFlowTypeOfTypeSlow(
+  c: Checker,
+  t: Type,
+  startNode: Node,
+  covariant: boolean,
+  isTypeVar: boolean,
+  isTypeParam: boolean,
+): Type {
+  const table = conditionalFlowKind;
+  let constraints: Type[] | undefined;
+  let node: Node | undefined = startNode;
+  while (node !== undefined) {
+    const parent: Node | undefined = node.parent;
+    if (parent === undefined) break;
+    const pFlag = table[parent.kind]! | 0;
+    if (pFlag === 0) {
+      node = parent;
+      continue;
+    }
+    if (pFlag === 1) break;
+    if (pFlag === 2) {
+      covariant = !covariant;
+    } else if (pFlag === 3 && (covariant || isTypeVar) && node === (parent as ConditionalTypeNode).trueType) {
+      const conditional = parent as ConditionalTypeNode;
+      const constraint = getImpliedConstraint(c, t, conditional.checkType, conditional.extendsType);
+      if (constraint !== undefined) (constraints ??= []).push(constraint);
+    } else if (
+      pFlag === 4 &&
+      isTypeParam &&
+      (parent as MappedTypeNode).nameType === undefined &&
+      node === (parent as MappedTypeNode).type
+    ) {
       const mappedType = getTypeFromTypeNode(c, parent) as MappedType;
       if (getTypeParameterFromMappedType(c, mappedType) === getActualTypeVariable(c, t)) {
         const typeParameter = getHomomorphicTypeVariable(c, mappedType);
@@ -170,6 +282,7 @@ function getConditionalFlowTypeOfType(c: Checker, t: Type, start: Node): Type {
         }
       }
     }
+    node = parent;
   }
   return constraints !== undefined ? getSubstitutionType(c, t, getIntersectionType(c, constraints)) : t;
 }
@@ -189,35 +302,6 @@ function getImpliedConstraint(c: Checker, t: Type, checkNode: Node, extendsNode:
 
 function isUnaryTupleTypeNode(node: Node): boolean {
   return node.kind === SyntaxKind.TupleType && (node as TupleTypeNode).elements.length === 1;
-}
-
-/** A statement, declaration statement or block, which ends the search for enclosing conditional types. */
-function isStatementLike(node: Node): boolean {
-  switch (node.kind) {
-    case SyntaxKind.Block:
-    case SyntaxKind.BreakStatement:
-    case SyntaxKind.ContinueStatement:
-    case SyntaxKind.DebuggerStatement:
-    case SyntaxKind.DoStatement:
-    case SyntaxKind.ExpressionStatement:
-    case SyntaxKind.EmptyStatement:
-    case SyntaxKind.ForInStatement:
-    case SyntaxKind.ForOfStatement:
-    case SyntaxKind.ForStatement:
-    case SyntaxKind.IfStatement:
-    case SyntaxKind.LabeledStatement:
-    case SyntaxKind.ReturnStatement:
-    case SyntaxKind.SwitchStatement:
-    case SyntaxKind.ThrowStatement:
-    case SyntaxKind.TryStatement:
-    case SyntaxKind.VariableStatement:
-    case SyntaxKind.WhileStatement:
-    case SyntaxKind.WithStatement:
-    case SyntaxKind.NotEmittedStatement:
-    case SyntaxKind.JSDoc:
-      return true;
-  }
-  return isDeclarationStatementKind(node.kind);
 }
 
 function getTypeFromTypeNodeWorker(c: Checker, node: Node): Type {

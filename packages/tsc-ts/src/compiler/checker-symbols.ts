@@ -62,7 +62,7 @@ import {
   TypeReference,
   UnionOrIntersectionType,
 } from './checker-types.js';
-import { compareSymbols } from './checker-type-factory.js';
+import { compareSymbols, getNodeFileIndex } from './checker-type-factory.js';
 import { getDeclaredTypeOfSymbol } from './checker-declared-types.js';
 import { symbolToString } from './type-printer.js';
 import { getTypeOfSymbol } from './checker-symbol-types.js';
@@ -2202,7 +2202,39 @@ function sortSymbols(c: Checker, symbols: Symbol[]): void {
     }
     return;
   }
-  symbols.sort((a, b) => compareSymbols(c, a, b));
+  // Precompute (fileIndex, pos) once per symbol so the O(N log N) sort compares integers
+  // instead of walking parent chains / fileIndex on every comparison (`tsrs` Round 4).
+  const fileIdx = new Int32Array(len);
+  const declPos = new Int32Array(len);
+  const indices: number[] = new Array<number>(len);
+  let lastParent: Node | undefined;
+  let lastFile = 0;
+  for (let i = 0; i < len; i++) {
+    indices[i] = i;
+    const d = symbols[i]!.declaration;
+    if (d !== undefined) {
+      const p = d.parent;
+      if (p !== undefined && p === lastParent) {
+        fileIdx[i] = lastFile;
+      } else {
+        lastParent = p;
+        lastFile = getNodeFileIndex(c, d);
+        fileIdx[i] = lastFile;
+      }
+      declPos[i] = d.pos | 0;
+    } else {
+      fileIdx[i] = 0x7fffffff;
+      declPos[i] = 0x7fffffff;
+    }
+  }
+  indices.sort(
+    (a, b) =>
+      fileIdx[a]! - fileIdx[b]! ||
+      declPos[a]! - declPos[b]! ||
+      compareSymbols(c, symbols[a]!, symbols[b]!),
+  );
+  const copy = symbols.slice();
+  for (let i = 0; i < len; i++) symbols[i] = copy[indices[i]!]!;
 }
 
 // ---- Entity names

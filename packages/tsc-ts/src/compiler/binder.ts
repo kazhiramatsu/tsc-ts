@@ -406,12 +406,6 @@ class Binder extends NodeVisitor {
   blockScopeContainer: Node;
   lastContainer: Node | undefined;
   currentFlow: FlowNode;
-  /**
-   * `currentFlow` as an optional value, shared by the nodes that store it: natively, converting a
-   * `FlowNode` to `FlowNode | undefined` allocates.
-   */
-  private storedFlow: FlowNode;
-  private storedFlowValue: FlowNode | undefined;
   currentBreakTarget: FlowNode | undefined;
   currentContinueTarget: FlowNode | undefined;
   currentReturnTarget: FlowNode | undefined;
@@ -448,8 +442,6 @@ class Binder extends NodeVisitor {
     this.blockScopeContainer = file;
     this.lastContainer = undefined;
     this.currentFlow = this.unreachableFlow;
-    this.storedFlow = this.unreachableFlow;
-    this.storedFlowValue = this.unreachableFlow;
     this.currentBreakTarget = undefined;
     this.currentContinueTarget = undefined;
     this.currentReturnTarget = undefined;
@@ -475,15 +467,6 @@ class Binder extends NodeVisitor {
     return false;
   }
 
-  /** `currentFlow`, for storing in a node's `flowNode`. */
-  currentFlowValue(): FlowNode | undefined {
-    if (this.storedFlow !== this.currentFlow) {
-      this.storedFlow = this.currentFlow;
-      this.storedFlowValue = this.currentFlow;
-    }
-    return this.storedFlowValue;
-  }
-
   newSymbol(flags: SymbolFlags, name: string): Symbol {
     this.symbolCount++;
     return new Symbol(flags, name);
@@ -506,9 +489,14 @@ class Binder extends NodeVisitor {
   ): Symbol {
     let name: string;
     if (parent !== undefined) {
-      const isDefaultExport =
-        hasSyntacticModifier(node, ModifierFlags.Default) ||
-        (node.kind === SyntaxKind.ExportSpecifier && moduleExportNameIsDefault(getName(node)!));
+      const k = node.kind;
+      let isDefaultExport = false;
+      if (k >= SyntaxKind.FunctionDeclaration && k <= SyntaxKind.MissingDeclaration) {
+        isDefaultExport =
+          k === SyntaxKind.ExportSpecifier
+            ? moduleExportNameIsDefault(getName(node)!)
+            : hasSyntacticModifier(node, ModifierFlags.Default);
+      }
       name = isDefaultExport ? InternalSymbolName.Default : this.getDeclarationName(node);
     } else {
       name = this.getDeclarationName(node);
@@ -668,10 +656,12 @@ class Binder extends NodeVisitor {
 
   /** The symbol name of a declaration. Computed names must be literals or well-known symbols. */
   getDeclarationName(node: Node): string {
-    if (node instanceof ExportAssignment)
+    if (node.kind === SyntaxKind.ExportAssignment)
       return (node as ExportAssignment).isExportEquals ? InternalSymbolName.ExportEquals : InternalSymbolName.Default;
     const name = getNameOfDeclaration(node);
     if (name !== undefined) {
+      if (name.kind === SyntaxKind.Identifier && node.kind !== SyntaxKind.ModuleDeclaration)
+        return (name as Identifier).identifierName.text;
       if (isAmbientModule(node)) {
         if (isGlobalScopeAugmentation(node)) return InternalSymbolName.Global;
         const moduleName = nodeText(name);
@@ -914,27 +904,30 @@ class Binder extends NodeVisitor {
     // the container's locals; anonymous declarations like type literals go in no table.
     switch (node.kind) {
       case SyntaxKind.Identifier:
-        if (node instanceof ReferenceIdentifier) node.flowNode = this.currentFlowValue();
-        if ((node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) === 0)
+        if (node instanceof ReferenceIdentifier) node.flowNode = this.currentFlow;
+        if (
+          ((node as Identifier).identifierName.flags & 3) !== 0 &&
+          (node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) === 0
+        )
           this.checkContextualIdentifier(node as Identifier);
         break;
       case SyntaxKind.ThisKeyword:
       case SyntaxKind.SuperKeyword:
         if (node.kind === SyntaxKind.ThisKeyword) this.seenThisKeyword = true;
-        if (node instanceof KeywordExpression) (node as KeywordExpression).flowNode = this.currentFlowValue();
+        if (node instanceof KeywordExpression) (node as KeywordExpression).flowNode = this.currentFlow;
         break;
       case SyntaxKind.QualifiedName:
-        if (isPartOfTypeQuery(node)) (node as QualifiedName).flowNode = this.currentFlowValue();
+        if (isPartOfTypeQuery(node)) (node as QualifiedName).flowNode = this.currentFlow;
         break;
       case SyntaxKind.MetaProperty:
-        (node as MetaProperty).flowNode = this.currentFlowValue();
+        (node as MetaProperty).flowNode = this.currentFlow;
         break;
       case SyntaxKind.PrivateIdentifier:
         this.checkPrivateIdentifier(node);
         break;
       case SyntaxKind.PropertyAccessExpression:
       case SyntaxKind.ElementAccessExpression:
-        if (isNarrowableReference(node)) setFlowNode(node, this.currentFlowValue());
+        if (isNarrowableReference(node)) setFlowNode(node, this.currentFlow);
         break;
       case SyntaxKind.BinaryExpression:
         switch (getAssignmentDeclarationKind(node)) {
@@ -993,7 +986,7 @@ class Binder extends NodeVisitor {
         this.bindVariableDeclarationOrBindingElement(node);
         break;
       case SyntaxKind.BindingElement:
-        (node as BindingElement).flowNode = this.currentFlowValue();
+        (node as BindingElement).flowNode = this.currentFlow;
         this.bindVariableDeclarationOrBindingElement(node);
         break;
       case SyntaxKind.PropertyDeclaration:
@@ -1297,7 +1290,7 @@ class Binder extends NodeVisitor {
       return;
     }
     if (node.kind >= SyntaxKind.FirstStatement && node.kind <= SyntaxKind.LastStatement)
-      setFlowNode(node, this.currentFlowValue());
+      setFlowNode(node, this.currentFlow);
     switch (node.kind) {
       case SyntaxKind.WhileStatement:
         this.bindWhileStatement(node as WhileStatement);
@@ -2273,7 +2266,7 @@ class Binder extends NodeVisitor {
   bindFunctionExpression(node: Node): void {
     if (!this.file.isDeclarationFile && (node.flags & NodeFlags.Ambient) === 0 && isAsyncFunction(node))
       this.emitFlags |= NodeFlags.HasAsyncFunctions;
-    setFlowNode(node, this.currentFlowValue());
+    setFlowNode(node, this.currentFlow);
     let bindingName: string = InternalSymbolName.Function;
     if (node instanceof FunctionExpression) {
       const name = (node as FunctionExpression).name;
@@ -2312,7 +2305,7 @@ class Binder extends NodeVisitor {
   bindPropertyOrMethodOrAccessor(node: Node, symbolFlags: SymbolFlags, symbolExcludes: SymbolFlags): void {
     if (!this.file.isDeclarationFile && (node.flags & NodeFlags.Ambient) === 0 && isAsyncFunction(node))
       this.emitFlags |= NodeFlags.HasAsyncFunctions;
-    if (isObjectLiteralOrClassExpressionMethodOrAccessor(node)) setFlowNode(node, this.currentFlowValue());
+    if (isObjectLiteralOrClassExpressionMethodOrAccessor(node)) setFlowNode(node, this.currentFlow);
     if (hasDynamicName(node)) this.bindAnonymousDeclaration(node, symbolFlags, InternalSymbolName.Computed);
     else this.declareSymbolAndAddToSymbolTable(node, symbolFlags, symbolExcludes);
   }

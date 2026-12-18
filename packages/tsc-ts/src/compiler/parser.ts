@@ -4289,7 +4289,7 @@ export class Parser extends ScannerErrorReporter {
    */
   private trySkipObjectTypeMembers(rejectThisAndInfer = false): NodeList | undefined {
     const chars = this.scanner.chars;
-    const len = chars.length | 0;
+    const len = this.scanner.end | 0;
     const openEnd = this.scanner.getTokenEnd() | 0;
     const table = skipMemberCharKind;
     let i = openEnd;
@@ -4300,22 +4300,30 @@ export class Parser extends ScannerErrorReporter {
       const ch = chars[i]! | 0;
       if (ch < 128) {
         const k = table[ch]! | 0;
+        if (k === 9) {
+          hasContent = true;
+          i = (i + 1) | 0;
+          for (; i < len; i = (i + 1) | 0) {
+            const c2 = chars[i]! | 0;
+            if (c2 < 128 && (table[c2]! | 0) < 7) break;
+          }
+          continue;
+        }
         if (k === 0) {
           hasContent = true;
           i = (i + 1) | 0;
-          if (isDeferredIdentChar(ch)) {
-            while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
-          } else {
-            while (i < len) {
-              const c2 = chars[i]! | 0;
-              if (c2 >= 128 || (table[c2]! | 0) > 1) break;
-              i = (i + 1) | 0;
-            }
+          for (; i < len; i = (i + 1) | 0) {
+            const c2 = chars[i]! | 0;
+            if (c2 >= 128 || (table[c2]! | 0) > 1) break;
           }
           continue;
         }
         if (k === 1) {
           i = (i + 1) | 0;
+          for (; i < len; i = (i + 1) | 0) {
+            const c2 = chars[i]! | 0;
+            if (c2 >= 128 || (table[c2]! | 0) !== 1) break;
+          }
           continue;
         }
         if (k === 3 /* } */) {
@@ -4362,24 +4370,14 @@ export class Parser extends ScannerErrorReporter {
           const next = chars[(i + 1) | 0]! | 0;
           if (next === 47 /* // */) {
             i = (i + 2) | 0;
-            while (i < len) {
+            for (; i < len; i = (i + 1) | 0) {
               const c2 = chars[i]! | 0;
               if (c2 === 10 || c2 === 13 || c2 === 0x2028 || c2 === 0x2029) break;
-              i = (i + 1) | 0;
             }
           } else if (next === 42 /* /* */) {
-            i = (i + 2) | 0;
-            let closed = false;
-            const lim = (len - 1) | 0;
-            while (i < lim) {
-              if ((chars[i]! | 0) === 42 && (chars[(i + 1) | 0]! | 0) === 47) {
-                i = (i + 2) | 0;
-                closed = true;
-                break;
-              }
-              i = (i + 1) | 0;
-            }
-            if (!closed) return undefined;
+            const closeIdx = this.sourceText.indexOf('*/', (i + 2) | 0) | 0;
+            if (closeIdx < 0 || ((closeIdx + 1) | 0) >= len) return undefined;
+            i = (closeIdx + 2) | 0;
           } else {
             return undefined;
           }
@@ -4392,17 +4390,27 @@ export class Parser extends ScannerErrorReporter {
             ((i + 3) | 0) < len &&
             (chars[(i + 1) | 0]! | 0) === 104 /* h */ &&
             (chars[(i + 2) | 0]! | 0) === 105 /* i */ &&
-            (chars[(i + 3) | 0]! | 0) === 115 /* s */ &&
-            (i === openEnd || !isDeferredIdentChar(chars[(i - 1) | 0]! | 0)) &&
-            (((i + 4) | 0) >= len || !isDeferredIdentChar(chars[(i + 4) | 0]! | 0))
+            (chars[(i + 3) | 0]! | 0) === 115 /* s */
           ) {
-            if (rejectThisAndInfer) return undefined;
-            sawThis = true;
-            i = (i + 4) | 0;
-            continue;
+            const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
+            const after = ((i + 4) | 0) >= len ? 0 : chars[(i + 4) | 0]! | 0;
+            if (
+              prev < 128 &&
+              (table[prev]! | 0) < 7 &&
+              after < 128 &&
+              (table[after]! | 0) < 7
+            ) {
+              if (rejectThisAndInfer) return undefined;
+              sawThis = true;
+              i = (i + 4) | 0;
+              continue;
+            }
           }
           i = (i + 1) | 0;
-          while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
+          for (; i < len; i = (i + 1) | 0) {
+            const c2 = chars[i]! | 0;
+            if (c2 < 128 && (table[c2]! | 0) < 7) break;
+          }
           continue;
         }
         // k === 8: 'i' -> check 'infer' or 'import('
@@ -4412,11 +4420,13 @@ export class Parser extends ScannerErrorReporter {
           (chars[(i + 1) | 0]! | 0) === 110 /* n */ &&
           (chars[(i + 2) | 0]! | 0) === 102 /* f */ &&
           (chars[(i + 3) | 0]! | 0) === 101 /* e */ &&
-          (chars[(i + 4) | 0]! | 0) === 114 /* r */ &&
-          (i === openEnd || !isDeferredIdentChar(chars[(i - 1) | 0]! | 0)) &&
-          (((i + 5) | 0) >= len || !isDeferredIdentChar(chars[(i + 5) | 0]! | 0))
+          (chars[(i + 4) | 0]! | 0) === 114 /* r */
         ) {
-          return undefined;
+          const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
+          const after = ((i + 5) | 0) >= len ? 0 : chars[(i + 5) | 0]! | 0;
+          if (prev < 128 && (table[prev]! | 0) < 7 && after < 128 && (table[after]! | 0) < 7) {
+            return undefined;
+          }
         }
         if (
           ((i + 5) | 0) < len &&
@@ -4424,22 +4434,26 @@ export class Parser extends ScannerErrorReporter {
           (chars[(i + 2) | 0]! | 0) === 112 /* p */ &&
           (chars[(i + 3) | 0]! | 0) === 111 /* o */ &&
           (chars[(i + 4) | 0]! | 0) === 114 /* r */ &&
-          (chars[(i + 5) | 0]! | 0) === 116 /* t */ &&
-          (i === openEnd || !isDeferredIdentChar(chars[(i - 1) | 0]! | 0)) &&
-          (((i + 6) | 0) >= len || !isDeferredIdentChar(chars[(i + 6) | 0]! | 0))
+          (chars[(i + 5) | 0]! | 0) === 116 /* t */
         ) {
-          let j = (i + 6) | 0;
-          while (j < len) {
-            const ws = chars[j]! | 0;
-            if (ws === 32 || ws === 9 || ws === 10 || ws === 13) j = (j + 1) | 0;
-            else break;
+          const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
+          const after = ((i + 6) | 0) >= len ? 0 : chars[(i + 6) | 0]! | 0;
+          if (prev < 128 && (table[prev]! | 0) < 7 && after < 128 && (table[after]! | 0) < 7) {
+            let j = (i + 6) | 0;
+            for (; j < len; j = (j + 1) | 0) {
+              const ws = chars[j]! | 0;
+              if (ws !== 32 && ws !== 9 && ws !== 10 && ws !== 13) break;
+            }
+            if (j < len && (chars[j]! | 0) === 40 /* ( */) return undefined;
+            i = (i + 6) | 0;
+            continue;
           }
-          if (j < len && (chars[j]! | 0) === 40 /* ( */) return undefined;
-          i = (i + 6) | 0;
-          continue;
         }
         i = (i + 1) | 0;
-        while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
+        for (; i < len; i = (i + 1) | 0) {
+          const c2 = chars[i]! | 0;
+          if (c2 < 128 && (table[c2]! | 0) < 7) break;
+        }
       } else {
         if (ch !== 0xa0) hasContent = true;
         i = (i + 1) | 0;
@@ -7616,7 +7630,7 @@ function isDeferredDtsFileName(fileName: string): boolean {
   return fileName.includes('/node_modules/');
 }
 
-/** 128-entry ASCII dispatch table for `Parser.trySkipObjectTypeMembers`: 0=plain, 1=ws, 2={, 3=}, 4="/', 5=`, 6=/, 7=t, 8=i. */
+/** 128-entry ASCII dispatch table for `Parser.trySkipObjectTypeMembers`: 0=punct, 1=ws, 2={, 3=}, 4="/', 5=`, 6=/, 7=t, 8=i, 9=ident. */
 const skipMemberCharKind: Uint8Array = (() => {
   const t = new Uint8Array(128);
   t[9] = 1;
@@ -7625,6 +7639,11 @@ const skipMemberCharKind: Uint8Array = (() => {
   t[12] = 1;
   t[13] = 1;
   t[32] = 1;
+  for (let c = 48; c <= 57; c++) t[c] = 9;
+  for (let c = 65; c <= 90; c++) t[c] = 9;
+  for (let c = 97; c <= 122; c++) t[c] = 9;
+  t[95] = 9;
+  t[36] = 9;
   t[123] = 2;
   t[125] = 3;
   t[34] = 4;
@@ -7635,17 +7654,6 @@ const skipMemberCharKind: Uint8Array = (() => {
   t[105] = 8;
   return t;
 })();
-
-function isDeferredIdentChar(ch: number): boolean {
-  return (
-    (ch >= 97 && ch <= 122) ||
-    (ch >= 65 && ch <= 90) ||
-    (ch >= 48 && ch <= 57) ||
-    ch === 95 ||
-    ch === 36 ||
-    ch >= 128
-  );
-}
 
 /** Parses the deferred `{ ... }` members of a `.d.ts` `InterfaceDeclaration` on demand from its exact text slice. */
 export function parseDeferredObjectTypeMembers(file: SourceFile, decl: Node): readonly Node[] {

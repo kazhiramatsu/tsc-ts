@@ -252,6 +252,49 @@ export function getContextualTypeId(c: Checker, node: Node): number {
  * flow analysis revisits a `finally` block with the antecedents of one outgoing path: the flow
  * state differs from the one the earlier check of the block saw.
  */
+// Precomputed parent-kind classification for isCheckedWithoutContextualType:
+// 0 = always context-free (return true), 1 = always contextually typed (return false), 2 = inspect parent.
+const contextualParentKind = new Uint8Array(SyntaxKind.Count);
+{
+  const alwaysFalse = [
+    SyntaxKind.ArrowFunction,
+    SyntaxKind.ReturnStatement,
+    SyntaxKind.YieldExpression,
+    SyntaxKind.AwaitExpression,
+    SyntaxKind.Decorator,
+    SyntaxKind.AsExpression,
+    SyntaxKind.TypeAssertionExpression,
+    SyntaxKind.SatisfiesExpression,
+    SyntaxKind.ExportAssignment,
+    SyntaxKind.PropertyAssignment,
+    SyntaxKind.ShorthandPropertyAssignment,
+    SyntaxKind.SpreadAssignment,
+    SyntaxKind.ArrayLiteralExpression,
+    SyntaxKind.ParenthesizedExpression,
+    SyntaxKind.NonNullExpression,
+    SyntaxKind.JsxExpression,
+    SyntaxKind.JsxAttribute,
+    SyntaxKind.JsxSpreadAttribute,
+    SyntaxKind.JsxOpeningElement,
+    SyntaxKind.JsxSelfClosingElement,
+  ];
+  for (let i = 0; i < alwaysFalse.length; i++) contextualParentKind[alwaysFalse[i]!] = 1;
+  const checkParent = [
+    SyntaxKind.VariableDeclaration,
+    SyntaxKind.Parameter,
+    SyntaxKind.PropertyDeclaration,
+    SyntaxKind.PropertySignature,
+    SyntaxKind.BindingElement,
+    SyntaxKind.CallExpression,
+    SyntaxKind.NewExpression,
+    SyntaxKind.ObjectLiteralExpression,
+    SyntaxKind.BinaryExpression,
+    SyntaxKind.ConditionalExpression,
+    SyntaxKind.TemplateSpan,
+  ];
+  for (let i = 0; i < checkParent.length; i++) contextualParentKind[checkParent[i]!] = 2;
+}
+
 export function isCheckedWithoutContextualType(c: Checker, node: Node): boolean {
   if (c.flowLoopStack.length !== 0) return false;
   if (c.flowReduceLabels.length !== 0) return false;
@@ -260,6 +303,13 @@ export function isCheckedWithoutContextualType(c: Checker, node: Node): boolean 
   if (caches.activeInferenceCount !== 0 && getInferenceContext(c, node) !== undefined) return false;
   const parent = node.parent;
   if (parent === undefined) return true;
+  const pk = contextualParentKind[parent.kind]! | 0;
+  if (pk === 0) return true;
+  if (pk === 1) return false;
+  return isCheckedWithoutContextualTypeSlow(node, parent);
+}
+
+function isCheckedWithoutContextualTypeSlow(node: Node, parent: Node): boolean {
   switch (parent.kind) {
     case SyntaxKind.VariableDeclaration:
     case SyntaxKind.Parameter:
@@ -313,27 +363,6 @@ export function isCheckedWithoutContextualType(c: Checker, node: Node): boolean 
       const template = parent.parent!;
       return template.parent === undefined || template.parent.kind !== SyntaxKind.TaggedTemplateExpression;
     }
-    case SyntaxKind.ArrowFunction:
-    case SyntaxKind.ReturnStatement:
-    case SyntaxKind.YieldExpression:
-    case SyntaxKind.AwaitExpression:
-    case SyntaxKind.Decorator:
-    case SyntaxKind.AsExpression:
-    case SyntaxKind.TypeAssertionExpression:
-    case SyntaxKind.SatisfiesExpression:
-    case SyntaxKind.ExportAssignment:
-    case SyntaxKind.PropertyAssignment:
-    case SyntaxKind.ShorthandPropertyAssignment:
-    case SyntaxKind.SpreadAssignment:
-    case SyntaxKind.ArrayLiteralExpression:
-    case SyntaxKind.ParenthesizedExpression:
-    case SyntaxKind.NonNullExpression:
-    case SyntaxKind.JsxExpression:
-    case SyntaxKind.JsxAttribute:
-    case SyntaxKind.JsxSpreadAttribute:
-    case SyntaxKind.JsxOpeningElement:
-    case SyntaxKind.JsxSelfClosingElement:
-      return false;
   }
   return true;
 }
@@ -940,6 +969,9 @@ function getTypeOfPropertyOfContextualTypeEx(
   return mapContextualPropertyUnion(c, t as UnionType, name, nameType);
 }
 
+const emptyConstituentIndices = new Int32Array(0);
+const contextualPropCandidateFlags = TypeFlags.Object | TypeFlags.Intersection | TypeFlags.Union | TypeFlags.Never;
+
 function mapContextualPropertyUnion(
   c: Checker,
   union: UnionType,
@@ -949,22 +981,93 @@ function mapContextualPropertyUnion(
   const origin = union.origin;
   const types =
     origin !== undefined && (origin.flags & TypeFlags.Union) !== 0 ? (origin as UnionType).types : union.types;
-  let mapped: Type[] | undefined;
   const len = types.length;
+  const canCache = len >= 4 && nameType === undefined && c.resolutionDepth === 0;
+  let unionMap: Map<string, Int32Array> | undefined;
+  if (canCache) {
+    let cache = c.contextualUnionPropCache;
+    if (cache !== undefined) {
+      unionMap = cache.get(union);
+      if (unionMap !== undefined) {
+        const cached = unionMap.get(name);
+        if (cached !== undefined) {
+          const clen = cached.length;
+          if (clen === 0) return undefined;
+          const mapped = c.freeTypeLists.pop() ?? [];
+          for (let k = 0; k < clen; k++) {
+            const s = types[cached[k]!]!;
+            const m =
+              (s.flags & TypeFlags.Union) !== 0
+                ? mapContextualPropertyUnion(c, s as UnionType, name, undefined)
+                : (s.flags & TypeFlags.Never) !== 0
+                  ? s
+                  : getTypeOfPropertyOfContextualConstituent(c, s, name, undefined);
+            if (m !== undefined) mapped.push(m);
+          }
+          if (mapped.length === 0) {
+            recycleTypeList(c, mapped);
+            return undefined;
+          }
+          const res = getUnionTypeEx(c, mapped, UnionReduction.None, undefined, undefined);
+          recycleTypeList(c, mapped);
+          return res;
+        }
+      }
+    }
+  }
+  let mapped: Type[] | undefined;
+  let activeIndices: number[] | undefined;
   for (let i = 0; i < len; i++) {
     const s = types[i]!;
-    const m =
-      (s.flags & TypeFlags.Union) !== 0
-        ? mapContextualPropertyUnion(c, s as UnionType, name, nameType)
-        : (s.flags & TypeFlags.Never) !== 0
-          ? s
-          : getTypeOfPropertyOfContextualConstituent(c, s, name, nameType);
+    const sf = s.flags;
+    let m: Type | undefined;
+    if ((sf & contextualPropCandidateFlags) === 0) {
+      m = undefined;
+    } else if ((sf & TypeFlags.Union) !== 0) {
+      m = mapContextualPropertyUnion(c, s as UnionType, name, nameType);
+      if (canCache && (m !== undefined || c.resolutionDepth !== 0)) {
+        if (activeIndices === undefined) activeIndices = [];
+        activeIndices.push(i);
+      }
+    } else if ((sf & TypeFlags.Never) !== 0) {
+      m = s;
+      if (canCache) {
+        if (activeIndices === undefined) activeIndices = [];
+        activeIndices.push(i);
+      }
+    } else {
+      const saveTypes = canCache ? c.typeCount : 0;
+      const saveInst = canCache ? c.instantiationCount : 0;
+      m = getTypeOfPropertyOfContextualConstituent(c, s, name, nameType);
+      if (canCache && (m !== undefined || c.typeCount !== saveTypes || c.instantiationCount !== saveInst)) {
+        if (activeIndices === undefined) activeIndices = [];
+        activeIndices.push(i);
+      }
+    }
     if (mapped !== undefined) {
       if (m !== undefined) mapped.push(m);
     } else if (m !== s) {
       mapped = c.freeTypeLists.pop() ?? [];
       for (let j = 0; j < i; j++) mapped.push(types[j]!);
       if (m !== undefined) mapped.push(m);
+    }
+  }
+  if (canCache && c.resolutionDepth === 0) {
+    let cache = c.contextualUnionPropCache;
+    if (cache === undefined) {
+      cache = new Map();
+      c.contextualUnionPropCache = cache;
+    }
+    if (unionMap === undefined) {
+      unionMap = new Map();
+      cache.set(union, unionMap);
+    }
+    if (activeIndices === undefined) {
+      unionMap.set(name, emptyConstituentIndices);
+    } else if (activeIndices.length < len) {
+      const packed = new Int32Array(activeIndices.length);
+      for (let k = 0; k < activeIndices.length; k++) packed[k] = activeIndices[k]!;
+      unionMap.set(name, packed);
     }
   }
   if (mapped === undefined) return union;
@@ -1101,11 +1204,13 @@ function getTypeFromIndexInfosOfContextualType(
     const restType = getElementTypeOfSliceOfTupleType(c, t, tupleTargetOf(t).fixedLength, 0, false, true);
     if (restType !== undefined) return restType;
   }
-  const info = findApplicableIndexInfo(
-    c,
-    getIndexInfosOfStructuredType(c, t),
-    nameType ?? getStringLiteralType(c, name),
-  );
+  const indexInfos = getIndexInfosOfStructuredType(c, t);
+  if (c.fastMode) {
+    if (indexInfos.length === 0) return undefined;
+    if (nameType === undefined && indexInfos.length === 1 && indexInfos[0]!.keyType === c.stringType)
+      return indexInfos[0]!.valueType;
+  }
+  const info = findApplicableIndexInfo(c, indexInfos, nameType ?? getStringLiteralType(c, name));
   return info !== undefined ? info.valueType : undefined;
 }
 
@@ -1431,7 +1536,13 @@ function discriminantMatches(c: Checker, props: Node[], index: number, t: Type):
 function getTypeOfPropertyOrIndexSignatureOfType(c: Checker, t: Type, name: string): Type | undefined {
   const prop = getPropertyOfType(c, t, name);
   if (prop !== undefined) return getTypeOfSymbol(c, prop);
-  const info = findApplicableIndexInfo(c, getIndexInfosOfStructuredType(c, t), getStringLiteralType(c, name));
+  const indexInfos = getIndexInfosOfStructuredType(c, t);
+  if (c.fastMode) {
+    if (indexInfos.length === 0) return undefined;
+    if (indexInfos.length === 1 && indexInfos[0]!.keyType === c.stringType)
+      return getOptionalType(c, indexInfos[0]!.valueType, true);
+  }
+  const info = findApplicableIndexInfo(c, indexInfos, getStringLiteralType(c, name));
   return info !== undefined ? getOptionalType(c, info.valueType, true) : undefined;
 }
 

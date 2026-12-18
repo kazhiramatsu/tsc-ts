@@ -45,6 +45,7 @@ import {
   ArrayTypeMapper,
   ArrayToSingleTypeMapper,
   MergedTypeMapper,
+  PrependTypeMapper,
   SimpleTypeMapper,
   type ConditionalType,
   type StringMappingType,
@@ -526,6 +527,11 @@ function lookupNodeFileSlot(c: Checker, n: Node): number {
   return slot;
 }
 
+export function getNodeFileIndex(c: Checker, n: Node): number {
+  const slot = lookupNodeFileSlot(c, n);
+  return c.nodeFileCacheIdx![slot]!;
+}
+
 export function compareNodes(c: Checker, n1: Node | undefined, n2: Node | undefined): number {
   if (n1 === n2) return 0;
   if (n1 === undefined) return 1;
@@ -660,24 +666,24 @@ function compareTupleTypes(t1: TupleType, t2: TupleType): number {
   return 0;
 }
 
+function normalizeMapperKind(r: TypeMapperKind): TypeMapperKind {
+  return r === TypeMapperKind.ArrayToSingle || r === TypeMapperKind.Composite
+    ? TypeMapperKind.Unknown
+    : r === TypeMapperKind.ThisArgument || r === TypeMapperKind.IndexedArray
+      ? TypeMapperKind.Array
+      : r === TypeMapperKind.Prepend
+        ? TypeMapperKind.Merged
+        : r;
+}
+
 export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: TypeMapper | undefined): number {
   if (m1 === m2) return 0;
   if (m1 === undefined) return 1;
   if (m2 === undefined) return -1;
   const r1 = m1.mapperKind;
   const r2 = m2.mapperKind;
-  const k1 =
-    r1 === TypeMapperKind.ArrayToSingle
-      ? TypeMapperKind.Unknown
-      : r1 === TypeMapperKind.ThisArgument || r1 === TypeMapperKind.IndexedArray
-        ? TypeMapperKind.Array
-        : r1;
-  const k2 =
-    r2 === TypeMapperKind.ArrayToSingle
-      ? TypeMapperKind.Unknown
-      : r2 === TypeMapperKind.ThisArgument || r2 === TypeMapperKind.IndexedArray
-        ? TypeMapperKind.Array
-        : r2;
+  const k1 = normalizeMapperKind(r1);
+  const k2 = normalizeMapperKind(r2);
   if (k1 !== k2) return k1 - k2;
   switch (k1) {
     case TypeMapperKind.Simple: {
@@ -693,6 +699,35 @@ export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: T
       return r !== 0 ? r : compareMapperTargets(c, a, b);
     }
     case TypeMapperKind.Merged: {
+      if (r1 === TypeMapperKind.Prepend) {
+        const a = m1 as PrependTypeMapper;
+        if (r2 === TypeMapperKind.Prepend) {
+          const b = m2 as PrependTypeMapper;
+          const rs = compareTypes(c, a.source, b.source);
+          if (rs !== 0) return rs;
+          const rt = compareTypes(c, a.target, b.target);
+          return rt !== 0 ? rt : compareTypeMappers(c, a.next, b.next);
+        }
+        const b = m2 as MergedTypeMapper;
+        const bk1 = normalizeMapperKind(b.m1.mapperKind);
+        if (bk1 !== TypeMapperKind.Simple) return TypeMapperKind.Simple - bk1;
+        const bs = b.m1 as SimpleTypeMapper;
+        const rs = compareTypes(c, a.source, bs.source);
+        if (rs !== 0) return rs;
+        const rt = compareTypes(c, a.target, bs.target);
+        return rt !== 0 ? rt : compareTypeMappers(c, a.next, b.m2);
+      }
+      if (r2 === TypeMapperKind.Prepend) {
+        const a = m1 as MergedTypeMapper;
+        const b = m2 as PrependTypeMapper;
+        const ak1 = normalizeMapperKind(a.m1.mapperKind);
+        if (ak1 !== TypeMapperKind.Simple) return ak1 - TypeMapperKind.Simple;
+        const as = a.m1 as SimpleTypeMapper;
+        const rs = compareTypes(c, as.source, b.source);
+        if (rs !== 0) return rs;
+        const rt = compareTypes(c, as.target, b.target);
+        return rt !== 0 ? rt : compareTypeMappers(c, a.m2, b.next);
+      }
       const a = m1 as MergedTypeMapper;
       const b = m2 as MergedTypeMapper;
       const r = compareTypeMappers(c, a.m1, b.m1);
@@ -750,7 +785,10 @@ function declarationPlaces(c: Checker, t: Type): number[] {
     if (m instanceof SimpleTypeMapper) queue.push(m.target);
     else if (m instanceof ArrayTypeMapper) for (let i = 0; i < m.targetCount(); i++) queue.push(m.targetAt(i));
     else if (m instanceof ArrayToSingleTypeMapper) queue.push(m.target);
-    else if (m instanceof MergedTypeMapper || m instanceof CompositeTypeMapper) {
+    else if (m instanceof PrependTypeMapper) {
+      queue.push(m.target);
+      mapper(m.next);
+    } else if (m instanceof MergedTypeMapper || m instanceof CompositeTypeMapper) {
       mapper(m.m1);
       mapper(m.m2);
     }
@@ -1079,11 +1117,21 @@ export function unionContainsSortedTypes(c: Checker, union: UnionType, types: re
 }
 
 /** Inserts `t` into the sorted `types`; returns false if already present. */
+function insertAt(types: Type[], index: number, t: Type): void {
+  let i = types.length;
+  types.push(t);
+  while (i > index) {
+    types[i] = types[i - 1]!;
+    i--;
+  }
+  types[index] = t;
+}
+
 export function insertType(c: Checker, types: Type[], t: Type): boolean {
   const index = binarySearchTypes(c, types, t);
   if (index >= 0) return false;
   if (~index === types.length) types.push(t);
-  else types.splice(~index, 0, t);
+  else insertAt(types, ~index, t);
   return true;
 }
 
@@ -1278,6 +1326,9 @@ export function isErrorType(c: Checker, type: Type): boolean {
 const UnionFrontSlots = 1024;
 const UnionFrontMask = UnionFrontSlots - 1;
 const UnionFrontStride = 8; // [meta, w0..w6]
+const UnionFrontLongSlots = 512;
+const UnionFrontLongMask = UnionFrontLongSlots - 1;
+const UnionFrontLongMaxWords = 64;
 
 export function getUnionType(c: Checker, types: Type[]): Type {
   return getUnionTypeEx(c, types, UnionReduction.Literal, undefined, undefined);
@@ -1344,6 +1395,9 @@ export function getUnionTypeEx(
     const totalWords = (len + (alias !== undefined ? 1 + aliasArgs!.length : 0)) | 0;
     if (totalWords <= 7) {
       return getUnionTypeExFront(c, types, len, unionReduction, alias, aliasArgs, totalWords);
+    }
+    if (totalWords <= UnionFrontLongMaxWords) {
+      return getUnionTypeExFrontLong(c, types, len, unionReduction, alias, aliasArgs, totalWords);
     }
     return getUnionTypeExMiss(c, types, unionReduction, alias);
   }
@@ -1441,6 +1495,107 @@ function getUnionTypeExFront(
     }
     for (let i = totalWords; i < 7; i = (i + 1) | 0) fkeys[(base + 1 + i) | 0] = 0;
     fvals![slot] = result;
+  }
+  return result;
+}
+
+function getUnionTypeExFrontLong(
+  c: Checker,
+  types: Type[],
+  len: number,
+  unionReduction: UnionReduction,
+  alias: TypeAlias | undefined,
+  aliasArgs: Type[] | undefined,
+  totalWords: number,
+): Type {
+  const hasAlias = alias !== undefined;
+  const alen = hasAlias ? (aliasArgs!.length | 0) : 0;
+  const meta = (1 | (unionReduction << 1) | (len << 3) | (hasAlias ? 1 << 16 : 0) | (alen << 17)) | 0;
+  let h = meta;
+  for (let i = 0; i < len; i = (i + 1) | 0) {
+    h = Math.imul(h ^ (types[i]!.id | 0), 0x9e3779b1 | 0);
+  }
+  let aliasSymId = 0;
+  if (hasAlias) {
+    aliasSymId = getSymbolId(alias!.symbol) | 0;
+    h = Math.imul(h ^ aliasSymId, 0x9e3779b1 | 0);
+    for (let i = 0; i < alen; i = (i + 1) | 0) {
+      h = Math.imul(h ^ (aliasArgs![i]!.id | 0), 0x9e3779b1 | 0);
+    }
+  }
+  const slot = (h ^ (h >>> 16)) & UnionFrontLongMask;
+  let lmeta = c.unionFrontLongMeta;
+  let lhash = c.unionFrontLongHash;
+  let lids = c.unionFrontLongIds;
+  let lvals = c.unionFrontLongVals;
+  if (lmeta !== undefined && lmeta[slot] === meta && lhash![slot] === h) {
+    const keyIds = lids![slot];
+    if (keyIds !== undefined && keyIds.length === totalWords) {
+      let match = true;
+      for (let i = 0; i < len; i = (i + 1) | 0) {
+        if (keyIds[i] !== (types[i]!.id | 0)) {
+          match = false;
+          break;
+        }
+      }
+      if (match && hasAlias) {
+        let p = len;
+        if (keyIds[p] !== aliasSymId) {
+          match = false;
+        } else {
+          p = (p + 1) | 0;
+          for (let i = 0; i < alen; i = (i + 1) | 0) {
+            if (keyIds[p] !== (aliasArgs![i]!.id | 0)) {
+              match = false;
+              break;
+            }
+            p = (p + 1) | 0;
+          }
+        }
+      }
+      if (match) return lvals![slot]!;
+    }
+  }
+  const saveTypes = c.typeCount;
+  const saveInst = c.instantiationCount;
+  const saveTotalInst = c.totalInstantiations;
+  const saveImpure = c.unionImpureCount;
+  const result = getUnionTypeExMiss(c, types, unionReduction, alias);
+  if (
+    result !== c.errorType &&
+    (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
+    c.instantiationCount === saveInst &&
+    c.totalInstantiations === saveTotalInst &&
+    c.unionImpureCount === saveImpure
+  ) {
+    if (lmeta === undefined) {
+      lmeta = new Int32Array(UnionFrontLongSlots);
+      lhash = new Int32Array(UnionFrontLongSlots);
+      lids = new Array<Int32Array | undefined>(UnionFrontLongSlots);
+      lvals = new Array<Type | undefined>(UnionFrontLongSlots);
+      c.unionFrontLongMeta = lmeta;
+      c.unionFrontLongHash = lhash;
+      c.unionFrontLongIds = lids;
+      c.unionFrontLongVals = lvals;
+    }
+    let keyIds = lids![slot];
+    if (keyIds === undefined || keyIds.length !== totalWords) {
+      keyIds = new Int32Array(totalWords);
+      lids![slot] = keyIds;
+    }
+    for (let i = 0; i < len; i = (i + 1) | 0) keyIds[i] = types[i]!.id | 0;
+    if (hasAlias) {
+      let p = len;
+      keyIds[p] = aliasSymId;
+      p = (p + 1) | 0;
+      for (let i = 0; i < alen; i = (i + 1) | 0) {
+        keyIds[p] = aliasArgs![i]!.id | 0;
+        p = (p + 1) | 0;
+      }
+    }
+    lmeta[slot] = meta;
+    lhash![slot] = h;
+    lvals![slot] = result;
   }
   return result;
 }
@@ -1593,7 +1748,7 @@ function insertTypeNearLast(c: Checker, set: TypeSet, t: Type): void {
     else high = middle - 1;
   }
   if (low === types.length) types.push(t);
-  else types.splice(low, 0, t);
+  else insertAt(types, low, t);
   set.last = low;
 }
 
@@ -1608,12 +1763,12 @@ function getUnionTypeWorker(
   const set = borrowTypeSet(buf);
   addTypesToUnion(c, set, types);
   let typeSet = set.types;
-  let borrowed: Type[] | undefined = buf;
+  let borrowed: Type[] | undefined = typeSet;
   const includes = set.includes;
   releaseTypeSet(set);
   if (unionReduction !== UnionReduction.None) {
     if ((includes & TypeFlags.AnyOrUnknown) !== 0) {
-      recycleTypeList(c, buf);
+      recycleTypeList(c, borrowed);
       if ((includes & TypeFlags.Any) !== 0) {
         if ((includes & TypeFlags.IncludesWildcard) !== 0) return c.wildcardType;
         if ((includes & TypeFlags.IncludesError) !== 0) return c.errorType;
@@ -1653,12 +1808,12 @@ function getUnionTypeWorker(
     if (unionReduction === UnionReduction.Subtype && typeSet.length >= 2) {
       const reduced = removeSubtypes(c, typeSet, (includes & TypeFlags.Object) !== 0);
       if (reduced === undefined) {
-        recycleTypeList(c, buf);
+        recycleTypeList(c, borrowed);
         return c.errorType;
       }
-      // On cache hit `reduced !== buf`, so `buf` is unused and can be recycled.
-      // On cache miss `reduced === buf`, and `c.subtypeReductionCache` now owns `buf`.
-      if (reduced !== buf) recycleTypeList(c, buf);
+      // On cache hit `reduced !== borrowed`, so `borrowed` is unused and can be recycled.
+      // On cache miss `reduced === borrowed`, and `c.subtypeReductionCache` now owns it.
+      if (reduced !== borrowed) recycleTypeList(c, borrowed);
       borrowed = undefined;
       typeSet = reduced;
     }
@@ -1678,14 +1833,39 @@ function getUnionTypeWorker(
       const namedUnions: Type[] = [];
       addNamedUnions(namedUnions, types);
       const reducedTypes: Type[] = [];
-      for (const t of typeSet) {
-        let inNamed = false;
-        for (const u of namedUnions)
-          if (unionContainsType(c, u as UnionType, t)) {
-            inNamed = true;
-            break;
-          }
-        if (!inNamed) reducedTypes.push(t);
+      if (namedUnions.length === 1) {
+        // Both `typeSet` and `uTypes` are sorted by `compareTypes`: linear two-pointer scan.
+        const uTypes = (namedUnions[0] as UnionType).types;
+        const uLen = uTypes.length;
+        const tLen = typeSet.length;
+        let ui = 0;
+        for (let ti = 0; ti < tLen; ti++) {
+          const t = typeSet[ti]!;
+          while (ui < uLen && uTypes[ui]! !== t && compareTypes(c, uTypes[ui]!, t) < 0) ui++;
+          if (ui < uLen && uTypes[ui]! === t) ui++;
+          else reducedTypes.push(t);
+        }
+      } else if (typeSet.length * namedUnions.length >= 24) {
+        // Pointer-set membership avoids O(|typeSet| * |namedUnions| * log |u|) binary searches.
+        const namedSet = new Set<Type>();
+        for (let i = 0; i < namedUnions.length; i++) {
+          const uTypes = (namedUnions[i] as UnionType).types;
+          for (let j = 0; j < uTypes.length; j++) namedSet.add(uTypes[j]!);
+        }
+        for (let ti = 0; ti < typeSet.length; ti++) {
+          const t = typeSet[ti]!;
+          if (!namedSet.has(t)) reducedTypes.push(t);
+        }
+      } else {
+        for (const t of typeSet) {
+          let inNamed = false;
+          for (const u of namedUnions)
+            if (unionContainsType(c, u as UnionType, t)) {
+              inNamed = true;
+              break;
+            }
+          if (!inNamed) reducedTypes.push(t);
+        }
       }
       if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) {
         if (borrowed !== undefined) recycleTypeList(c, borrowed);
@@ -1786,12 +1966,83 @@ function getUnionTypeFromSortedListWorker(
 
 function addTypesToUnion(c: Checker, set: TypeSet, types: readonly Type[]): void {
   let lastType: Type | undefined;
-  for (const t of types) {
+  const strictNull = c.strictNullChecks;
+  const wildcard = c.wildcardType;
+  for (let k = 0; k < types.length; k++) {
+    const t = types[k]!;
     if (t === lastType) continue;
     if ((t.flags & TypeFlags.Union) !== 0) {
       const u = t as UnionType;
       if (t.alias !== undefined || u.origin !== undefined) set.includes |= TypeFlags.Union;
-      addTypesToUnion(c, set, u.types);
+      const uTypes = u.types;
+      const uLen = uTypes.length;
+      if (strictNull && uLen >= 2) {
+        let flat = true;
+        let inc = set.includes;
+        for (let i = 0; i < uLen; i++) {
+          const m = uTypes[i]!;
+          const mf = m.flags;
+          if ((mf & (TypeFlags.Union | TypeFlags.Never)) !== 0) {
+            flat = false;
+            break;
+          }
+          inc |= mf & TypeFlags.IncludesMask;
+          if ((mf & TypeFlags.Instantiable) !== 0) inc |= TypeFlags.IncludesInstantiable;
+          if ((mf & TypeFlags.Intersection) !== 0 && (m.objectFlags & ObjectFlags.IsConstrainedTypeVariable) !== 0)
+            inc |= TypeFlags.IncludesConstrainedTypeVariable;
+          if (m === wildcard) inc |= TypeFlags.IncludesWildcard;
+          if (isErrorType(c, m)) inc |= TypeFlags.IncludesError;
+        }
+        if (flat) {
+          set.includes = inc;
+          const dest = set.types;
+          const dLen = dest.length;
+          if (dLen === 0) {
+            for (let i = 0; i < uLen; i++) dest.push(uTypes[i]!);
+            set.last = uLen - 1;
+          } else if (compareTypes(c, dest[dLen - 1]!, uTypes[0]!) < 0) {
+            for (let i = 0; i < uLen; i++) dest.push(uTypes[i]!);
+            set.last = dest.length - 1;
+          } else if (uLen >= 4 && dLen >= 4) {
+            // Linear two-pointer merge of two sorted runs avoids O(N*M) array shifts.
+            const merged = c.freeTypeLists.pop() ?? [];
+            let di = 0;
+            let ui = 0;
+            while (di < dLen && ui < uLen) {
+              const a = dest[di]!;
+              const b = uTypes[ui]!;
+              if (a === b) {
+                merged.push(a);
+                di++;
+                ui++;
+              } else {
+                const cmp = compareTypes(c, a, b);
+                if (cmp < 0) {
+                  merged.push(a);
+                  di++;
+                } else if (cmp > 0) {
+                  merged.push(b);
+                  ui++;
+                } else {
+                  merged.push(a);
+                  di++;
+                  ui++;
+                }
+              }
+            }
+            while (di < dLen) merged.push(dest[di++]!);
+            while (ui < uLen) merged.push(uTypes[ui++]!);
+            recycleTypeList(c, dest);
+            set.types = merged;
+            set.last = merged.length - 1;
+          } else {
+            for (let i = 0; i < uLen; i++) insertTypeNearLast(c, set, uTypes[i]!);
+          }
+          lastType = t;
+          continue;
+        }
+      }
+      addTypesToUnion(c, set, uTypes);
     } else addTypeToUnion(c, set, t);
     lastType = t;
   }
@@ -1854,7 +2105,11 @@ function removeRedundantLiteralTypes(
       ((flags & TypeFlags.UniqueESSymbol) !== 0 && (includes & TypeFlags.ESSymbol) !== 0) ||
       (reduceVoidUndefined && (flags & TypeFlags.Undefined) !== 0 && (includes & TypeFlags.Void) !== 0) ||
       (isFreshLiteralType(t) && containsType(c, types, (t as LiteralType).regularType));
-    if (remove) types.splice(i, 1);
+    if (remove) {
+      const last = types.length - 1;
+      for (let k = i; k < last; k++) types[k] = types[k + 1]!;
+      types.length = last;
+    }
   }
 }
 
@@ -1884,25 +2139,32 @@ function removeStringLiteralsMatchedByTemplateLiterals(c: Checker, types: Type[]
       minLengths.push(0);
     }
   }
-  let i = types.length;
-  while (i > 0) {
-    i--;
+  let write = 0;
+  const n = types.length;
+  for (let i = 0; i < n; i++) {
     const t = types[i]!;
-    if ((t.flags & TypeFlags.StringLiteral) === 0) continue;
-    const text = (t as LiteralType).stringValue;
-    const length = text.length;
-    for (let j = 0; j < templates.length; j++) {
-      if (length < minLengths[j]!) continue;
-      const start = starts[j]!;
-      if (start.length !== 0 && !text.startsWith(start)) continue;
-      const end = ends[j]!;
-      if (end.length !== 0 && !text.endsWith(end)) continue;
-      if (isTypeMatchedByTemplateLiteralOrStringMapping(c, t, templates[j]!)) {
-        types.splice(i, 1);
-        break;
+    let matched = false;
+    if ((t.flags & TypeFlags.StringLiteral) !== 0) {
+      const text = (t as LiteralType).stringValue;
+      const length = text.length;
+      for (let j = 0; j < templates.length; j++) {
+        if (length < minLengths[j]!) continue;
+        const start = starts[j]!;
+        if (start.length !== 0 && !text.startsWith(start)) continue;
+        const end = ends[j]!;
+        if (end.length !== 0 && !text.endsWith(end)) continue;
+        if (isTypeMatchedByTemplateLiteralOrStringMapping(c, t, templates[j]!)) {
+          matched = true;
+          break;
+        }
       }
     }
+    if (!matched) {
+      if (write !== i) types[write] = t;
+      write++;
+    }
   }
+  if (write !== n) types.length = write;
 }
 
 function isTypeMatchedByTemplateLiteralOrStringMapping(c: Checker, t: Type, template: Type): boolean {
@@ -1970,6 +2232,8 @@ function removeSubtypes(c: Checker, types: Type[], hasObjectTypes: boolean): Typ
   const length = types.length;
   let i = length;
   let count = 0;
+  let cachedKeyName = '';
+  let keyPropCache: Map<Type, Type | undefined> | undefined = undefined;
   while (i > 0) {
     i--;
     const source = types[i]!;
@@ -1994,7 +2258,20 @@ function removeSubtypes(c: Checker, types: Type[], hasObjectTypes: boolean): Typ
           break;
         }
     }
-    if (keyProperty !== undefined) keyPropertyType = getRegularTypeOfLiteralType(c, getTypeOfSymbol(c, keyProperty));
+    let keyName = '';
+    if (keyProperty !== undefined) {
+      keyPropertyType = getRegularTypeOfLiteralType(c, getTypeOfSymbol(c, keyProperty));
+      keyName = keyProperty.name;
+      if (length >= 4) {
+        if (keyPropCache === undefined) {
+          keyPropCache = new Map<Type, Type | undefined>();
+          cachedKeyName = keyName;
+        } else if (cachedKeyName !== keyName) {
+          keyPropCache.clear();
+          cachedKeyName = keyName;
+        }
+      }
+    }
     for (const target of types) {
       if (source === target) continue;
       if (count === 100000) {
@@ -2009,8 +2286,19 @@ function removeSubtypes(c: Checker, types: Type[], hasObjectTypes: boolean): Typ
         keyProperty !== undefined &&
         (target.flags & (TypeFlags.Object | TypeFlags.Intersection | TypeFlags.InstantiableNonPrimitive)) !== 0
       ) {
-        const t = getTypeOfPropertyOfType(c, target, keyProperty.name);
-        if (t !== undefined && isUnitType(t) && getRegularTypeOfLiteralType(c, t) !== keyPropertyType) continue;
+        let rt: Type | undefined;
+        if (keyPropCache !== undefined) {
+          rt = keyPropCache.get(target);
+          if (rt === undefined && !keyPropCache.has(target)) {
+            const t = getTypeOfPropertyOfType(c, target, keyName);
+            rt = t !== undefined && isUnitType(t) ? getRegularTypeOfLiteralType(c, t) : undefined;
+            keyPropCache.set(target, rt);
+          }
+        } else {
+          const t = getTypeOfPropertyOfType(c, target, keyName);
+          rt = t !== undefined && isUnitType(t) ? getRegularTypeOfLiteralType(c, t) : undefined;
+        }
+        if (rt !== undefined && rt !== keyPropertyType) continue;
       }
       if (
         (source === c.emptyObjectType || source === c.unknownEmptyObjectType) &&

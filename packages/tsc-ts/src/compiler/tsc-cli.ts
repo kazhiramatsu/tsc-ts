@@ -545,9 +545,22 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
           session.onTail = () => {
             if (parsedChars < 40_000 || estChecked < 4) return false;
             // Live parse workers will be recycled into `warmCheckers` on `finish()`,
-            // so only prewarm the remaining delta needed for checking.
+            // so only prewarm the remaining delta needed for checking. Respect the `--fast`
+            // small-project cap (`ceil(checked / 32)`, min 4) so small projects don't warm
+            // unused worker isolates.
+            let targetThreads = prewarmThreads;
+            if (
+              isFastMode() &&
+              targetThreads > 4 &&
+              config.options.checkers === undefined &&
+              process.env.TSC_TS_CHECKERS === undefined &&
+              maxCheckedChars < 200_000
+            ) {
+              const cap = Math.max(4, Math.ceil(Math.max(estChecked, config.fileNames.length) / 32));
+              if (cap < targetThreads) targetThreads = cap;
+            }
             const liveParse = parallelParse.recycle !== undefined ? session.aliveCount() : 0;
-            const need = prewarmThreads - liveParse;
+            const need = targetThreads - liveParse;
             if (need <= 0) return true;
             parallelCheck.prewarm!(need, parsedChars);
             mark('checkers prewarmed in tail');

@@ -320,16 +320,17 @@ export function isPrologueDirective(node: Node): boolean {
 
 /** The text of an identifier, literal, meta property or JSX namespaced name. */
 export function nodeText(node: Node): string {
+  if (node.kind === SyntaxKind.Identifier) return (node as Identifier).identifierName.text;
   if (node instanceof JsxNamespacedName) {
     const namespaced = node as JsxNamespacedName;
-    return namespaced.namespace.text + ':' + namespaced.name.text;
+    return namespaced.namespace.identifierName.text + ':' + namespaced.name.identifierName.text;
   }
-  if (node instanceof MetaProperty) return (node as MetaProperty).name.text;
+  if (node instanceof MetaProperty) return (node as MetaProperty).name.identifierName.text;
   return getText(node);
 }
 
 export function isIdentifierNamed(node: Node, name: string): boolean {
-  return node instanceof Identifier && (node as Identifier).text === name;
+  return node.kind === SyntaxKind.Identifier && (node as Identifier).identifierName.text === name;
 }
 
 // Expressions

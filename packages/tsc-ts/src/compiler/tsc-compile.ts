@@ -398,8 +398,29 @@ export function compileInParallel(
   // when the runtime shares published graphs across postMessage (OS threads).
   if (sharesPublishedGraphs && !work.incremental && !program.options.noCheck && threads > 1 && parallelCheck.prewarm !== undefined) {
     let totalChars = 0;
-    for (const file of program.getSourceFiles()) totalChars += file.text.length;
-    parallelCheck.prewarm(threads, totalChars);
+    let checkedCount = 0;
+    let maxCheckedChars = 0;
+    const skipLib = program.options.skipLibCheck === true;
+    for (const file of program.getSourceFiles()) {
+      const len = file.text.length;
+      totalChars += len;
+      if (!skipLib || !file.isDeclarationFile) {
+        checkedCount++;
+        if (len > maxCheckedChars) maxCheckedChars = len;
+      }
+    }
+    let warmTarget = threads;
+    if (
+      isFastMode() &&
+      warmTarget > 4 &&
+      program.options.checkers === undefined &&
+      process.env.TSC_TS_CHECKERS === undefined &&
+      maxCheckedChars < 200_000
+    ) {
+      const cap = Math.max(4, Math.ceil(checkedCount / 32));
+      if (cap < warmTarget) warmTarget = cap;
+    }
+    parallelCheck.prewarm(warmTarget, totalChars);
     mark('checkers prewarmed');
   }
   // The checker threads format their diagnostics in the format the reporter writes them in.

@@ -180,6 +180,7 @@ import {
   hasDeclaration,
   InstantiatedSymbol,
   InternalSymbolName,
+  internalSymbolNamePrefix,
   setDeclarations,
   Symbol,
   SymbolFlags,
@@ -532,18 +533,42 @@ export class PendingInstantiatedMembers extends PendingMembers {
 
   /** The own member `name` as in tsgo's instantiated table, or undefined. */
   ownMember(name: string): Symbol | undefined {
-    if (this.sourceMembers.length === 0) return undefined;
+    const src = this.sourceMembers;
+    const srcLen = src.length | 0;
+    if (srcLen === 0) return undefined;
     const first = this.firstInstantiated;
     if (first !== undefined && first.name === name) return first;
     const second = this.secondInstantiated;
     if (second !== undefined && second.name === name) return second;
-    const position = this.positions.get(name);
-    if (position === undefined) return undefined;
-    const pos = position | 0;
+    return this.ownMemberAfterCache(name, src, srcLen, first, second);
+  }
+
+  private ownMemberAfterCache(
+    name: string,
+    src: Symbol[],
+    srcLen: number,
+    first: Symbol | undefined,
+    second: Symbol | undefined,
+  ): Symbol | undefined {
+    srcLen = srcLen | 0;
+    let pos = -1;
+    if (srcLen <= 3) {
+      for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
+        if (src[i]!.name === name) {
+          pos = i;
+          break;
+        }
+      }
+      if (pos < 0) return undefined;
+    } else {
+      const position = this.positions.get(name);
+      if (position === undefined) return undefined;
+      pos = position | 0;
+    }
     const word = (pos < 16 ? this.state0 : this.states[pos >> 4]!) | 0;
     const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
     if (st === MemberState.Skipped) return undefined;
-    const source = this.sourceMembers[pos]!;
+    const source = src[pos]!;
     if (st === MemberState.Kept) {
       if (first !== undefined && second !== undefined) return source;
       return this.ownMemberCacheKept(pos, source, first === undefined);
@@ -597,8 +622,12 @@ export class PendingInstantiatedMembers extends PendingMembers {
     if (first !== undefined && first.name === name) return first;
     const second = this.secondInstantiated;
     if (second !== undefined && second.name === name) return second;
-    if ((this.baseAndFlags >>> 8) === 0) return this.ownMember(name);
-    return this.getSlow(name);
+    const src = this.sourceMembers;
+    const srcLen = src.length | 0;
+    if ((this.baseAndFlags >>> 8) === 0) {
+      return srcLen === 0 ? undefined : this.ownMemberAfterCache(name, src, srcLen, first, second);
+    }
+    return this.getSlow(name, src, srcLen, first, second);
   }
 
   /** Looks up `name` in inherited bases only, after the caller already proved no own member matches. */
@@ -633,10 +662,18 @@ export class PendingInstantiatedMembers extends PendingMembers {
     return existing;
   }
 
-  private getSlow(name: string): Symbol | undefined {
-    const existing = this.ownMember(name);
-    // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
-    if (existing !== undefined) return existing;
+  private getSlow(
+    name: string,
+    src: Symbol[],
+    srcLen: number,
+    first: Symbol | undefined,
+    second: Symbol | undefined,
+  ): Symbol | undefined {
+    if (srcLen !== 0) {
+      const existing = this.ownMemberAfterCache(name, src, srcLen, first, second);
+      // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
+      if (existing !== undefined) return existing;
+    }
     return this.getInheritedOnly(name);
   }
 
@@ -645,13 +682,24 @@ export class PendingInstantiatedMembers extends PendingMembers {
    * Own members in `PendingInstantiatedMembers` are guaranteed to have `SymbolFlags.Value`.
    */
   hasMember(name: string): boolean {
-    if (this.sourceMembers.length !== 0) {
+    const src = this.sourceMembers;
+    const srcLen = src.length | 0;
+    if (srcLen !== 0) {
       const first = this.firstInstantiated;
       if (first !== undefined && first.name === name) return true;
       const second = this.secondInstantiated;
       if (second !== undefined && second.name === name) return true;
-      const position = this.positions.get(name);
-      if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
+      if (srcLen <= 3) {
+        for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
+          if (src[i]!.name === name) {
+            if (this.state(i) !== MemberState.Skipped) return true;
+            break;
+          }
+        }
+      } else {
+        const position = this.positions.get(name);
+        if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
+      }
     }
     const count = this.baseAndFlags >>> 8;
     if (count === 0) return false;
@@ -1503,7 +1551,10 @@ export function getIndexInfosOfSymbol(c: Checker, symbol: Symbol): IndexInfo[] {
   return getIndexInfosOfIndexSymbol(c, indexSymbol, [...getMembersOfSymbol(c, symbol).values()]);
 }
 
+const internalSymbolNamePrefixCode = internalSymbolNamePrefix.charCodeAt(0) | 0;
+
 function isStaticPrivateIdentifierProperty(symbol: Symbol): boolean {
+  if (symbol.name.length === 0 || (symbol.name.charCodeAt(0) | 0) !== internalSymbolNamePrefixCode) return false;
   const d = symbol.valueDeclaration;
   if (d === undefined) return false;
   const name = getName(d);
@@ -2616,46 +2667,65 @@ function getPropertyOfPendingInstantiatedMembers(
   skipObjectFunctionPropertyAugment: boolean,
   includeTypeOnlyMembers: boolean,
 ): Symbol | undefined {
-  let hit = pending.firstInstantiated;
-  if (hit === undefined || hit.name !== name) {
-    const second = pending.secondInstantiated;
-    hit = second !== undefined && second.name === name ? second : undefined;
-  }
-  if (hit === undefined) {
-    const position = pending.positions.get(name);
-    if (position === undefined) {
-      if ((pending.baseAndFlags >>> 8) !== 0) {
-        return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
-      }
-    } else {
-      const pos = position | 0;
-      const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
-      const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
-      if (st === MemberState.Kept) {
-        hit = pending.sourceMembers[pos]!;
-        if (
-          includeTypeOnlyMembers ||
-          ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
-            (hit.flags & SymbolFlags.Value) !== 0)
-        ) {
-          if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
-          return rememberPendingHit(pending, hit, pos);
+  const src = pending.sourceMembers;
+  const srcLen = src.length | 0;
+  let hit: Symbol | undefined;
+  if (srcLen === 0) {
+    if ((pending.baseAndFlags >>> 8) !== 0) {
+      return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+    }
+  } else {
+    hit = pending.firstInstantiated;
+    if (hit === undefined || hit.name !== name) {
+      const second = pending.secondInstantiated;
+      hit = second !== undefined && second.name === name ? second : undefined;
+    }
+    if (hit === undefined) {
+      let pos = -1;
+      if (srcLen <= 3) {
+        for (let i = (srcLen - 1) | 0; i >= 0; i = (i - 1) | 0) {
+          if (src[i]!.name === name) {
+            pos = i;
+            break;
+          }
         }
-      } else if (st === MemberState.Instantiated) {
-        const byPos = pending.instantiatedByPos;
-        if (byPos !== undefined) hit = byPos[pos];
-        if (hit === undefined)
-          return finishPendingInstantiate(
-            c,
-            t,
-            pending,
-            name,
-            pos,
-            skipObjectFunctionPropertyAugment,
-            includeTypeOnlyMembers,
-          );
-      } else if ((pending.baseAndFlags >>> 8) !== 0) {
-        return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+      } else {
+        const position = pending.positions.get(name);
+        if (position !== undefined) pos = position | 0;
+      }
+      if (pos < 0) {
+        if ((pending.baseAndFlags >>> 8) !== 0) {
+          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+        }
+      } else {
+        const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+        const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+        if (st === MemberState.Kept) {
+          hit = src[pos]!;
+          if (
+            includeTypeOnlyMembers ||
+            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+              (hit.flags & SymbolFlags.Value) !== 0)
+          ) {
+            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
+            return rememberPendingHit(pending, hit, pos);
+          }
+        } else if (st === MemberState.Instantiated) {
+          const byPos = pending.instantiatedByPos;
+          if (byPos !== undefined) hit = byPos[pos];
+          if (hit === undefined)
+            return finishPendingInstantiate(
+              c,
+              t,
+              pending,
+              name,
+              pos,
+              skipObjectFunctionPropertyAugment,
+              includeTypeOnlyMembers,
+            );
+        } else if ((pending.baseAndFlags >>> 8) !== 0) {
+          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+        }
       }
     }
   }
@@ -3205,13 +3275,40 @@ export function createUnionOrIntersectionProperty(
   let mergedInstantiations = false;
   for (const current of containingType.types) {
     let t: Type;
+    let prop: Symbol | undefined;
     if (current.flags === TypeFlags.Object && (current.objectFlags & ObjectFlags.Mapped) === 0) {
       t = current;
+      if ((current.objectFlags & ObjectFlags.MembersResolved) !== 0) {
+        const resolved = current as StructuredType;
+        if (resolved.pendingMembers === undefined) {
+          const members = resolved.membersValue;
+          const sym = members !== undefined ? members.get(name) : undefined;
+          if (sym !== undefined) {
+            const tSym = current.symbol;
+            if (
+              (tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) &&
+              (sym.flags & SymbolFlags.Value) !== 0
+            ) {
+              prop = sym;
+            } else {
+              prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
+            }
+          } else if (skipObjectFunctionPropertyAugment) {
+            prop = undefined;
+          } else {
+            prop = getPropertyOfTypeEx(c, t, name, false, false);
+          }
+        } else {
+          prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
+        }
+      } else {
+        prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
+      }
     } else {
       t = getApparentType(c, current);
       if (isErrorType(c, t) || (t.flags & TypeFlags.Never) !== 0) continue;
+      prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
     }
-    const prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
     if (prop !== undefined) {
       const modifiers = getDeclarationModifierFlagsFromSymbol(c, prop, false);
       const writeModifiers =
@@ -3507,6 +3604,13 @@ export function getApplicableIndexInfo(c: Checker, t: Type, keyType: Type): Inde
 }
 
 export function getApplicableIndexInfoForName(c: Checker, t: Type, name: string): IndexInfo | undefined {
+  if (c.fastMode) {
+    const indexInfos = getIndexInfosOfType(c, t);
+    if (indexInfos.length === 0) return undefined;
+    const late = isLateBoundName(name);
+    if (!late && indexInfos.length === 1 && indexInfos[0]!.keyType === c.stringType) return indexInfos[0];
+    return findApplicableIndexInfo(c, indexInfos, late ? c.esSymbolType : getStringLiteralType(c, name));
+  }
   return getApplicableIndexInfo(c, t, isLateBoundName(name) ? c.esSymbolType : getStringLiteralType(c, name));
 }
 
@@ -3767,6 +3871,38 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
     return false;
   }
   const skipped = getCostliestConstituent(c, t);
+  let skippedType: Type | undefined;
+  if (skipped !== undefined) {
+    skippedType = getApparentType(c, skipped);
+    if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
+  }
+  // Common 2-constituent intersection: probe the costliest constituent directly without a Map.
+  if (t.types.length === 2 && skipped !== undefined && skippedType !== undefined) {
+    const other = t.types[0] === skipped ? t.types[1]! : t.types[0]!;
+    const skippedPlainMembers =
+      skippedType.flags === TypeFlags.Object &&
+      (skippedType.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved &&
+      (skippedType as StructuredType).pendingMembers === undefined &&
+      (skippedType.symbol === undefined || (skippedType.symbol.flags & SymbolFlags.ValueModule) === 0)
+        ? (skippedType as StructuredType).membersValue
+        : undefined;
+    for (const prop of getPropertiesOfType(c, other)) {
+      let skippedProp: Symbol | undefined;
+      if (skippedPlainMembers !== undefined) {
+        const hit = skippedPlainMembers.get(prop.name);
+        if (hit !== undefined) {
+          skippedProp = (hit.flags & SymbolFlags.Value) !== 0 ? hit : getPropertyOfTypeEx(c, skippedType, prop.name, true, false);
+        }
+      } else {
+        skippedProp = getPropertyOfTypeEx(c, skippedType, prop.name, true, false);
+      }
+      if (skippedProp === undefined || skippedProp === prop) continue;
+      if (!isLiteralOrPrivateProperty(c, prop) && !isLiteralOrPrivateProperty(c, skippedProp)) continue;
+      const combined = getPropertyOfUnionOrIntersectionType(c, t, prop.name, true);
+      if (combined !== undefined && isNeverReducedProperty(c, combined)) return true;
+    }
+    return false;
+  }
   // The other constituents' properties by name, without repeating a symbol.
   // Most names appear in a single constituent: keep a single Symbol directly to avoid 1-element arrays.
   let byName = c.neverPropByName;
@@ -3784,11 +3920,6 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
         byName.set(prop.name, [existing, prop]);
       }
     }
-  }
-  let skippedType: Type | undefined;
-  if (skipped !== undefined) {
-    skippedType = getApparentType(c, skipped);
-    if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
   }
   let foundNever = false;
   for (const [name, entry] of byName) {
@@ -3818,7 +3949,12 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
 }
 
 function isLiteralOrPrivateProperty(c: Checker, prop: Symbol): boolean {
-  if ((getDeclarationModifierFlagsFromSymbol(c, prop, false) & ModifierFlags.Private) !== 0) return true;
+  if (
+    ((prop.checkFlags & CheckFlags.Synthetic) !== 0 ||
+      (prop.parent !== undefined && (prop.parent.flags & SymbolFlags.Class) !== 0)) &&
+    (getDeclarationModifierFlagsFromSymbol(c, prop, false) & ModifierFlags.Private) !== 0
+  )
+    return true;
   const t = getTypeOfSymbol(c, prop);
   return isLiteralType(t) || isPatternLiteralType(c, t);
 }

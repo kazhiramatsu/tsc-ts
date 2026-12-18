@@ -188,8 +188,6 @@ export class NameResolver {
     let withinDeferredContext = false;
     // For did-you-mean suggestions, which start at the original location.
     const originalLocation = location;
-    const nameIsConst = name === 'const';
-    const nameIsArguments = (meaning & SymbolFlags.Variable) !== 0 && name === 'arguments';
     const interceptsMisses = this.interceptsMisses;
     const trackDeferred = nameNotFoundMessage !== undefined && (meaning & SymbolFlags.Value) === SymbolFlags.Value;
     const stops = resolveStopsAt;
@@ -204,7 +202,7 @@ export class NameResolver {
         stop = stops[current.kind]! | 0;
       }
       // `const` in `as const` is the expression's constant type, not a lookup.
-      if (nameIsConst && (stop & StopFlags.ConstAssert) !== 0 && isConstAssertion(current)) return undefined;
+      if ((stop & StopFlags.ConstAssert) !== 0 && name === 'const' && isConstAssertion(current)) return undefined;
       // From the name of a namespace or enum, skip its own scope: its locals could conflict.
       if (
         (stop & StopFlags.SkipOwnName) !== 0 &&
@@ -218,11 +216,6 @@ export class NameResolver {
         if (stop === 0) continue;
       }
       const kind = current.kind | 0;
-      // A module's import attributes type sees neither the module's locals nor its exports.
-      const isModuleAttributes =
-        kind === SyntaxKind.ModuleDeclaration &&
-        (current as ModuleDeclaration).attributes !== undefined &&
-        lastLocation === (current as ModuleDeclaration).attributes;
       if ((stop & StopFlags.HasLocals) !== 0) {
         const locals =
           kind === SyntaxKind.Block
@@ -262,7 +255,11 @@ export class NameResolver {
             let useResult = true;
             if (kind === SyntaxKind.Block || kind === SyntaxKind.SourceFile) {
               // Fast exit: Block and SourceFile have no signature/conditional/module-attributes filter.
-            } else if (isModuleAttributes) {
+            } else if (
+              kind === SyntaxKind.ModuleDeclaration &&
+              (current as ModuleDeclaration).attributes !== undefined &&
+              lastLocation === (current as ModuleDeclaration).attributes
+            ) {
               useResult = false;
             } else if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
               // Type parameters are in scope in the whole signature, but local types only in the
@@ -300,7 +297,7 @@ export class NameResolver {
       if (trackDeferred && !withinDeferredContext && (stop & StopFlags.Deferred) !== 0) {
         withinDeferredContext = isDeferredContext(current, lastLocation);
       }
-      if (nameIsArguments && (stop & StopFlags.Arguments) !== 0) {
+      if ((stop & StopFlags.Arguments) !== 0 && (meaning & SymbolFlags.Variable) !== 0 && name === 'arguments') {
         result = this.getArgumentsSymbol();
         break loop;
       }
@@ -308,7 +305,12 @@ export class NameResolver {
         case SyntaxKind.SourceFile:
         case SyntaxKind.ModuleDeclaration: {
           if (kind === SyntaxKind.SourceFile && !isExternalOrCommonJSModule(current as SourceFile)) break;
-          if (isModuleAttributes) break;
+          if (
+            kind === SyntaxKind.ModuleDeclaration &&
+            (current as ModuleDeclaration).attributes !== undefined &&
+            lastLocation === (current as ModuleDeclaration).attributes
+          )
+            break;
           result = this.resolveModuleExports(current, name, meaning, interceptsMisses);
           if (result !== undefined) break loop;
           break;

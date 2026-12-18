@@ -583,6 +583,13 @@ export class Checker implements TypeChecking {
   /** Direct-mapped 1024-slot front cache for `getUnionTypeEx` (ported from tsrs `unioncache.rs`). */
   unionFrontKeys: Int32Array | undefined = undefined;
   unionFrontVals: (Type | undefined)[] | undefined = undefined;
+  /** Direct-mapped 512-slot long-key front cache for `getUnionTypeEx` (`8..64` words). */
+  unionFrontLongMeta: Int32Array | undefined = undefined;
+  unionFrontLongHash: Int32Array | undefined = undefined;
+  unionFrontLongIds: (Int32Array | undefined)[] | undefined = undefined;
+  unionFrontLongVals: (Type | undefined)[] | undefined = undefined;
+  /** Per `(union, name)` active constituent index cache for `mapContextualPropertyUnion`. */
+  contextualUnionPropCache: Map<Type, Map<string, Int32Array>> | undefined = undefined;
   /** Counter for impure union reductions (template-literal / constrained-type-var), matching tsrs `union_front_cache.impure`. */
   unionImpureCount = 0;
   readonly intersectionTypes = new TypeListCache<Type>();
@@ -1437,6 +1444,11 @@ export function disposeChecker(c: Checker): void {
   c.unionTypesByInputList.clear();
   c.unionFrontKeys = undefined;
   c.unionFrontVals = undefined;
+  c.unionFrontLongMeta = undefined;
+  c.unionFrontLongHash = undefined;
+  c.unionFrontLongIds = undefined;
+  c.unionFrontLongVals = undefined;
+  c.contextualUnionPropCache = undefined;
   c.unionImpureCount = 0;
   c.nodeFileCacheNodes = undefined;
   c.nodeFileCacheFiles = undefined;

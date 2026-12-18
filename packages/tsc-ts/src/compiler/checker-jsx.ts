@@ -624,10 +624,12 @@ export function getIntrinsicTagSymbol(c: Checker, node: Node): Symbol {
       links.resolvedSymbol = intrinsicProp;
       return intrinsicProp;
     }
-    const info = getApplicableIndexInfo(c, intrinsicElementsType, getStringLiteralType(c, propName));
+    const info = c.fastMode
+      ? getApplicableIndexInfoForName(c, intrinsicElementsType, propName)
+      : getApplicableIndexInfo(c, intrinsicElementsType, getStringLiteralType(c, propName));
     if (
       (info !== undefined && info !== c.anyBaseTypeIndexInfo) ||
-      getApplicableIndexInfoForName(c, intrinsicElementsType, propName) !== undefined
+      (!c.fastMode && getApplicableIndexInfoForName(c, intrinsicElementsType, propName) !== undefined)
     ) {
       links.jsxFlags |= JsxFlags.IntrinsicIndexedElement;
       links.resolvedSymbol = intrinsicElementsType.symbol ?? c.unknownSymbol;

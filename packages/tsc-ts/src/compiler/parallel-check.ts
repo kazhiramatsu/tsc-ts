@@ -2010,10 +2010,12 @@ function planLocalityStaticSchedule(
     totalW += w;
     totalLen += fl;
   }
-  // Move truly heavy and tail-risk files (>= 2.0x avg cost or >= 2.0x avg own text length) ahead
-  // of program order within each warm directory bucket without disturbing directory locality of normal files.
-  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * 2.0) / checkedOrder.length);
-  const heavyLenThreshold = (totalLen * 2.0) / checkedOrder.length;
+  // Move truly heavy and tail-risk files (>= 1.15x avg on large projects, >= 2.0x on small projects)
+  // ahead of program order within each warm directory bucket so dense test/type files start at t=0
+  // rather than creating straggler tails, while keeping warm locality on normal files.
+  const heavyFactor = smallProject ? 2.0 : 1.15;
+  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * heavyFactor) / checkedOrder.length);
+  const heavyLenThreshold = (totalLen * heavyFactor) / checkedOrder.length;
   // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
   // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
   if (smallProject) {

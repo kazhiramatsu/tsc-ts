@@ -239,7 +239,7 @@ import {
   isNumericLiteralName,
   maybeTypeOfKind,
 } from './checker-utilities.js';
-import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, internalSymbolNamePrefix, type Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
 
 // ---- Results and caches
 
@@ -314,15 +314,33 @@ export class Relation {
 
   /** Sets the result of `(hi, lo)`, and returns whether the key is new. */
   set(hi: number, lo: number, result: number): boolean {
-    if (this.mask === 0) this.init();
+    let mask = this.mask;
+    if (mask === 0) {
+      this.init();
+      mask = this.mask;
+    }
     const kHi = hi | 0;
     const kLo = lo | 0;
     const r = result & 63;
     const slots = this.slots;
-    const mask = this.mask;
     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
     let i = (h ^ (h >>> 15)) & mask;
+    const p0 = i << 1;
+    const sHi0 = slots[p0]! | 0;
+    if (sHi0 === 0) {
+      slots[p0] = kHi;
+      slots[p0 + 1] = kLo | r;
+      const count = (this.count + 1) | 0;
+      this.count = count;
+      if (count > this.growAt) this.grow();
+      return true;
+    }
+    if (sHi0 === kHi && ((slots[p0 + 1]! | 0) & ~63) === kLo) {
+      slots[p0 + 1] = kLo | r;
+      return false;
+    }
     for (;;) {
+      i = (i + 1) & mask;
       const p = i << 1;
       const sHi = slots[p]! | 0;
       if (sHi === 0) {
@@ -337,7 +355,6 @@ export class Relation {
         slots[p + 1] = kLo | r;
         return false;
       }
-      i = (i + 1) & mask;
     }
   }
 
@@ -816,12 +833,14 @@ export function isSimpleTypeRelatedTo(
       return isUnknownLikeUnionType(c, target);
     }
   } else if (s === t) {
-    if (s === simpleNumberEnumMemberFlags) {
+    if (s === TypeFlags.StringLiteral || s === simpleStringEnumMemberFlags) {
+      if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
+    } else if (s === TypeFlags.NumberLiteral || s === simpleNumberEnumMemberFlags) {
       const sn = (source as LiteralType).numberValue;
       const tn = (target as LiteralType).numberValue;
       if (sn !== tn && (sn === sn || tn === tn)) return false;
-    } else if (s === simpleStringEnumMemberFlags) {
-      if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
+    } else if (s === TypeFlags.BigIntLiteral) {
+      if (!sameLiteralValue(source, target)) return false;
     }
   }
   return isSimpleTypeRelatedToWorker(c, source, target, relation, reporter);
@@ -3525,6 +3544,10 @@ export class Relater extends TypeComparer {
           lazyRecorded = c.unmatchedFoundPool.length !== 0 ? c.unmatchedFoundPool.pop()! : [];
           lazyRecorded.length = 0;
         }
+        const plainMembers = lazyRecorded !== undefined ? getPlainResolvedMembers(source) : undefined;
+        const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
+        const augFirst = c.augmentFirstMask | 0;
+        const augLast = c.augmentLastMask | 0;
         for (let i = 0; i < lazyTargetProps.length; i++) {
           const tp = lazyTargetProps[i]!;
           if (
@@ -3539,7 +3562,30 @@ export class Relater extends TypeComparer {
             continue;
           }
           if (lazyRecorded !== undefined) {
-            const sp = getPropertyOfType(c, source, tp.name);
+            const name = tp.name;
+            let sp: Symbol | undefined;
+            if (plainMembers !== undefined) {
+              const s = plainMembers.get(name);
+              if (s !== undefined) {
+                sp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
+              } else if (allAug !== undefined) {
+                const nlen = name.length | 0;
+                if (
+                  nlen !== 0 &&
+                  ((augFirst & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+                    (augLast & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0 ||
+                    !allAug.has(name))
+                ) {
+                  sp = undefined;
+                } else {
+                  sp = getPropertyOfType(c, source, name);
+                }
+              } else {
+                sp = getPropertyOfType(c, source, name);
+              }
+            } else {
+              sp = getPropertyOfType(c, source, name);
+            }
             if (sp === undefined) {
               lazyRecorded.length = 0;
               c.unmatchedFoundPool.push(lazyRecorded);
@@ -3758,8 +3804,8 @@ export class Relater extends TypeComparer {
     skipOptional: boolean,
   ): Ternary {
     const c = this.c;
-    const sourcePropFlags = getDeclarationModifierFlagsFromSymbol(c, sourceProp, false);
-    const targetPropFlags = getDeclarationModifierFlagsFromSymbol(c, targetProp, false);
+    const sourcePropFlags = getPropertyAccessibilityFlags(c, sourceProp);
+    const targetPropFlags = getPropertyAccessibilityFlags(c, targetProp);
     if ((sourcePropFlags & ModifierFlags.Private) !== 0 || (targetPropFlags & ModifierFlags.Private) !== 0) {
       if (sourceProp.valueDeclaration !== targetProp.valueDeclaration) {
         if (reportErrors) {
@@ -5074,7 +5120,33 @@ function shouldReportUnmatchedPropertyError(c: Checker, source: Type, target: Ty
   return true;
 }
 
+const internalSymbolNamePrefixCode = internalSymbolNamePrefix.charCodeAt(0) | 0;
+
+function getPropertyAccessibilityFlags(c: Checker, s: Symbol): ModifierFlags {
+  if (
+    (s.checkFlags & CheckFlags.Synthetic) === 0 &&
+    (s.parent === undefined || (s.parent.flags & SymbolFlags.Class) === 0)
+  )
+    return ModifierFlags.None;
+  return getDeclarationModifierFlagsFromSymbol(c, s, false) & ModifierFlags.NonPublicAccessibilityModifier;
+}
+
+function getPlainResolvedMembers(source: Type): SymbolTable | undefined {
+  if (
+    source.flags === TypeFlags.Object &&
+    (source.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved
+  ) {
+    const st = source as StructuredType;
+    if (st.pendingMembers === undefined) {
+      const sym = source.symbol;
+      if (sym === undefined || (sym.flags & SymbolFlags.ValueModule) === 0) return st.membersValue;
+    }
+  }
+  return undefined;
+}
+
 function isStaticPrivateIdentifierProperty(prop: Symbol): boolean {
+  if (prop.name.length === 0 || (prop.name.charCodeAt(0) | 0) !== internalSymbolNamePrefixCode) return false;
   const d = prop.valueDeclaration;
   if (d === undefined) return false;
   const name = getName(d);
@@ -5096,6 +5168,10 @@ function getUnmatchedPropertyRecording(
   requireOptionalProperties: boolean,
   recorded: (Symbol | undefined)[],
 ): Symbol | undefined {
+  const plainMembers = getPlainResolvedMembers(source);
+  const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
+  const augFirst = c.augmentFirstMask | 0;
+  const augLast = c.augmentLastMask | 0;
   for (let i = 0; i < targetProperties.length; i++) {
     const targetProp = targetProperties[i]!;
     if (
@@ -5109,7 +5185,30 @@ function getUnmatchedPropertyRecording(
       recorded.push(undefined);
       continue;
     }
-    const sourceProp = getPropertyOfType(c, source, targetProp.name);
+    const name = targetProp.name;
+    let sourceProp: Symbol | undefined;
+    if (plainMembers !== undefined) {
+      const s = plainMembers.get(name);
+      if (s !== undefined) {
+        sourceProp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
+      } else if (allAug !== undefined) {
+        const nlen = name.length | 0;
+        if (
+          nlen !== 0 &&
+          ((augFirst & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+            (augLast & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0 ||
+            !allAug.has(name))
+        ) {
+          sourceProp = undefined;
+        } else {
+          sourceProp = getPropertyOfType(c, source, name);
+        }
+      } else {
+        sourceProp = getPropertyOfType(c, source, name);
+      }
+    } else {
+      sourceProp = getPropertyOfType(c, source, name);
+    }
     if (sourceProp === undefined) return targetProp;
     recorded.push(sourceProp);
   }
@@ -5908,10 +6007,8 @@ export function compareProperties(c: Checker, sourceProp: Symbol, targetProp: Sy
 /** Public properties match on name, optionality and type; non-public ones must share a declaration. */
 function comparePropertiesWith(c: Checker, sourceProp: Symbol, targetProp: Symbol, comparer: TypeComparer): Ternary {
   if (sourceProp === targetProp) return Ternary.True;
-  const sourceAccessibility =
-    getDeclarationModifierFlagsFromSymbol(c, sourceProp, false) & ModifierFlags.NonPublicAccessibilityModifier;
-  const targetAccessibility =
-    getDeclarationModifierFlagsFromSymbol(c, targetProp, false) & ModifierFlags.NonPublicAccessibilityModifier;
+  const sourceAccessibility = getPropertyAccessibilityFlags(c, sourceProp);
+  const targetAccessibility = getPropertyAccessibilityFlags(c, targetProp);
   if (sourceAccessibility !== targetAccessibility) return Ternary.False;
   if (sourceAccessibility !== 0) {
     if (getTargetSymbol(c, sourceProp) !== getTargetSymbol(c, targetProp)) return Ternary.False;

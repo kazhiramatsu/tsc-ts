@@ -689,7 +689,8 @@ export class FileLoader {
     this.lazyDefaultLibraries = lazyDefaultLibraries;
     const options = config.options;
     this.options = options;
-    host.lazyDtsMembers = isFastMode() && options.skipLibCheck === true && process.env.TSC_TS_LAZY_DTS !== '0';
+    host.lazyDtsMembers =
+      isFastMode() && (options.skipLibCheck === true || options.noCheck === true) && process.env.TSC_TS_LAZY_DTS !== '0';
     this.defaultLibraryPath = getNormalizedAbsolutePath(host.defaultLibraryPath, host.currentDirectory);
     this.supportedExtensions = getSupportedExtensions(options);
     this.supportedExtensionsWithJson = getSupportedExtensionsWithJsonIfResolveJsonModule(options);

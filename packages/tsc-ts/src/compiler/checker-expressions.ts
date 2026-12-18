@@ -96,6 +96,7 @@ import {
   getWidenedLiteralType,
   getWidenedUniqueESSymbolType,
   isErrorType,
+  isFreshLiteralType,
   isTupleType,
   someType,
   typesOf,
@@ -395,6 +396,12 @@ export function checkExpressionForMutableLocation(c: Checker, node: Node): Type 
 
 export function checkExpressionForMutableLocationEx(c: Checker, node: Node, checkMode: CheckMode): Type {
   const t = checkExpressionEx(c, node, checkMode);
+  if (c.fastMode) {
+    // Only fresh literals, unique symbols, or unions containing them can change under const/widening.
+    const f = t.flags;
+    if ((f & (TypeFlags.Freshable | TypeFlags.UniqueESSymbol | TypeFlags.Union)) === 0) return t;
+    if ((f & TypeFlags.Freshable) !== 0 && !isFreshLiteralType(t)) return t;
+  }
   if (isConstContext(c, node)) return getRegularTypeOfLiteralType(c, t);
   // An asserted type is kept as written.
   if (isTypeAssertion(node)) return t;

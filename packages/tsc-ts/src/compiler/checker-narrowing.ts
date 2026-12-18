@@ -2985,21 +2985,22 @@ export function isMatchingReference(c: Checker, source: Node, target: Node): boo
   const tk = target.kind;
   if (sk === SyntaxKind.Identifier) {
     if (tk === SyntaxKind.Identifier) {
-      const sText = (source as Identifier).text;
+      const sName = (source as Identifier).identifierName;
+      const sText = sName.text;
       if (sText !== 'this') {
         if (source === target) return true;
-        const tText = (target as Identifier).text;
-        if (sText !== tText) {
-          const sSym = c.resolvedSymbols.get(source.id);
-          if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
-          const tSym = c.resolvedSymbols.get(target.id);
-          if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
-        } else {
+        const tName = (target as Identifier).identifierName;
+        if (sName === tName || sText === tName.text) {
           const sSym = c.resolvedSymbols.get(source.id);
           if (sSym !== undefined) {
             const tSym = c.resolvedSymbols.get(target.id);
             if (tSym !== undefined) return sSym === tSym;
           }
+        } else {
+          const sSym = c.resolvedSymbols.get(source.id);
+          if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
+          const tSym = c.resolvedSymbols.get(target.id);
+          if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
         }
       }
       return isMatchingReferenceSlow(c, source, target);
@@ -3012,12 +3013,11 @@ export function isMatchingReference(c: Checker, source: Node, target: Node): boo
         tk === SyntaxKind.VariableDeclaration
           ? (target as VariableDeclaration).name
           : (target as BindingElement).name;
-      if (
-        name !== undefined &&
-        name.kind === SyntaxKind.Identifier &&
-        (name as Identifier).text !== (source as Identifier).text
-      )
-        return false;
+      if (name !== undefined && name.kind === SyntaxKind.Identifier) {
+        const nName = (name as Identifier).identifierName;
+        const sName = (source as Identifier).identifierName;
+        if (nName !== sName && nName.text !== sName.text) return false;
+      }
       return isMatchingReferenceSlow(c, source, target);
     }
     if (
