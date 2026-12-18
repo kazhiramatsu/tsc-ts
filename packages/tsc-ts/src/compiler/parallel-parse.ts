@@ -224,9 +224,15 @@ export function takePreparedFile(
   return prepared.file;
 }
 
+/** The host's own answer (the size `stat` reports, 0 where it fails), where it has one that makes no object for it (garnet). */
+const hostFileSize: ((path: string) => number) | undefined = (
+  globalThis as { __garnet_node?: { fileSize?: (path: string) => number } }
+).__garnet_node?.fileSize;
+
 /** The size of the file `fileName` in bytes, or 0. */
 export function fileSize(fileName: string): number {
   try {
+    if (hostFileSize !== undefined) return hostFileSize(fileName);
     return statSync(fileName).size;
   } catch {
     return 0;

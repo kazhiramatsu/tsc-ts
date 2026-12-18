@@ -367,7 +367,9 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
     }
   }
 
-  const fs = new CachedFileSystem(new SystemFileSystem(sys));
+  // One compile, which writes nothing before its files are resolved: a directory read for the config's
+  // patterns answers for the files module resolution then asks for in it.
+  const fs = new CachedFileSystem(new SystemFileSystem(sys), true);
   const configStart = performance.now();
   mark('config start');
   const errors: Diagnostic[] = [];

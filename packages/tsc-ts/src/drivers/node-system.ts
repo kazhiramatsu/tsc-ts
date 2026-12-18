@@ -49,6 +49,26 @@ const enum EntryKind {
   Symlink,
 }
 
+/**
+ * The file calls of a host that answers them without the objects `node:fs` makes for each (garnet's
+ * `__garnet_node`: a path encoded on the stack, a kind instead of a `Stats`, a directory's entries sorted and
+ * its links resolved in one call), and its cache of them shared by the processes of one compile.
+ */
+interface HostFiles {
+  statKind?: (path: string, follow?: boolean) => number;
+  fileSize?: (path: string) => number;
+  /** With `cached`, from the host's cache and into it; without (`node:fs`), from the disk. */
+  readFileUtf8?: (path: string, cached?: boolean) => string | undefined;
+  /** undefined where the directory cannot be read; null where the host leaves it to `node:fs` (a name that is not UTF-8). */
+  readdirEntries?: (path: string) => [string[], string[], string[] | undefined] | null | undefined;
+  realpath?: (path: string, cached?: boolean) => string | undefined;
+  enableVfsCache?: () => boolean;
+  disableVfsCache?: () => void;
+}
+
+const hostFiles: HostFiles | undefined = (globalThis as { __garnet_node?: HostFiles }).__garnet_node;
+const noSymlinks: ReadonlySet<string> = new Set<string>();
+
 const bundledPrefix = 'bundled:///libs/';
 
 class NodeSystem extends System {
@@ -98,6 +118,7 @@ class NodeSystem extends System {
   readFile(path: string): string | undefined {
     if (isNetworkPath(path)) return undefined;
     try {
+      if (hostFiles !== undefined && hostFiles.readFileUtf8 !== undefined) return hostFiles.readFileUtf8(this.toOsPath(path), true);
       return readFileSync(this.toOsPath(path), 'utf8');
     } catch {
       return undefined;
@@ -125,6 +146,7 @@ class NodeSystem extends System {
   fileExists(path: string): boolean {
     if (isNetworkPath(path)) return false;
     try {
+      if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 1;
       return statSync(this.toOsPath(path)).isFile();
     } catch {
       return false;
@@ -143,6 +165,7 @@ class NodeSystem extends System {
   directoryExists(path: string): boolean {
     if (isNetworkPath(path)) return false;
     try {
+      if (hostFiles !== undefined && hostFiles.statKind !== undefined) return hostFiles.statKind(this.toOsPath(path), true) === 2;
       return statSync(this.toOsPath(path)).isDirectory();
     } catch {
       return false;
@@ -155,6 +178,21 @@ class NodeSystem extends System {
     const symlinks = new Set<string>();
     let entries: Dirent[];
     if (isNetworkPath(path)) return new DirectoryEntries(files, directories, symlinks);
+    if (hostFiles !== undefined && hostFiles.readdirEntries !== undefined) {
+      // The files and the directories by name, a link among what it leads to, and the links' names.
+      let packed: [string[], string[], string[] | undefined] | null | undefined;
+      try {
+        packed = hostFiles.readdirEntries(this.toOsPath(path));
+      } catch {
+        packed = undefined;
+      }
+      if (packed === undefined) return new DirectoryEntries(files, directories, symlinks);
+      if (packed !== null) {
+        const links = packed[2];
+        return new DirectoryEntries(packed[0]!, packed[1]!, links !== undefined ? new Set<string>(links) : noSymlinks);
+      }
+      // A directory the host leaves to the entries below.
+    }
     try {
       entries = readdirSync(this.toOsPath(path), { withFileTypes: true });
     } catch {
@@ -201,6 +239,12 @@ class NodeSystem extends System {
   realpath(path: string): string {
     if (isNetworkPath(path)) return path;
     try {
+      if (hostFiles !== undefined && hostFiles.realpath !== undefined) {
+        const found = hostFiles.realpath(path, true);
+        if (found === undefined) return path;
+        const real = normalizePath(found);
+        return isNetworkPath(real) ? path : real;
+      }
       // A local path may resolve to a network location (a mapped network drive): keep the original.
       const real = normalizePath(realpathSync(path));
       return isNetworkPath(real) ? path : real;
@@ -312,6 +356,13 @@ export const watching = -1;
 
 /** Runs the tsc command line `args` and returns the exit status, or `watching`. */
 export function runTsc(args: readonly string[], libraryPath: string): number {
+  // One compile, whose files do not change while it runs: the host's cache of its file calls is shared
+  // by this thread and the parse threads. A watch or a build keeps none (`runCommandLineResult`).
+  if (hostFiles !== undefined && hostFiles.enableVfsCache !== undefined) {
+    let once = true;
+    for (const arg of args) if (arg === '-w' || arg === '--watch' || arg === '-b' || arg === '--build') once = false;
+    if (once) hostFiles.enableVfsCache();
+  }
   const sys = tscSystem(libraryPath);
   return runCommandLineResult(sys, executeCommandLine(sys, args));
 }
@@ -392,6 +443,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
     return watching;
   }
   if (result.kind === 'build') {
+    if (hostFiles !== undefined && hostFiles.disableVfsCache !== undefined) hostFiles.disableVfsCache();
     if (result.commandLine.compilerOptions.watch === true) {
       if (!superviseWatch()) watchBuild(sys, result.commandLine);
       return watching;
@@ -403,6 +455,7 @@ function runCommandLineResult(sys: System, result: CommandLineResult): number {
     });
     return status ?? watching;
   }
+  if (hostFiles !== undefined && hostFiles.disableVfsCache !== undefined) hostFiles.disableVfsCache();
   if (!superviseWatch()) watch(sys, result.config, result.commandLine);
   return watching;
 }

@@ -50,6 +50,24 @@ function hasWildcard(text: string): boolean {
   return false;
 }
 
+/**
+ * Reads directories ahead, where the host reads several at once on threads of its own into the cache its
+ * file calls answer from (garnet's `__garnet_node.prefetchDirs`): the walk below then reads them from memory,
+ * in the same order.
+ */
+const hostPrefetch: ((directories: string[]) => void) | undefined = (
+  globalThis as { __garnet_node?: { prefetchDirs?: (directories: string[]) => void } }
+).__garnet_node?.prefetchDirs;
+
+/** A directory the host refuses to read ahead (a name it cannot pass on) is read by the walk, which answers for it. */
+function prefetchDirectories(directories: string[]): void {
+  try {
+    hostPrefetch!(directories);
+  } catch {
+    // Read by the walk.
+  }
+}
+
 /** Files under `path` with one of `extensions` matched by `includes` and not `excludes`, grouped by the first matching include. */
 export function readDirectory(
   fs: FileSystem,
@@ -72,7 +90,13 @@ export function readDirectory(
     extensions,
     onMatch,
   );
-  for (const basePath of getBasePaths(path, includes, caseSensitive)) {
+  const basePaths = getBasePaths(path, includes, caseSensitive);
+  if (hostPrefetch !== undefined && basePaths.length >= 4) {
+    const roots: string[] = [];
+    for (const basePath of basePaths) roots.push(combinePaths(currentDirectory, basePath));
+    prefetchDirectories(roots);
+  }
+  for (const basePath of basePaths) {
     visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '');
   }
   const results = visitor.results;
@@ -653,7 +677,26 @@ class GlobVisitor {
       if (depth === 0) return;
     }
 
-    for (const directory of entries.directories) {
+    const directories = entries.directories;
+    if (hostPrefetch !== undefined && directories.length >= 4) {
+      // The subdirectories the walk enters, read ahead together, then entered in the same order.
+      const matched: string[] = [];
+      const matchedPaths: string[] = [];
+      for (const directory of directories) {
+        if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
+        matched.push(directory);
+        matchedPaths.push(absolutePrefix + directory);
+      }
+      if (matchedPaths.length >= 4) prefetchDirectories(matchedPaths);
+      const symlinks = entries.symlinks;
+      for (let i = 0; i < matched.length; i++) {
+        const directory = matched[i]!;
+        const childRealPath = symlinks !== undefined && !symlinks.has(directory) ? combinePaths(realPath, directory) : '';
+        this.visit(pathPrefix + directory, matchedPaths[i]!, depth, childRealPath);
+      }
+      return;
+    }
+    for (const directory of directories) {
       if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
       // Real paths of plain subdirectories follow from the parent's; symlinks need a lookup.
       const symlinks = entries.symlinks;
