@@ -887,6 +887,8 @@ export class LibGlobals {
  * are shared, and a later merge into one merges into a copy.
  */
 export class MergedGlobals {
+  /** Stable for this program, including the exact order of its libraries. */
+  readonly fileIndex: ReadonlyMap<SourceFile, number>;
   readonly globals: SymbolTable;
   readonly mergedSymbols: Map<number, Symbol>;
   readonly ambientModuleSymbols: Symbol[];
@@ -901,6 +903,7 @@ export class MergedGlobals {
   readonly diagnostics: Diagnostic[][] = [];
 
   constructor(c: Checker) {
+    this.fileIndex = c.fileIndex;
     this.globals = new Map(c.globals);
     // Each checker sets its own `globalThis` and `undefined`, in the same places in the table.
     this.globals.set(c.globalThisSymbol.name, new Symbol(SymbolFlags.None, 'globalThis'));
@@ -1014,7 +1017,14 @@ export function setGlobal(c: Checker, name: string, symbol: Symbol): void {
 
 function setMergedSymbol(c: Checker, id: number, target: Symbol): void {
   if (c.mergedSymbolChanges !== undefined) c.mergedSymbolChanges.set(c.mergedSymbols, id, target);
-  else c.mergedSymbols.set(id, target);
+  else {
+    // Copy only on the first write by a worker. The main checker's map is
+    // separate from the published one. Each checker has its own id bitmap.
+    if (c.mergedGlobals !== undefined && c.mergedSymbols === c.mergedGlobals.mergedSymbols) {
+      c.mergedSymbols = new Map(c.mergedSymbols);
+    }
+    c.mergedSymbols.set(id, target);
+  }
   c.mergedSymbolIds.add(id);
 }
 

@@ -190,14 +190,14 @@ export class StoreWriter {
   readonly numbers: Int32Array;
   readonly strings: Uint16Array;
   readonly table: Int32Array;
-  readonly fileIndex: Map<SourceFile, number>;
+  readonly fileIndex: ReadonlyMap<SourceFile, number>;
   /** The cursor in the number log, and in the string log. */
   at = 0;
   unitAt = 0;
   /** Set when a record or a field didn't fit the store's configured capacity. */
   full = false;
 
-  constructor(numbers: Int32Array, strings: Uint16Array, table: Int32Array, fileIndex: Map<SourceFile, number>) {
+  constructor(numbers: Int32Array, strings: Uint16Array, table: Int32Array, fileIndex: ReadonlyMap<SourceFile, number>) {
     this.numbers = numbers;
     this.strings = strings;
     this.table = table;

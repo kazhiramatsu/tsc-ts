@@ -431,6 +431,8 @@ export class CheckedProgram {
 
   /** The index of `file` in the program's files. */
   private indexOfFile(file: SourceFile): number {
+    const shared = this.program.mergedGlobals;
+    if (shared !== undefined) return shared.fileIndex.get(file)!;
     let indexes = this.fileIndexes;
     if (indexes === undefined) {
       indexes = new Map<SourceFile, number>();

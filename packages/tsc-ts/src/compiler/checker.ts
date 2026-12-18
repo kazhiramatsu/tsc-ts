@@ -393,7 +393,7 @@ export class Checker implements TypeChecking {
   readonly host: CheckerHost;
   readonly compilerOptions: CompilerOptions;
   readonly files: readonly SourceFile[];
-  readonly fileIndex: Map<SourceFile, number>;
+  readonly fileIndex: ReadonlyMap<SourceFile, number>;
   readonly languageVersion: ScriptTarget;
   readonly strictNullChecks: boolean;
   readonly strictFunctionTypes: boolean;
@@ -498,7 +498,7 @@ export class Checker implements TypeChecking {
   /** The resolved signature of a call-like node or a signature declaration. */
   readonly resolvedSignatures = new CompactLinkTable<Signature>();
   /** Merged symbols, indexed by the id of the symbol merged into them. */
-  readonly mergedSymbols: Map<number, Symbol>;
+  mergedSymbols: Map<number, Symbol>;
   /**
    * The ids that `mergedSymbols` has, or had: most symbols are merged into none, and `getMergedSymbol`
    * finds that here without probing the map.
@@ -865,8 +865,6 @@ export class Checker implements TypeChecking {
     const options = host.getCompilerOptions();
     this.compilerOptions = options;
     this.files = host.getSourceFiles();
-    this.fileIndex = new Map<SourceFile, number>();
-    for (let i = 0; i < this.files.length; i++) this.fileIndex.set(this.files[i]!, i);
     this.languageVersion = getEmitScriptTarget(options);
     this.strictNullChecks = getStrictOptionValue(options, options.strictNullChecks);
     this.strictFunctionTypes = getStrictOptionValue(options, options.strictFunctionTypes);
@@ -892,7 +890,7 @@ export class Checker implements TypeChecking {
     this.libGlobals = libs;
     if (merged !== undefined) {
       this.globals = new Map(merged.globals);
-      this.mergedSymbols = new Map(merged.mergedSymbols);
+      this.mergedSymbols = merged.mergedSymbols;
     } else if (libs === undefined) {
       this.globals = new Map<string, Symbol>();
       this.mergedSymbols = new Map<number, Symbol>();
@@ -904,6 +902,14 @@ export class Checker implements TypeChecking {
       this.globals = libs.copyGlobals();
       this.mergedSymbols = libs.copyMergedSymbols();
     }
+    if (merged !== undefined) {
+      this.fileIndex = merged.fileIndex;
+    } else {
+      const index = new Map<SourceFile, number>();
+      for (let i = 0; i < this.files.length; i++) index.set(this.files[i]!, i);
+      this.fileIndex = index;
+    }
+    // PagedIdSet uses typed arrays, which stay local to a checker.
     for (const id of this.mergedSymbols.keys()) this.mergedSymbolIds.add(id);
     this.globalThisSymbol = this.newSymbol(SymbolFlags.Module, 'globalThis');
     this.globalThisSymbol.checkFlags = CheckFlags.Readonly;
@@ -1269,7 +1275,7 @@ export function disposeChecker(c: Checker): void {
   c.spareRelater = undefined;
   if (c.globalChanges !== undefined) returnLibGlobals(c);
   else {
-    c.mergedSymbols.clear();
+    if (c.mergedGlobals === undefined || c.mergedSymbols !== c.mergedGlobals.mergedSymbols) c.mergedSymbols.clear();
     c.globals.clear();
   }
   c.mergedSymbolIds.clear();
