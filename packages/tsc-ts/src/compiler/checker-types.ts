@@ -168,6 +168,8 @@ export const enum ObjectFlags {
   IdenticalBaseTypeCalculated = 1 << 27,
   IdenticalBaseTypeExists = 1 << 28,
   FromTypeNode = 1 << 29,
+  /** Non-reference object type known to have zero outer type parameters (`getObjectTypeInstantiation`). */
+  WithoutOuterTypeParameters = 1 << 30,
   /**
    * The type keeps the state that is computed lazily in the checker's side tables instead of its
    * own fields, which stay unset (`sideOf`). Every type with `TSC_TS_SIDE_STATE=1`.
@@ -433,14 +435,11 @@ function sameAliasParts(a: TypeAlias | undefined, b: TypeAlias | undefined): boo
  */
 /** Int32 hash matching `typeListHash([a, b], undefined, 0) | 0` without array or float ops. */
 export function typeListHash2(id0: number, id1: number): number {
-  let h1 = Math.imul(0x811c9dc5 ^ id0, 0x01000193);
-  let h2 = Math.imul((0x9e3779b9 + id0) | 0, 0x85ebca6b) ^ (0x9e3779b9 >>> 15);
-  h1 = Math.imul(h1 ^ id1, 0x01000193);
-  h2 = Math.imul((h2 + id1) | 0, 0x85ebca6b) ^ (h2 >>> 15);
-  h1 ^= h1 >>> 16;
-  h1 = Math.imul(h1, 0x7feb352d);
-  h1 ^= h1 >>> 15;
-  return (h1 << 20) | ((h2 ^ 2) & 0xfffff);
+  let h = Math.imul(0x811c9dc5 ^ (id0 | 0), 0x01000193);
+  h = Math.imul(h ^ (id1 | 0), 0x01000193);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x7feb352d);
+  return (h ^ (h >>> 15) ^ 2) | 0;
 }
 
 export class TypeListCache<V> {
@@ -594,26 +593,89 @@ export class TypeListCache<V> {
       if (lists.length === 0 || this.firstHash !== h) return undefined;
       const tags = this.tags;
       const aliases = this.aliases;
+      if (tags !== undefined && (tags[0]! | 0) !== wantTag) return undefined;
+      if (tags === undefined && wantTag !== 0) return undefined;
       const existing = lists[0]!;
-      if (
-        (tags === undefined ? wantTag === 0 : (tags[0]! | 0) === wantTag) &&
-        (existing === types ||
-          (len === 1
-            ? existing.length === 1 && existing[0] === types[0]
-            : len === 2
-              ? existing.length === 2 && existing[0] === types[0] && existing[1] === types[1]
-              : sameTypeListParts(existing, types))) &&
-        (aliases === undefined ? alias === undefined : sameAliasParts(aliases[0], alias))
-      )
-        return this.values![0];
-      return undefined;
+      if (aliases === undefined && alias === undefined) {
+        if (
+          existing === types ||
+          (existing.length === len &&
+            (len === 0 ||
+              (len === 3
+                ? existing[0] === types[0] && existing[1] === types[1] && existing[2] === types[2]
+                : len === 2
+                  ? existing[0] === types[0] && existing[1] === types[1]
+                  : len === 1
+                    ? existing[0] === types[0]
+                    : false)))
+        )
+          return this.values![0];
+        if (existing.length !== len || len <= 3) return undefined;
+      }
+      return this.getSingleSlow(types, alias, existing, aliases);
     }
     const mask = this.mask;
+    const i0 = (h ^ (h >>> 15)) & mask;
+    const p0 = i0 << 1;
+    const e1 = slots[p0 + 1]! | 0;
+    if (e1 === 0) return undefined;
+    if ((slots[p0]! | 0) === h) {
+      const entry = (e1 - 1) | 0;
+      const tags = this.tags;
+      const aliases = this.aliases;
+      if ((tags === undefined ? wantTag === 0 : (tags[entry]! | 0) === wantTag) && aliases === undefined && alias === undefined) {
+        const existing = lists[entry]!;
+        if (
+          existing === types ||
+          (existing.length === len &&
+            (len === 0 ||
+              (len === 3
+                ? existing[0] === types[0] && existing[1] === types[1] && existing[2] === types[2]
+                : len === 2
+                  ? existing[0] === types[0] && existing[1] === types[1]
+                  : len === 1
+                    ? existing[0] === types[0]
+                    : false)))
+        )
+          return this.values![entry];
+      }
+    }
+    return this.getProbe(h, types, alias, wantTag, i0, mask, lists, slots);
+  }
+
+  private getSingleSlow(
+    types: readonly Type[],
+    alias: TypeAlias | undefined,
+    existing: readonly Type[],
+    aliases: (TypeAlias | undefined)[] | undefined,
+  ): V | undefined {
+    if (
+      (existing === types || sameTypeListParts(existing, types)) &&
+      (aliases === undefined ? alias === undefined : sameAliasParts(aliases[0], alias))
+    )
+      return this.values![0];
+    return undefined;
+  }
+
+  private getProbe(
+    h: number,
+    types: readonly Type[],
+    alias: TypeAlias | undefined,
+    wantTag: number,
+    i: number,
+    mask: number,
+    lists: (readonly Type[])[],
+    slots: Int32Array,
+  ): V | undefined {
+    h = h | 0;
+    wantTag = wantTag | 0;
+    i = i | 0;
+    mask = mask | 0;
+    const len = types.length;
     const tags = this.tags;
     const aliases = this.aliases;
     const t0 = len === 1 || len === 2 ? types[0] : undefined;
     const t1 = len === 2 ? types[1] : undefined;
-    let i = (h ^ (h >>> 15)) & mask;
     for (;;) {
       const p = i << 1;
       const e1 = slots[p + 1]! | 0;
@@ -2706,7 +2768,10 @@ export class ArrayToSingleTypeMapper extends TypeMapper {
   }
 
   map(type: Type): Type {
-    return this.sources.includes(type) ? this.target : type;
+    const sources = this.sources;
+    const len = sources.length;
+    for (let i = 0; i < len; i = (i + 1) | 0) if (sources[i] === type) return this.target;
+    return type;
   }
 
   kind(): TypeMapperKind {

@@ -215,6 +215,7 @@ export class CompactLinkTable<T> {
   size = 0;
 
   get(id: number): T | undefined {
+    id = id | 0;
     const page = this.pages[id >> LinkPaging.Bits];
     if (page === undefined) return undefined;
     const at = ((page.positions[id & LinkPaging.Mask]! | 0) - 1) & LinkPaging.Mask;
@@ -223,10 +224,14 @@ export class CompactLinkTable<T> {
   }
 
   set(id: number, value: T | undefined): void {
+    id = id | 0;
+    if (value === undefined) {
+      this.delete(id);
+      return;
+    }
     const index = id >> LinkPaging.Bits;
     let page = this.pages[index];
     if (page === undefined) {
-      if (value === undefined) return;
       while (this.pages.length <= index) this.pages.push(undefined);
       this.pages[index] = page = new CompactLinkPage<T>();
     }
@@ -236,24 +241,34 @@ export class CompactLinkTable<T> {
     const at = ((positions[slot]! | 0) - 1) & LinkPaging.Mask;
     const length = values.length;
     if (at >= length) {
-      if (value === undefined) return;
       values.push(value);
       positions[slot] = length + 1;
       this.size++;
-    } else if (value !== undefined) {
-      values[at] = value;
     } else {
-      if (at !== length - 1) {
-        // Locate the last entry before clearing the deleted slot. This also
-        // finds the unique zero on a full page. Deletion is infrequent.
-        const last = positions.indexOf(length & LinkPaging.Mask);
-        values[at] = values[length - 1]!;
-        positions[last] = at + 1;
-      }
-      positions[slot] = 0;
-      values.pop();
-      this.size--;
+      values[at] = value;
     }
+  }
+
+  private delete(id: number): void {
+    id = id | 0;
+    const page = this.pages[id >> LinkPaging.Bits];
+    if (page === undefined) return;
+    const slot = id & LinkPaging.Mask;
+    const positions = page.positions;
+    const values = page.values;
+    const at = ((positions[slot]! | 0) - 1) & LinkPaging.Mask;
+    const length = values.length;
+    if (at >= length) return;
+    if (at !== length - 1) {
+      // Locate the last entry before clearing the deleted slot. This also
+      // finds the unique zero on a full page. Deletion is infrequent.
+      const last = positions.indexOf(length & LinkPaging.Mask);
+      values[at] = values[length - 1]!;
+      positions[last] = at + 1;
+    }
+    positions[slot] = 0;
+    values.pop();
+    this.size--;
   }
 
   clear(): void {

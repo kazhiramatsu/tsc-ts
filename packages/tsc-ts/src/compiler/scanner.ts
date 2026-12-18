@@ -196,11 +196,16 @@ for (const [text, kind] of textToKeyword) tokenToText[kind] = text;
 // A slot holds a candidate, never proof of a match. The multiplier separates
 // today's keywords in 512 slots. Future collisions fall back to the text map.
 const keywordSlots = new Int32Array(512);
+const keywordLens = new Uint8Array(SyntaxKind.LastToken + 1);
+const keywordUnits = new Uint16Array((SyntaxKind.LastToken + 1) * 12);
 for (const [text, kind] of textToKeyword) {
   let hash = 0x811c9dc5 | 0;
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
   const slot = Math.imul(finishHash(hash), 1630) >>> 23;
   keywordSlots[slot] = keywordSlots[slot] === 0 ? kind : -1;
+  keywordLens[kind] = text.length;
+  const base = kind * 12;
+  for (let i = 0; i < text.length; i++) keywordUnits[base + i] = text.charCodeAt(i);
 }
 
 /** The keyword kind of `text`, or `Identifier`. */
@@ -468,17 +473,62 @@ class IdentifierTable {
     const lengths = this.lengths;
     const texts = this.texts;
     const mask = ((slots.length >> 1) - 1) | 0;
-    let slot = hash & mask;
+    const slot0 = hash & mask;
+    const p0 = slot0 << 1;
+    const entry0 = slots[p0]! | 0;
+    if (entry0 !== 0) {
+      if ((slots[p0 + 1]! | 0) === hash) {
+        const idx = (entry0 - 1) | 0;
+        if ((lengths[idx]! | 0) === length && text.startsWith(texts[idx]!, start)) return idx;
+      }
+      return this.internProbe(text, start, end, hash, length, (slot0 + 1) & mask, mask);
+    }
+    return this.internInsert(text, start, end, hash, length, slot0, mask);
+  }
+
+  private internProbe(
+    text: string,
+    start: number,
+    end: number,
+    hash: number,
+    length: number,
+    slot: number,
+    mask: number,
+  ): number {
+    start = start | 0;
+    end = end | 0;
+    hash = hash | 0;
+    length = length | 0;
+    slot = slot | 0;
+    mask = mask | 0;
+    const slots = this.slots;
+    const lengths = this.lengths;
+    const texts = this.texts;
     for (;;) {
       const p = slot << 1;
-      const entry = slots[p] | 0;
+      const entry = slots[p]! | 0;
       if (entry === 0) break;
-      if ((slots[p + 1] | 0) === hash) {
+      if ((slots[p + 1]! | 0) === hash) {
         const idx = (entry - 1) | 0;
-        if ((lengths[idx] | 0) === length && text.startsWith(texts[idx]!, start)) return idx;
+        if ((lengths[idx]! | 0) === length && text.startsWith(texts[idx]!, start)) return idx;
       }
       slot = (slot + 1) & mask;
     }
+    return this.internInsert(text, start, end, hash, length, slot, mask);
+  }
+
+  private internInsert(
+    text: string,
+    start: number,
+    end: number,
+    hash: number,
+    length: number,
+    slot: number,
+    mask: number,
+  ): number {
+    const slots = this.slots;
+    const lengths = this.lengths;
+    const texts = this.texts;
     const index = this.count | 0;
     if (index === lengths.length) {
       const nextLengths = new Int32Array(index * 2);
@@ -1161,7 +1211,6 @@ export class Scanner {
   scan(): SyntaxKind {
     // `chars` is zero-padded, so peeking a few units past the end is safe.
     const chars = this.chars;
-    const kwSlots = keywordSlots;
     const rawEnd = this.end | 0;
     const charsLen = chars.length | 0;
     const end = rawEnd < charsLen ? rawEnd : charsLen;
@@ -1182,8 +1231,9 @@ export class Scanner {
     }
     this.tokenFlags = flags;
     for (;;) {
-      const ch = this.pos < end ? chars[this.pos] | 0 : CharacterCodes.EOF;
-      this.tokenStart = this.pos | 0;
+      const curPos = this.pos | 0;
+      const ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
+      this.tokenStart = curPos;
       switch (ch) {
         case CharacterCodes.tab:
         case CharacterCodes.verticalTab:
@@ -1520,35 +1570,7 @@ export class Scanner {
         default: {
           if (ch < 0) return (this.token = SyntaxKind.EndOfFile);
           if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
-            const start = this.pos | 0;
-            let pos = (start + 1) | 0;
-            let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
-            for (; pos < end; pos++) {
-              const c = chars[pos] | 0;
-              const lo = (c | 32) - 97;
-              if ((lo < 0 || lo >= 26) && (c < 48 || c > 57) && c !== 95 && c !== 36) break;
-              hash = Math.imul(hash ^ c, 0x01000193);
-            }
-            const next = pos < end ? chars[pos] | 0 : CharacterCodes.EOF;
-            if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
-              this.pos = pos;
-              this.valueStart = start;
-              this.valueEnd = pos;
-              const finished = finishHash(hash);
-              this.valueHash = finished;
-              this.hashStart = start;
-              this.hashEnd = pos;
-              const length = (pos - start) | 0;
-              if (length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
-              const kind = kwSlots[Math.imul(finished, 1630) >>> 23] | 0;
-              if (kind === 0) return (this.token = SyntaxKind.Identifier);
-              if (kind < 0) return (this.token = getIdentifierToken(this.text.substring(start, pos)));
-              const word = tokenToText[kind]!;
-              return (this.token =
-                word.length === length && word.charCodeAt(0) === ch && this.text.startsWith(word, start)
-                  ? kind
-                  : SyntaxKind.Identifier);
-            }
+            return this.scanAsciiIdentifier(ch, curPos, end);
           }
           if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
           const codePoint = this.codePoint();
@@ -1572,6 +1594,49 @@ export class Scanner {
         }
       }
     }
+  }
+
+  /** Fast path for ASCII identifiers and keywords, outlined out of `scan` to avoid spilling in the 45-case switch. */
+  private scanAsciiIdentifier(ch: number, start: number, rawEnd: number): SyntaxKind {
+    const chars = this.chars;
+    const charsLen = chars.length;
+    const end = rawEnd < charsLen ? rawEnd : charsLen;
+    const identPart = asciiIdentPart;
+    const idLen = identPart.length;
+    let p = start + 1;
+    let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
+    for (; p < end; p++) {
+      const c = chars[p] | 0;
+      if (c >= idLen || identPart[c] === 0) break;
+      hash = Math.imul(hash ^ c, 0x01000193);
+    }
+    const next = p < end ? chars[p] | 0 : CharacterCodes.EOF;
+    if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
+      this.pos = p | 0;
+      this.valueStart = start | 0;
+      this.valueEnd = p | 0;
+      const finished = finishHash(hash);
+      this.valueHash = finished;
+      this.hashStart = start | 0;
+      this.hashEnd = p | 0;
+      const length = (p - start) | 0;
+      if (ch < 97 || ch > 122 || length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
+      const kind = keywordSlots[Math.imul(finished, 1630) >>> 23] | 0;
+      if (kind === 0) return (this.token = SyntaxKind.Identifier);
+      if (kind < 0) return (this.token = getIdentifierToken(this.text.substring(start, p)));
+      if ((keywordLens[kind]! | 0) === length) {
+        const base = (kind * 12) | 0;
+        const kwUnits = keywordUnits;
+        let k = 0;
+        for (; k < length; k++) {
+          if ((chars[start + k]! | 0) !== (kwUnits[base + k]! | 0)) break;
+        }
+        if (k === length) return (this.token = kind);
+      }
+      return (this.token = SyntaxKind.Identifier);
+    }
+    if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
+    return this.scanInvalidCharacter();
   }
 
   /** The kind of the identifier just scanned by `scanIdentifier`. */

@@ -1217,7 +1217,7 @@ export class ConfigParser {
     const literalFiles = new Map<string, string>();
     const beforeRootFiles = this.beforeRootFiles;
     this.beforeRootFiles = undefined;
-    const hasRecursiveInclude = specs.validatedIncludeSpecs.some((s) => s.includes('**'));
+    const hasRecursiveInclude = specs.validatedIncludeSpecs.some((s) => s.includes('**') || !hasExtension(s));
     const fileNames = this.expandFileNames
       ? this.getFileNamesFromConfigSpecs(
           specs,

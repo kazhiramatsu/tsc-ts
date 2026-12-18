@@ -175,25 +175,25 @@ function unionKeyHash(types: Type[], origin: Type | undefined, alias: TypeAlias 
  * combined below 2^53. Takes the alias symbol's id as `aliasKey` would.
  */
 export function typeListHash(types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
-  let h1 = 0x811c9dc5 ^ tag;
-  let h2 = 0x9e3779b9 + tag;
-  for (let i = 0; i < types.length; i++) {
-    const id = types[i]!.id;
-    h1 = Math.imul(h1 ^ id, 0x01000193);
-    h2 = Math.imul(h2 + id, 0x85ebca6b) ^ (h2 >>> 15);
+  let h = (0x811c9dc5 ^ (tag | 0)) | 0;
+  const len = types.length | 0;
+  for (let i = 0; i < len; i = (i + 1) | 0) {
+    h = Math.imul(h ^ (types[i]!.id | 0), 0x01000193);
   }
   if (alias !== undefined) {
-    h1 = Math.imul(h1 ^ (getSymbolId(alias.symbol) + 0x40000000), 0x01000193);
-    for (const t of alias.typeArguments) {
-      h1 = Math.imul(h1 ^ t.id, 0x01000193);
-      h2 = Math.imul(h2 + t.id, 0x85ebca6b) ^ (h2 >>> 15);
+    const sym = alias.symbol;
+    const sid = sym.id | 0;
+    h = Math.imul(h ^ ((sid !== 0 ? sid : getSymbolId(sym)) + 0x40000000), 0x01000193);
+    const args = alias.typeArguments;
+    const alen = args.length | 0;
+    for (let i = 0; i < alen; i = (i + 1) | 0) {
+      h = Math.imul(h ^ (args[i]!.id | 0), 0x01000193);
     }
-    h2 = Math.imul(h2 ^ alias.typeArguments.length, 0xc2b2ae35);
+    h = Math.imul(h ^ alen, 0xc2b2ae35);
   }
-  h1 ^= h1 >>> 16;
-  h1 = Math.imul(h1, 0x7feb352d);
-  h1 ^= h1 >>> 15;
-  return (h1 >>> 0) * 0x100000 + ((h2 ^ types.length) & 0xfffff);
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x7feb352d);
+  return (h ^ (h >>> 15) ^ len) | 0;
 }
 
 /** Ids below this pack in pairs into exact numbers (`getUnionTypeEx`). */
@@ -1339,6 +1339,24 @@ class TypeSet {
   }
 }
 
+const freeTypeSets: TypeSet[] = [];
+
+function borrowTypeSet(buf: Type[]): TypeSet {
+  const set = freeTypeSets.pop();
+  if (set !== undefined) {
+    set.types = buf;
+    set.includes = 0;
+    set.last = -1;
+    return set;
+  }
+  return new TypeSet(buf);
+}
+
+function releaseTypeSet(set: TypeSet): void {
+  set.types = emptyTypes;
+  if (freeTypeSets.length < 32) freeTypeSets.push(set);
+}
+
 /**
  * Inserts `t` into the sorted `set.types` unless present, starting next to the previous type.
  * Constituents arrive in sorted runs (nested unions, union members mapped in order), so most
@@ -1390,11 +1408,12 @@ function getUnionTypeWorker(
   origin: Type | undefined,
 ): Type {
   const buf = c.freeTypeLists.pop() ?? [];
-  const set = new TypeSet(buf);
+  const set = borrowTypeSet(buf);
   addTypesToUnion(c, set, types);
   let typeSet = set.types;
   let borrowed: Type[] | undefined = buf;
   const includes = set.includes;
+  releaseTypeSet(set);
   if (unionReduction !== UnionReduction.None) {
     if ((includes & TypeFlags.AnyOrUnknown) !== 0) {
       recycleTypeList(c, buf);
@@ -1447,28 +1466,32 @@ function getUnionTypeWorker(
     }
   }
   if (origin === undefined && (includes & TypeFlags.Union) !== 0) {
-    const namedUnions: Type[] = [];
-    addNamedUnions(namedUnions, types);
-    const reducedTypes: Type[] = [];
-    for (const t of typeSet) {
-      let inNamed = false;
-      for (const u of namedUnions)
-        if (unionContainsType(c, u as UnionType, t)) {
-          inNamed = true;
-          break;
-        }
-      if (!inNamed) reducedTypes.push(t);
-    }
-    if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) {
-      if (borrowed !== undefined) recycleTypeList(c, borrowed);
-      return namedUnions[0]!;
-    }
-    // A denormalized origin only when the union came from named unions with no overlap.
-    let namedTypesCount = 0;
-    for (const u of namedUnions) namedTypesCount += (u as UnionType).types.length;
-    if (namedTypesCount + reducedTypes.length === typeSet.length) {
-      for (const t of namedUnions) insertType(c, reducedTypes, t);
-      origin = newUnionType(c, ObjectFlags.None, reducedTypes);
+    if (!hasNamedUnion(types)) {
+      origin = newUnionType(c, ObjectFlags.None, typeSet.slice());
+    } else {
+      const namedUnions: Type[] = [];
+      addNamedUnions(namedUnions, types);
+      const reducedTypes: Type[] = [];
+      for (const t of typeSet) {
+        let inNamed = false;
+        for (const u of namedUnions)
+          if (unionContainsType(c, u as UnionType, t)) {
+            inNamed = true;
+            break;
+          }
+        if (!inNamed) reducedTypes.push(t);
+      }
+      if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) {
+        if (borrowed !== undefined) recycleTypeList(c, borrowed);
+        return namedUnions[0]!;
+      }
+      // A denormalized origin only when the union came from named unions with no overlap.
+      let namedTypesCount = 0;
+      for (const u of namedUnions) namedTypesCount += (u as UnionType).types.length;
+      if (namedTypesCount + reducedTypes.length === typeSet.length) {
+        for (const t of namedUnions) insertType(c, reducedTypes, t);
+        origin = newUnionType(c, ObjectFlags.None, reducedTypes);
+      }
     }
   }
   const objectFlags =
@@ -1581,6 +1604,18 @@ function addTypeToUnion(c: Checker, set: TypeSet, t: Type): void {
     if ((t.objectFlags & ObjectFlags.ContainsWideningType) === 0) includes |= TypeFlags.IncludesNonWideningType;
   } else insertTypeNearLast(c, set, t);
   set.includes = includes;
+}
+
+function hasNamedUnion(types: readonly Type[]): boolean {
+  for (let i = 0; i < types.length; i = (i + 1) | 0) {
+    const t = types[i]!;
+    if ((t.flags & TypeFlags.Union) === 0) continue;
+    const u = t as UnionType;
+    if (t.alias !== undefined || (u.origin !== undefined && (u.origin.flags & TypeFlags.Union) === 0)) return true;
+    if (u.origin !== undefined && (u.origin.flags & TypeFlags.Union) !== 0 && hasNamedUnion((u.origin as UnionType).types))
+      return true;
+  }
+  return false;
 }
 
 function addNamedUnions(namedUnions: Type[], types: readonly Type[]): void {

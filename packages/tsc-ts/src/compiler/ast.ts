@@ -10608,6 +10608,10 @@ export function getQuestionToken(node: Node): Node | undefined {
 
 export function getText(node: Node): string {
   if (node.kind === SyntaxKind.Identifier) return (node as Identifier).text;
+  return getTextSlow(node);
+}
+
+function getTextSlow(node: Node): string {
   switch (node.kind) {
     case SyntaxKind.PrivateIdentifier:
       if (node instanceof PrivateIdentifier) {

@@ -4,6 +4,7 @@
 // and record uses; the defaults here only read the binder's tables.
 import {
   BindingElement,
+  Block,
   ConditionalTypeNode,
   ExportSpecifier,
   ExpressionWithTypeArguments,
@@ -157,6 +158,7 @@ export class NameResolver {
     isUse: boolean,
     excludeGlobals: boolean,
   ): Symbol | undefined {
+    meaning = meaning | 0;
     let result: Symbol | undefined;
     let lastLocation: Node | undefined;
     let lastSelfReferenceLocation: Node | undefined;
@@ -167,78 +169,88 @@ export class NameResolver {
     const originalLocation = location;
     const nameIsConst = name === 'const';
     const interceptsMisses = this.interceptsMisses;
+    const trackDeferred = nameNotFoundMessage !== undefined;
+    const stops = resolveStopsAt;
     let current = location;
     loop: while (current !== undefined) {
       // An ancestor of a kind nothing below reads (an expression, mostly) is only stepped over.
-      while (resolveStopsAt[current.kind] === 0) {
+      let stop = stops[current.kind]! | 0;
+      while (stop === 0) {
         lastLocation = current;
         current = current.parent;
         if (current === undefined) break loop;
+        stop = stops[current.kind]! | 0;
       }
       // `const` in `as const` is the expression's constant type, not a lookup.
-      if (nameIsConst && isConstAssertion(current)) return undefined;
+      if (nameIsConst && (stop & StopFlags.ConstAssert) !== 0 && isConstAssertion(current)) return undefined;
       // From the name of a namespace or enum, skip its own scope: its locals could conflict.
       if (
-        (current.kind === SyntaxKind.ModuleDeclaration || current.kind === SyntaxKind.EnumDeclaration) &&
+        (stop & StopFlags.SkipOwnName) !== 0 &&
         lastLocation !== undefined &&
         getName(current) === lastLocation
       ) {
         lastLocation = current;
         current = current.parent;
         if (current === undefined) break;
+        stop = stops[current.kind]! | 0;
+        if (stop === 0) continue;
       }
       // A module's import attributes type sees neither the module's locals nor its exports.
       const isModuleAttributes =
         current.kind === SyntaxKind.ModuleDeclaration &&
         (current as ModuleDeclaration).attributes !== undefined &&
         lastLocation === (current as ModuleDeclaration).attributes;
-      const locals = getLocalsOf(current);
-      // Locals of a global source file are merged into the globals.
-      if (locals !== undefined && !isGlobalSourceFile(current)) {
-        if (interceptsMisses) {
-          result = this.lookup(locals, name, meaning);
-        } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {
-          const raw = locals.get(name);
-          result = raw !== undefined ? this.lookupFound(raw, meaning) : undefined;
-        }
-        if (result !== undefined) {
-          let useResult = true;
-          if (isModuleAttributes) {
-            useResult = false;
-          } else if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
-            // Type parameters are in scope in the whole signature, but local types only in the
-            // body; parameters only in the body, parameter list and return type. JSDoc types
-            // are parented above type parameters, so this doesn't apply to them.
-            if ((meaning & result.flags & SymbolFlags.Type) !== 0 && lastLocation.kind !== SyntaxKind.JSDoc) {
-              useResult =
-                (result.flags & SymbolFlags.TypeParameter) !== 0 &&
-                ((lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
-                  lastLocation === getType(current) ||
-                  lastLocation.kind === SyntaxKind.Parameter ||
-                  lastLocation.kind === SyntaxKind.JSDocParameterTag ||
-                  lastLocation.kind === SyntaxKind.JSDocReturnTag ||
-                  lastLocation.kind === SyntaxKind.TypeParameter);
-            }
-            if ((meaning & result.flags & (SymbolFlags.Variable | SymbolFlags.Function)) !== 0) {
-              if (this.useOuterVariableScopeInParameter(result, current, lastLocation)) useResult = false;
-              else if ((result.flags & SymbolFlags.FunctionScopedVariable) !== 0) {
-                // Initializers referencing later parameters are checked separately.
-                useResult =
-                  lastLocation.kind === SyntaxKind.Parameter ||
-                  (lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
-                  (lastLocation === getType(current) && isInParameter(result.valueDeclaration));
-              }
-            }
-          } else if (current instanceof ConditionalTypeNode) {
-            // `infer T` is only in scope in the true branch.
-            useResult = lastLocation === (current as ConditionalTypeNode).trueType;
+      if ((stop & StopFlags.HasLocals) !== 0) {
+        const locals = current.kind === SyntaxKind.Block ? (current as Block).locals : getLocalsOf(current);
+        // Locals of a global source file are merged into the globals.
+        if (locals !== undefined && !isGlobalSourceFile(current)) {
+          if (interceptsMisses) {
+            result = this.lookup(locals, name, meaning);
+          } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {
+            const raw = locals.get(name);
+            result = raw !== undefined ? this.lookupFound(raw, meaning) : undefined;
           }
-          if (useResult) break loop;
-          result = undefined;
+          if (result !== undefined) {
+            let useResult = true;
+            if (isModuleAttributes) {
+              useResult = false;
+            } else if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
+              // Type parameters are in scope in the whole signature, but local types only in the
+              // body; parameters only in the body, parameter list and return type. JSDoc types
+              // are parented above type parameters, so this doesn't apply to them.
+              if ((meaning & result.flags & SymbolFlags.Type) !== 0 && lastLocation.kind !== SyntaxKind.JSDoc) {
+                useResult =
+                  (result.flags & SymbolFlags.TypeParameter) !== 0 &&
+                  ((lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
+                    lastLocation === getType(current) ||
+                    lastLocation.kind === SyntaxKind.Parameter ||
+                    lastLocation.kind === SyntaxKind.JSDocParameterTag ||
+                    lastLocation.kind === SyntaxKind.JSDocReturnTag ||
+                    lastLocation.kind === SyntaxKind.TypeParameter);
+              }
+              if ((meaning & result.flags & (SymbolFlags.Variable | SymbolFlags.Function)) !== 0) {
+                if (this.useOuterVariableScopeInParameter(result, current, lastLocation)) useResult = false;
+                else if ((result.flags & SymbolFlags.FunctionScopedVariable) !== 0) {
+                  // Initializers referencing later parameters are checked separately.
+                  useResult =
+                    lastLocation.kind === SyntaxKind.Parameter ||
+                    (lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
+                    (lastLocation === getType(current) && isInParameter(result.valueDeclaration));
+                }
+              }
+            } else if (current instanceof ConditionalTypeNode) {
+              // `infer T` is only in scope in the true branch.
+              useResult = lastLocation === (current as ConditionalTypeNode).trueType;
+            }
+            if (useResult) break loop;
+            result = undefined;
+          }
         }
       }
-      withinDeferredContext = withinDeferredContext || isDeferredContext(current, lastLocation);
-      switch (current.kind) {
+      if (trackDeferred && !withinDeferredContext && (stop & StopFlags.Deferred) !== 0) {
+        withinDeferredContext = isDeferredContext(current, lastLocation);
+      }
+      if ((stop & StopFlags.SwitchCase) !== 0) switch (current.kind) {
         case SyntaxKind.SourceFile:
         case SyntaxKind.ModuleDeclaration: {
           if (current.kind === SyntaxKind.SourceFile && !isExternalOrCommonJSModule(current as SourceFile)) break;
@@ -494,7 +506,12 @@ export class NameResolver {
           break;
         }
       }
-      if (isSelfReferenceLocation(current, lastLocation)) lastSelfReferenceLocation = current;
+      if (
+        isUse &&
+        (stop & StopFlags.SelfRef) !== 0 &&
+        (current.kind !== SyntaxKind.Parameter || (lastLocation !== undefined && lastLocation === getName(current)))
+      )
+        lastSelfReferenceLocation = current;
       lastLocation = current;
       current = current.parent;
     }
@@ -624,14 +641,23 @@ class ScopeChangeFinder extends NodeVisitor {
 const noArgs: readonly string[] = [];
 const emptyTable: SymbolTable = new Map<string, Symbol>();
 
+const enum StopFlags {
+  HasLocals = 1 << 0,
+  SwitchCase = 1 << 1,
+  Deferred = 1 << 2,
+  SelfRef = 1 << 3,
+  ConstAssert = 1 << 4,
+  SkipOwnName = 1 << 5,
+}
+
 /**
- * The kinds at which a step of `NameResolver.resolve` does something, by what reads the kind there; at
- * an ancestor of any other kind the step finds no locals, is no deferred context, no case of the switch
- * and no self-reference location, and only moves on.
+ * The kinds at which a step of `NameResolver.resolve` does something, encoded as `StopFlags`
+ * bitflags so the hot loop skips `getLocals`, the `switch`, `isDeferredContext`, and
+ * `isSelfReferenceLocation` on kinds that do not need them.
  */
 function resolveStops(): Uint8Array {
-  const kinds: SyntaxKind[] = [
-    // `getLocals`: the kinds that hold locals (every function-like kind and the conditional type among them).
+  const table = new Uint8Array(SyntaxKind.Count);
+  const localsKinds: SyntaxKind[] = [
     SyntaxKind.ForStatement,
     SyntaxKind.ForInStatement,
     SyntaxKind.ForOfStatement,
@@ -660,28 +686,58 @@ function resolveStops(): Uint8Array {
     SyntaxKind.ConstructorType,
     SyntaxKind.SourceFile,
     SyntaxKind.ModuleDeclaration,
-    // The cases of `resolve`'s switch that hold no locals (the module and the enum are also what a name is
-    // skipped from; the property declaration is also a deferred context).
+  ];
+  for (const kind of localsKinds) table[kind]! |= StopFlags.HasLocals;
+  const switchKinds: SyntaxKind[] = [
+    SyntaxKind.SourceFile,
+    SyntaxKind.ModuleDeclaration,
     SyntaxKind.EnumDeclaration,
     SyntaxKind.PropertyDeclaration,
+    SyntaxKind.ClassDeclaration,
+    SyntaxKind.ClassExpression,
     SyntaxKind.InterfaceDeclaration,
     SyntaxKind.ExpressionWithTypeArguments,
     SyntaxKind.ComputedPropertyName,
+    SyntaxKind.MethodDeclaration,
+    SyntaxKind.Constructor,
+    SyntaxKind.GetAccessor,
+    SyntaxKind.SetAccessor,
+    SyntaxKind.FunctionDeclaration,
+    SyntaxKind.FunctionExpression,
     SyntaxKind.Decorator,
     SyntaxKind.Parameter,
     SyntaxKind.BindingElement,
     SyntaxKind.InferType,
     SyntaxKind.ExportSpecifier,
-    // `isDeferredContext`, beside the function-like kinds and the property declaration.
-    SyntaxKind.TypeQuery,
-    // `isConstAssertion`.
-    SyntaxKind.AsExpression,
-    SyntaxKind.TypeAssertionExpression,
-    // `isSelfReferenceLocation` reads the parameter, the function, class, interface, enum and module
-    // declarations and the type aliases: all above.
   ];
-  const table = new Uint8Array(SyntaxKind.Count);
-  for (const kind of kinds) table[kind] = 1;
+  for (const kind of switchKinds) table[kind]! |= StopFlags.SwitchCase;
+  const deferredKinds: SyntaxKind[] = [
+    SyntaxKind.ArrowFunction,
+    SyntaxKind.FunctionExpression,
+    SyntaxKind.FunctionDeclaration,
+    SyntaxKind.MethodDeclaration,
+    SyntaxKind.Constructor,
+    SyntaxKind.GetAccessor,
+    SyntaxKind.SetAccessor,
+    SyntaxKind.TypeQuery,
+    SyntaxKind.PropertyDeclaration,
+  ];
+  for (const kind of deferredKinds) table[kind]! |= StopFlags.Deferred;
+  const selfRefKinds: SyntaxKind[] = [
+    SyntaxKind.Parameter,
+    SyntaxKind.FunctionDeclaration,
+    SyntaxKind.ClassDeclaration,
+    SyntaxKind.InterfaceDeclaration,
+    SyntaxKind.EnumDeclaration,
+    SyntaxKind.TypeAliasDeclaration,
+    SyntaxKind.JSTypeAliasDeclaration,
+    SyntaxKind.ModuleDeclaration,
+  ];
+  for (const kind of selfRefKinds) table[kind]! |= StopFlags.SelfRef;
+  table[SyntaxKind.AsExpression]! |= StopFlags.ConstAssert;
+  table[SyntaxKind.TypeAssertionExpression]! |= StopFlags.ConstAssert;
+  table[SyntaxKind.ModuleDeclaration]! |= StopFlags.SkipOwnName;
+  table[SyntaxKind.EnumDeclaration]! |= StopFlags.SkipOwnName;
   return table;
 }
 

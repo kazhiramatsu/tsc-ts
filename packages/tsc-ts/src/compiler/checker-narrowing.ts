@@ -778,6 +778,10 @@ export function getTypeAtFlowNode(c: Checker, f: FlowState, start: FlowNode): Ty
     f.incomplete = false;
     return f.initialType;
   }
+  return getTypeAtFlowNodeWorker(c, f, start);
+}
+
+function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Type {
   if (f.depth === 2000) {
     c.flowAnalysisDisabled = true;
     c.flowAnalysisDisabledBody = getContainingFlowBody(f.reference);
@@ -886,103 +890,107 @@ export function getTypeAtFlowNode(c: Checker, f: FlowState, start: FlowNode): Ty
     let hit = 0;
     let hitType: Type | undefined = undefined;
     let hitSkippedShared = false;
-    if (memo && !f.memoBlocked && walk === undefined) {
-      const e = c.flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
-      if (
-        e.flow === flow &&
-        e.symbol === f.memoSymbol &&
-        e.declaredType === f.declaredType &&
-        e.initialType === f.initialType &&
-        e.flowContainer === f.flowContainer
-      ) {
-        hit = tryApplyFlowMemoHit(c, f, e, frameSteps);
-        if (hit !== 0) {
-          if ((e.flags & 2) !== 0) frameClearedShared = true;
-          if (hit === 1) {
-            if (e.sharedCount !== 0 || sharedFlow !== undefined) hitSkippedShared = true;
-            sharedFlow = undefined;
-          } else if ((e.flags & 2) !== 0) {
-            sharedFlow = undefined;
-          }
-          if (frameSteps < flowWalkAnchorSteps && frameSteps + e.frameSteps - 1 >= flowWalkAnchorSteps) f.anchorSteps++;
-          frameSteps += e.frameSteps - 1;
-          hitType = complete(f, e.type!);
-        }
-      }
-    }
-    if (hitType !== undefined) {
-      t = hitType;
-    } else if (
-      walk !== undefined &&
-      flow === walk.start &&
-      c.flowLoopStack.length === 0 &&
-      c.flowReduceLabels.length === 0 &&
-      c.inlineLevel === 0 &&
-      f.depth + walk.depth - 1 <= 2000
-    ) {
-      if (f.depth + walk.depth - 1 > f.maxDepth) f.maxDepth = f.depth + walk.depth - 1;
-      t = complete(f, walk.type);
-    } else if ((flags & FlowFlags.Assignment) !== 0) {
-      const assigned = getTypeAtFlowAssignment(c, f, flow);
-      if (assigned === undefined) {
-        flow = flow.antecedent!;
-        continue;
-      }
-      t = assigned;
-    } else if ((flags & FlowFlags.Call) !== 0) {
-      const narrowed = getTypeAtFlowCall(c, f, flow);
-      if (narrowed === undefined) {
-        flow = flow.antecedent!;
-        continue;
-      }
-      t = narrowed;
-    } else if ((flags & FlowFlags.Condition) !== 0) t = getTypeAtFlowCondition(c, f, flow);
-    else if ((flags & FlowFlags.SwitchClause) !== 0) t = getTypeAtSwitchClause(c, f, flow as FlowSwitchClause);
-    else if ((flags & FlowFlags.BranchLabel) !== 0) {
-      const antecedents = getBranchLabelAntecedents(c, flow);
-      if (antecedents.length === 1) {
-        flow = antecedents[0]!;
-        continue;
-      }
-      t = getTypeAtFlowBranchLabel(c, f, antecedents);
-    } else if ((flags & FlowFlags.LoopLabel) !== 0) {
-      const antecedents = flow.antecedents!;
-      if (antecedents.length === 1) {
-        flow = antecedents[0]!;
-        continue;
-      }
-      t = getTypeAtFlowLoopLabel(c, f, flow);
-    } else if ((flags & FlowFlags.ArrayMutation) !== 0) {
-      const mutated = getTypeAtFlowArrayMutation(c, f, flow);
-      if (mutated === undefined) {
-        flow = flow.antecedent!;
-        continue;
-      }
-      t = mutated;
-    } else if ((flags & FlowFlags.ReduceLabel) !== 0) {
-      c.flowReduceLabels.push(flow as FlowReduceLabel);
-      t = getTypeAtFlowNode(c, f, flow.antecedent!);
-      c.flowReduceLabels.pop();
-    } else if ((flags & FlowFlags.Start) !== 0) {
-      // Continue with the containing function's flow when the reference is captured.
-      const container = flow.node;
-      if (
-        container !== undefined &&
-        container !== f.flowContainer &&
-        f.reference.kind !== SyntaxKind.PropertyAccessExpression &&
-        f.reference.kind !== SyntaxKind.ElementAccessExpression &&
-        !(f.reference.kind === SyntaxKind.ThisKeyword && container.kind !== SyntaxKind.ArrowFunction)
-      ) {
-        const outer = getFlowNode(container);
-        if (outer !== undefined) {
-          flow = outer;
-          continue;
-        }
-      }
+    if (flags === FlowFlags.Start && (flow.node === undefined || flow.node === f.flowContainer)) {
       t = complete(f, f.initialType);
     } else {
-      // Unreachable code; errors are reported by the binder.
-      t = complete(f, convertAutoToAny(c, f.declaredType));
+      if (memo && !f.memoBlocked && walk === undefined) {
+        const e = c.flowMemo[(Math.imul(flow.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
+        if (
+          e.flow === flow &&
+          e.symbol === f.memoSymbol &&
+          e.declaredType === f.declaredType &&
+          e.initialType === f.initialType &&
+          e.flowContainer === f.flowContainer
+        ) {
+          hit = tryApplyFlowMemoHit(c, f, e, frameSteps);
+          if (hit !== 0) {
+            if ((e.flags & 2) !== 0) frameClearedShared = true;
+            if (hit === 1) {
+              if (e.sharedCount !== 0 || sharedFlow !== undefined) hitSkippedShared = true;
+              sharedFlow = undefined;
+            } else if ((e.flags & 2) !== 0) {
+              sharedFlow = undefined;
+            }
+            if (frameSteps < flowWalkAnchorSteps && frameSteps + e.frameSteps - 1 >= flowWalkAnchorSteps) f.anchorSteps++;
+            frameSteps += e.frameSteps - 1;
+            hitType = complete(f, e.type!);
+          }
+        }
+      }
+      if (hitType !== undefined) {
+        t = hitType;
+      } else if (
+        walk !== undefined &&
+        flow === walk.start &&
+        c.flowLoopStack.length === 0 &&
+        c.flowReduceLabels.length === 0 &&
+        c.inlineLevel === 0 &&
+        f.depth + walk.depth - 1 <= 2000
+      ) {
+        if (f.depth + walk.depth - 1 > f.maxDepth) f.maxDepth = f.depth + walk.depth - 1;
+        t = complete(f, walk.type);
+      } else if ((flags & FlowFlags.Assignment) !== 0) {
+        const assigned = getTypeAtFlowAssignment(c, f, flow);
+        if (assigned === undefined) {
+          flow = flow.antecedent!;
+          continue;
+        }
+        t = assigned;
+      } else if ((flags & FlowFlags.Call) !== 0) {
+        const narrowed = getTypeAtFlowCall(c, f, flow);
+        if (narrowed === undefined) {
+          flow = flow.antecedent!;
+          continue;
+        }
+        t = narrowed;
+      } else if ((flags & FlowFlags.Condition) !== 0) t = getTypeAtFlowCondition(c, f, flow);
+      else if ((flags & FlowFlags.SwitchClause) !== 0) t = getTypeAtSwitchClause(c, f, flow as FlowSwitchClause);
+      else if ((flags & FlowFlags.BranchLabel) !== 0) {
+        const antecedents = getBranchLabelAntecedents(c, flow);
+        if (antecedents.length === 1) {
+          flow = antecedents[0]!;
+          continue;
+        }
+        t = getTypeAtFlowBranchLabel(c, f, antecedents);
+      } else if ((flags & FlowFlags.LoopLabel) !== 0) {
+        const antecedents = flow.antecedents!;
+        if (antecedents.length === 1) {
+          flow = antecedents[0]!;
+          continue;
+        }
+        t = getTypeAtFlowLoopLabel(c, f, flow);
+      } else if ((flags & FlowFlags.ArrayMutation) !== 0) {
+        const mutated = getTypeAtFlowArrayMutation(c, f, flow);
+        if (mutated === undefined) {
+          flow = flow.antecedent!;
+          continue;
+        }
+        t = mutated;
+      } else if ((flags & FlowFlags.ReduceLabel) !== 0) {
+        c.flowReduceLabels.push(flow as FlowReduceLabel);
+        t = getTypeAtFlowNode(c, f, flow.antecedent!);
+        c.flowReduceLabels.pop();
+      } else if ((flags & FlowFlags.Start) !== 0) {
+        // Continue with the containing function's flow when the reference is captured.
+        const container = flow.node;
+        if (
+          container !== undefined &&
+          container !== f.flowContainer &&
+          f.reference.kind !== SyntaxKind.PropertyAccessExpression &&
+          f.reference.kind !== SyntaxKind.ElementAccessExpression &&
+          !(f.reference.kind === SyntaxKind.ThisKeyword && container.kind !== SyntaxKind.ArrowFunction)
+        ) {
+          const outer = getFlowNode(container);
+          if (outer !== undefined) {
+            flow = outer;
+            continue;
+          }
+        }
+        t = complete(f, f.initialType);
+      } else {
+        // Unreachable code; errors are reported by the binder.
+        t = complete(f, convertAutoToAny(c, f.declaredType));
+      }
     }
     const height = f.maxDepth - f.depth + 1;
     let keep = false;
@@ -2929,6 +2937,25 @@ function getBaseConstraintOrType(c: Checker, t: Type): Type {
 // ---- References
 
 export function isMatchingReference(c: Checker, source: Node, target: Node): boolean {
+  if (source.kind === SyntaxKind.Identifier && target.kind === SyntaxKind.Identifier) {
+    const sText = (source as Identifier).text;
+    const tText = (target as Identifier).text;
+    if (sText !== 'this') {
+      if (source === target) return true;
+      if (sText !== tText) {
+        const sSym = c.resolvedSymbols.get(source.id);
+        if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
+        const tSym = c.resolvedSymbols.get(target.id);
+        if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
+      } else {
+        const sSym = c.resolvedSymbols.get(source.id);
+        if (sSym !== undefined) {
+          const tSym = c.resolvedSymbols.get(target.id);
+          if (tSym !== undefined) return sSym === tSym;
+        }
+      }
+    }
+  }
   // A declaration's symbol has the declaration's name, and an identifier's text is its name: an
   // identifier never refers to the variable or binding element of a declaration of another name.
   if (

@@ -457,20 +457,16 @@ export function compareCodePoints(a: string, b: string): number {
   const bLength = b.length | 0;
   const length = aLength < bLength ? aLength : bLength;
   for (let i = 0; i < length; i++) {
-    const x = a.charCodeAt(i) | 0;
-    const y = b.charCodeAt(i) | 0;
-    if (x !== y) return x < 0xd800 && y < 0xd800 ? (x < y ? -1 : 1) : compareUnitsAsCodePoints(x, y);
+    let x = a.charCodeAt(i) | 0;
+    let y = b.charCodeAt(i) | 0;
+    if (x !== y) {
+      if (x >= 0xd800 && x <= 0xdfff) x += 0x10000;
+      if (y >= 0xd800 && y <= 0xdfff) y += 0x10000;
+      return x < y ? -1 : 1;
+    }
   }
   // Different strings with a common prefix of the shorter one's length differ in length.
   return aLength < bLength ? -1 : 1;
-}
-
-/** Orders two different UTF-16 units as the code points they start. */
-function compareUnitsAsCodePoints(x: number, y: number): number {
-  // Surrogates encode code points above every other UTF-16 unit.
-  if (x >= 0xd800 && x <= 0xdfff) x += 0x10000;
-  if (y >= 0xd800 && y <= 0xdfff) y += 0x10000;
-  return x < y ? -1 : 1;
 }
 
 function compareArgs(a: readonly string[], b: readonly string[]): number {

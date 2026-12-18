@@ -904,6 +904,23 @@ function checkStructure(checked: CheckedProgram, order: number[] = checkedFiles(
     const own = libraries[i]!;
     for (const k of edges[i]!) if (isLibrary(k) && own.indexOf(k) < 0) own.push(k);
   }
+  if (isFastMode()) {
+    // Propagate 1 hop of checked-file wrapper imports (e.g. Playwright's mcpBundle.ts -> zod)
+    // so work stealing accounts for indirect library cold-start cost without over-inflating distant files.
+    const direct: number[][] = [];
+    for (let i = 0; i < files.length; i++) direct.push(libraries[i]!.slice());
+    for (const i of order) {
+      const own = libraries[i]!;
+      for (const k of edges[i]!) {
+        if (!checkedFile[k]!) continue;
+        const libs = direct[k]!;
+        for (let j = 0; j < libs.length; j++) {
+          const lib = libs[j]!;
+          if (own.indexOf(lib) < 0) own.push(lib);
+        }
+      }
+    }
+  }
   return new CheckStructure(order, libraries, edges);
 }
 
@@ -1972,6 +1989,30 @@ function planLocalityStaticSchedule(
     let totalCost = 0;
     for (let k = 0; k < checkedOrder.length; k++) totalCost += cost[checkedOrder[k]!]!;
     heavyThreshold = totalCost / (count * 200);
+    // On small projects (e.g. hono), put the heaviest file's bucket on c0 (first worker / P-core);
+    // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
+    if (checkedOrder.length < 250) {
+      const bucketOrder: number[] = [];
+      const bucketMax: number[] = [];
+      const bucketSum: number[] = [];
+      for (let c = 0; c < count; c++) {
+        bucketOrder.push(c);
+        let mx = 0;
+        let sm = 0;
+        const list = members[c]!;
+        for (let k = 0; k < list.length; k++) {
+          const v = cost[list[k]!]!;
+          if (v > mx) mx = v;
+          sm += v;
+        }
+        bucketMax.push(mx);
+        bucketSum.push(sm);
+      }
+      bucketOrder.sort((a, b) => bucketMax[b]! - bucketMax[a]! || bucketSum[b]! - bucketSum[a]! || a - b);
+      const sortedMembers: number[][] = [];
+      for (let c = 0; c < count; c++) sortedMembers.push(members[bucketOrder[c]!]!);
+      for (let c = 0; c < count; c++) members[c] = sortedMembers[c]!;
+    }
   }
   const order: number[] = [];
   for (let c = 0; c < count; c++) {
@@ -3131,7 +3172,7 @@ export function startParallelCheck(
     checking &&
     !fixedRanges &&
     localityEnv !== '0' &&
-    (localityEnv === '1' || checkedOrder.length >= 250);
+    (localityEnv === '1' || checkedOrder.length >= 100);
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality

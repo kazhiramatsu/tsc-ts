@@ -180,10 +180,13 @@ import {
   InstantiatedSymbol,
   InternalSymbolName,
   setDeclarations,
-  type Symbol,
+  Symbol,
   SymbolFlags,
   type SymbolTable,
 } from './symbol.js';
+
+/** Sentinel stored in union/intersection property caches for negative lookups so repeated misses avoid rescanning all constituents. */
+const missingUnionProperty: Symbol = new Symbol(SymbolFlags.None, '');
 
 // ---- Resolution
 
@@ -546,41 +549,67 @@ export class PendingInstantiatedMembers extends PendingMembers {
     if (st === MemberState.Skipped) return undefined;
     const source = this.sourceMembers[pos]!;
     if (st === MemberState.Kept) {
-      if (first === undefined) {
-        this.firstInstantiated = source;
-        this.firstPos = pos;
-      } else if (second === undefined) {
-        this.secondInstantiated = source;
-        this.secondPos = pos;
-      }
-      return source;
+      if (first !== undefined && second !== undefined) return source;
+      return this.ownMemberCacheKept(pos, source, first === undefined);
     }
-    let byPos = this.instantiatedByPos;
+    const byPos = this.instantiatedByPos;
     if (byPos !== undefined) {
       const known = byPos[pos];
       if (known !== undefined) return known;
     }
+    return this.ownMemberInstantiate(pos, source);
+  }
+
+  private ownMemberCacheKept(pos: number, source: Symbol, toFirst: boolean): Symbol {
+    pos = pos | 0;
+    if (toFirst) {
+      this.firstInstantiated = source;
+      this.firstPos = pos;
+    } else {
+      this.secondInstantiated = source;
+      this.secondPos = pos;
+    }
+    return source;
+  }
+
+  private ownMemberInstantiate(pos: number, source: Symbol): Symbol {
+    pos = pos | 0;
     const symbol = newInstantiatedSymbol(this.c, source, this.mapper);
-    if (first === undefined) {
+    if (this.firstInstantiated === undefined) {
       this.firstInstantiated = symbol;
       this.firstPos = pos;
       return symbol;
     }
-    if (second === undefined) {
+    if (this.secondInstantiated === undefined) {
       this.secondInstantiated = symbol;
       this.secondPos = pos;
       return symbol;
     }
-    if (byPos === undefined) this.instantiatedByPos = byPos = new Array<Symbol | undefined>(this.sourceMembers.length);
+    let byPos = this.instantiatedByPos;
+    if (byPos === undefined) {
+      const n = this.sourceMembers.length;
+      byPos = new Array<Symbol | undefined>(n);
+      for (let i = 0; i < n; i = (i + 1) | 0) byPos[i] = undefined;
+      this.instantiatedByPos = byPos;
+    }
     byPos[pos] = symbol;
     return symbol;
   }
 
   get(name: string): Symbol | undefined {
+    const first = this.firstInstantiated;
+    if (first !== undefined && first.name === name) return first;
+    const second = this.secondInstantiated;
+    if (second !== undefined && second.name === name) return second;
+    if (this.baseCount === 0) return this.ownMember(name);
+    return this.getSlow(name);
+  }
+
+  private getSlow(name: string): Symbol | undefined {
     let existing = this.ownMember(name);
     // Own members have value flags (pendingInstantiatedTable), so no base replaces them.
+    if (existing !== undefined) return existing;
     const count = this.baseCount;
-    if (existing !== undefined || count === 0) return existing;
     // addInheritedMembers: a base property replaces a missing or non-value member.
     for (let i = 0; i < count; i++) {
       if (existing !== undefined && (existing.flags & SymbolFlags.Value) !== 0) break;
@@ -912,11 +941,15 @@ export class PropertyMembers extends PendingMembers {
     const properties = this.materializedProperties!;
     const names = this.names;
     if (names === undefined) {
-      for (const p of properties) if (p.name === name) return p;
+      const len = properties.length;
+      for (let i = 0; i < len; i = (i + 1) | 0) {
+        const p = properties[i]!;
+        if (p.name === name) return p;
+      }
       return undefined;
     }
     const position = names.positions.get(name);
-    return position !== undefined ? properties[position] : undefined;
+    return position !== undefined ? properties[position | 0] : undefined;
   }
 
   has(name: string): number {
@@ -2309,8 +2342,15 @@ export function hasPropertyOfTypeEx(
     const inter = t as UnionOrIntersectionType;
     const known = sideOf(c, inter).membersOf;
     if (known !== undefined) {
-      if (known.propertyCacheWithoutFunctionPropertyAugment?.has(name) === true) return true;
-      if (!skipObjectFunctionPropertyAugment && known.propertyCache?.has(name) === true) return true;
+      const noAug = known.propertyCacheWithoutFunctionPropertyAugment?.get(name);
+      if (noAug !== undefined) {
+        if (noAug !== missingUnionProperty) return true;
+        if (skipObjectFunctionPropertyAugment) return false;
+      }
+      if (!skipObjectFunctionPropertyAugment) {
+        const aug = known.propertyCache?.get(name);
+        if (aug !== undefined) return aug !== missingUnionProperty;
+      }
     }
     const types = inter.types;
     for (let i = 0; i < types.length; i++) {
@@ -2347,22 +2387,103 @@ export function getPropertyOfTypeEx(
   skipObjectFunctionPropertyAugment: boolean,
   includeTypeOnlyMembers: boolean,
 ): Symbol | undefined {
-  if (
-    t.flags === TypeFlags.Object &&
-    (t.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved
-  ) {
-    const resolved = t as StructuredType;
-    const pending = resolved.pendingMembers;
-    if (pending === undefined) {
-      const members = resolved.membersValue;
-      const symbol = members !== undefined ? members.get(name) : undefined;
-      if (symbol !== undefined) {
+  const flags = t.flags;
+  if (flags === TypeFlags.Object) {
+    if ((t.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved) {
+      const resolved = t as StructuredType;
+      const pending = resolved.pendingMembers;
+      if (pending === undefined) {
+        const members = resolved.membersValue;
+        const symbol = members !== undefined ? members.get(name) : undefined;
+        if (symbol !== undefined) {
+          if (includeTypeOnlyMembers) return symbol;
+          const tSym = t.symbol;
+          if (
+            (tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) &&
+            (symbol.flags & SymbolFlags.Value) !== 0
+          )
+            return symbol;
+        } else if (skipObjectFunctionPropertyAugment) {
+          return undefined;
+        } else {
+          const allAug = c.augmentMemberNames;
+          if (allAug !== undefined && !allAug.has(name)) return undefined;
+        }
+      } else {
+        return getPropertyOfPendingMembers(
+          c,
+          resolved,
+          pending,
+          name,
+          skipObjectFunctionPropertyAugment,
+          includeTypeOnlyMembers,
+        );
+      }
+    }
+  } else if ((flags & TypeFlags.Union) !== 0 && (t.objectFlags & ObjectFlags.ContainsIntersections) === 0) {
+    return getPropertyOfUnionOrIntersectionType(
+      c,
+      t as UnionOrIntersectionType,
+      name,
+      skipObjectFunctionPropertyAugment,
+    );
+  }
+  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function getPropertyOfPendingMembers(
+  c: Checker,
+  t: StructuredType,
+  pending: PendingMembers,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  if (pending instanceof PendingInstantiatedMembers) {
+    let hit = pending.firstInstantiated;
+    if (hit === undefined || hit.name !== name) {
+      const second = pending.secondInstantiated;
+      hit = second !== undefined && second.name === name ? second : undefined;
+    }
+    if (hit === undefined) {
+      const position = pending.positions.get(name);
+      if (position === undefined) {
+        if (pending.baseCount === 0) {
+          if (skipObjectFunctionPropertyAugment) return undefined;
+          const allAug = c.augmentMemberNames;
+          if (allAug !== undefined && !allAug.has(name)) return undefined;
+        }
+      } else {
+        const pos = position | 0;
+        const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+        const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+        if (st === MemberState.Kept && pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) {
+          hit = pending.sourceMembers[pos]!;
+        } else if (st === MemberState.Instantiated) {
+          const byPos = pending.instantiatedByPos;
+          if (byPos !== undefined) hit = byPos[pos];
+        } else if (st === MemberState.Skipped && pending.baseCount === 0) {
+          if (skipObjectFunctionPropertyAugment) return undefined;
+          const allAug = c.augmentMemberNames;
+          if (allAug !== undefined && !allAug.has(name)) return undefined;
+        }
+      }
+    }
+    if (hit !== undefined) {
+      if (includeTypeOnlyMembers) return hit;
+      const tSym = t.symbol;
+      if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+        return hit;
+    }
+  } else if (pending instanceof PropertyMembers) {
+    const names = pending.names;
+    if (names !== undefined) {
+      const position = names.positions.get(name);
+      if (position !== undefined) {
+        const symbol = pending.materializedProperties![position | 0]!;
         if (includeTypeOnlyMembers) return symbol;
         const tSym = t.symbol;
-        if (
-          (tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) &&
-          (symbol.flags & SymbolFlags.Value) !== 0
-        )
+        if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (symbol.flags & SymbolFlags.Value) !== 0)
           return symbol;
       } else if (skipObjectFunctionPropertyAugment) {
         return undefined;
@@ -2370,24 +2491,18 @@ export function getPropertyOfTypeEx(
         const allAug = c.augmentMemberNames;
         if (allAug !== undefined && !allAug.has(name)) return undefined;
       }
-    } else if (pending instanceof PendingInstantiatedMembers) {
-      let hit = pending.firstInstantiated;
-      if (hit === undefined || hit.name !== name) {
-        const second = pending.secondInstantiated;
-        hit = second !== undefined && second.name === name ? second : undefined;
-      }
-      if (hit !== undefined) {
-        if (includeTypeOnlyMembers) return hit;
-        const tSym = t.symbol;
-        if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
-          return hit;
-      } else if (pending.baseCount === 0 && !pending.positions.has(name)) {
-        if (skipObjectFunctionPropertyAugment) return undefined;
-        const allAug = c.augmentMemberNames;
-        if (allAug !== undefined && !allAug.has(name)) return undefined;
-      }
     }
   }
+  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function getPropertyOfTypeExSlow(
+  c: Checker,
+  t: Type,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
   if (t.flags !== TypeFlags.Object || (t.objectFlags & ObjectFlags.Mapped) !== 0) {
     if (!isOwnReducedApparentType(t)) t = getReducedApparentTypeWorker(c, t);
   }
@@ -2698,30 +2813,69 @@ export function getUnionOrIntersectionProperty(
   name: string,
   skipObjectFunctionPropertyAugment: boolean,
 ): Symbol | undefined {
+  if ((t.objectFlags & ObjectFlags.SideState) === 0) {
+    const known = t.membersOf;
+    if (known !== undefined) {
+      const cache = skipObjectFunctionPropertyAugment
+        ? known.propertyCacheWithoutFunctionPropertyAugment
+        : known.propertyCache;
+      if (cache !== undefined) {
+        const cached = cache.get(name);
+        if (cached !== undefined) return cached === missingUnionProperty ? undefined : cached;
+      }
+      if (!skipObjectFunctionPropertyAugment) {
+        const noAug = known.propertyCacheWithoutFunctionPropertyAugment;
+        if (noAug !== undefined) {
+          const withoutAugment = noAug.get(name);
+          if (
+            withoutAugment !== undefined &&
+            withoutAugment !== missingUnionProperty &&
+            (withoutAugment.checkFlags & CheckFlags.Partial) === 0
+          )
+            return withoutAugment;
+        }
+      }
+    }
+  }
+  return getUnionOrIntersectionPropertyMiss(c, t, name, skipObjectFunctionPropertyAugment);
+}
+
+function getUnionOrIntersectionPropertyMiss(
+  c: Checker,
+  t: UnionOrIntersectionType,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+): Symbol | undefined {
   const known = sideOf(c, t).membersOf;
-  if (known !== undefined) {
+  if (known !== undefined && (t.objectFlags & ObjectFlags.SideState) !== 0) {
     const cached = (
       skipObjectFunctionPropertyAugment ? known.propertyCacheWithoutFunctionPropertyAugment : known.propertyCache
     )?.get(name);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return cached === missingUnionProperty ? undefined : cached;
     if (!skipObjectFunctionPropertyAugment) {
       const withoutAugment = known.propertyCacheWithoutFunctionPropertyAugment?.get(name);
-      if (withoutAugment !== undefined && (withoutAugment.checkFlags & CheckFlags.Partial) === 0) return withoutAugment;
+      if (
+        withoutAugment !== undefined &&
+        withoutAugment !== missingUnionProperty &&
+        (withoutAugment.checkFlags & CheckFlags.Partial) === 0
+      )
+        return withoutAugment;
     }
   }
   const prop = createUnionOrIntersectionProperty(c, t, name, skipObjectFunctionPropertyAugment);
-  if (prop !== undefined) {
+  if (prop !== undefined || t.types.length >= 4 || known !== undefined) {
     // Creating the property may have created the holder and its caches.
     const side = unionOrIntersectionMembers(sideOf(c, t));
     let cache = skipObjectFunctionPropertyAugment
       ? side.propertyCacheWithoutFunctionPropertyAugment
       : side.propertyCache;
     if (cache === undefined) {
+      if (prop === undefined && t.types.length < 4) return undefined;
       cache = new Map<string, Symbol>();
       if (skipObjectFunctionPropertyAugment) side.propertyCacheWithoutFunctionPropertyAugment = cache;
       else side.propertyCache = cache;
     }
-    cache.set(name, prop);
+    cache.set(name, prop ?? missingUnionProperty);
   }
   return prop;
 }

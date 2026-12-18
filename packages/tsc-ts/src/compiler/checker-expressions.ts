@@ -566,7 +566,7 @@ function isSameScopedBindingElement(node: Node, declaration: Node): boolean {
 
 /** Whether `node` is the `this` of `typeof this` or `typeof this.x`, which parses as an identifier. */
 export function isThisInTypeQuery(node: Node): boolean {
-  if (node.kind !== SyntaxKind.Identifier || getText(node) !== 'this') return false;
+  if (node.kind !== SyntaxKind.Identifier || (node as Identifier).text !== 'this') return false;
   let current = node;
   while (current.parent!.kind === SyntaxKind.QualifiedName && (current.parent as QualifiedName).left === current)
     current = current.parent!;

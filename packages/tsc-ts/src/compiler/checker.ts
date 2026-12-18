@@ -1205,12 +1205,26 @@ export class Checker implements TypeChecking {
 
   /** The rarely used links of `symbol`, created on first use. */
   symbolLinks(symbol: Symbol): SymbolLinks {
+    const sid = symbol.id | 0;
+    if (sid === 0) return this.createSymbolLinksForNew(symbol);
+    const links = this.symbolLinkTable.get(sid);
+    if (links !== undefined) return links;
+    return this.createSymbolLinks(sid);
+  }
+
+  private createSymbolLinksForNew(symbol: Symbol): SymbolLinks {
     const id = getSymbolId(symbol);
     let links = this.symbolLinkTable.get(id);
     if (links === undefined) {
       links = new SymbolLinks();
       this.symbolLinkTable.set(id, links);
     }
+    return links;
+  }
+
+  private createSymbolLinks(id: number): SymbolLinks {
+    const links = new SymbolLinks();
+    this.symbolLinkTable.set(id | 0, links);
     return links;
   }
 
@@ -1221,12 +1235,15 @@ export class Checker implements TypeChecking {
 
   /** The rarely used links of `node`, created on first use. */
   nodeLinks(node: Node): NodeLinks {
-    const id = node.id;
-    let links = this.nodeLinkTable.get(id);
-    if (links === undefined) {
-      links = new NodeLinks();
-      this.nodeLinkTable.set(id, links);
-    }
+    const id = node.id | 0;
+    const links = this.nodeLinkTable.get(id);
+    if (links !== undefined) return links;
+    return this.createNodeLinks(id);
+  }
+
+  private createNodeLinks(id: number): NodeLinks {
+    const links = new NodeLinks();
+    this.nodeLinkTable.set(id | 0, links);
     return links;
   }
 

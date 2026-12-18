@@ -217,37 +217,24 @@ export function instantiateTypeWithAlias(
   const typeFlags = type.flags;
   const isTypeParam = (typeFlags & TypeFlags.TypeParameter) !== 0;
   if (!isTypeParam) {
-    // `couldContainTypeVariables`, answered here when the type's own flags decide it. Aliases with type
-    // arguments may be copied with new arguments even when the type itself has no type variables.
-    let could = false;
+    // `couldContainTypeVariables`, answered here when the type's own flags decide it.
     if ((typeFlags & TypeFlags.StructuredOrInstantiable) !== 0) {
       const objectFlags = type.objectFlags;
-      could =
-        (objectFlags & ObjectFlags.CouldContainTypeVariablesComputed) !== 0
-          ? (objectFlags & ObjectFlags.CouldContainTypeVariables) !== 0
-          : couldContainTypeVariables(c, type);
+      if ((objectFlags & ObjectFlags.CouldContainTypeVariablesComputed) === 0)
+        return instantiateTypeWithAliasSlow(c, type, mapper, alias, false, false);
+      if ((objectFlags & ObjectFlags.CouldContainTypeVariables) === 0) {
+        if (type.alias === undefined) return type;
+        return instantiateTypeWithAliasSlow(c, type, mapper, alias, false, true);
+      }
+    } else if (type.alias === undefined) {
+      return type;
+    } else {
+      return instantiateTypeWithAliasSlow(c, type, mapper, alias, false, true);
     }
-    if (!could && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type))) return type;
   }
-  if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000) {
-    // Probably infinitely expanding generic types; stop with the error type, naming the types whose
-    // instantiations nest three or more times. The hit is recorded with every other limit hit, reported
-    // or suppressed, because it primes this checker's caches.
-    c.instantiationLimitHits++;
-    if (c.onInstantiationLimit !== undefined) c.onInstantiationLimit();
-    const circularTypeNames = getCircularTypeNames(c);
-    if (circularTypeNames.length === 1)
-      c.error(c.currentNode, Diagnostics.Instantiations_of_type_0_appear_infinitely_circular, circularTypeNames[0]!);
-    else if (circularTypeNames.length > 1)
-      c.error(
-        c.currentNode,
-        Diagnostics.Instantiations_of_the_following_types_appear_infinitely_circular_Colon_0,
-        quotedAndCommaSeparated(circularTypeNames),
-      );
-    else c.error(c.currentNode, Diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite);
-    return c.errorType;
-  }
-  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array/ArrayToSingle mappers skip
+  if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
+    return instantiateTypeWithAliasLimit(c);
+  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array mappers skip
   // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
   if (isTypeParam && c.fastMode) {
     const mk = mapper.mapperKind | 0;
@@ -256,31 +243,113 @@ export function instantiateTypeWithAlias(
       const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
       return tp === sm.source ? sm.target : tp;
     }
-    if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) return getMappedType(type, mapper);
+    if (mk === TypeMapperKind.Array) {
+      const am = mapper as ArrayTypeMapper;
+      const sources = am.sources;
+      const targets = am.targets;
+      const slen = sources.length;
+      if (targets.length === slen) {
+        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+        if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+        if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
+        if (slen === 3)
+          return tp === sources[0]
+            ? targets[0]!
+            : tp === sources[1]
+              ? targets[1]!
+              : tp === sources[2]
+                ? targets[2]!
+                : tp;
+      }
+    }
   }
   const index = mapper.activeSlot | 0;
+  if (index !== -1 && alias === undefined) {
+    const cache = c.activeMapperCaches[index]!;
+    const k = type.id | 0;
+    const slots = cache.slots;
+    const i0 = (k ^ (k >>> 15)) & cache.mask;
+    const p0 = i0 << 1;
+    if ((slots[p0]! | 0) === cache.gen) {
+      if ((slots[p0 + 1]! | 0) === k) return cache.values[i0]!;
+      return instantiateTypeWithAliasMiss(c, type, mapper, undefined, isTypeParam, index, true);
+    }
+    return instantiateTypeWithAliasMiss(c, type, mapper, undefined, isTypeParam, index, false);
+  }
+  return instantiateTypeWithAliasMiss(c, type, mapper, alias, isTypeParam, index, false);
+}
+
+function instantiateTypeWithAliasLimit(c: Checker): Type {
+  // Probably infinitely expanding generic types; stop with the error type, naming the types whose
+  // instantiations nest three or more times. The hit is recorded with every other limit hit, reported
+  // or suppressed, because it primes this checker's caches.
+  c.instantiationLimitHits++;
+  if (c.onInstantiationLimit !== undefined) c.onInstantiationLimit();
+  const circularTypeNames = getCircularTypeNames(c);
+  if (circularTypeNames.length === 1)
+    c.error(c.currentNode, Diagnostics.Instantiations_of_type_0_appear_infinitely_circular, circularTypeNames[0]!);
+  else if (circularTypeNames.length > 1)
+    c.error(
+      c.currentNode,
+      Diagnostics.Instantiations_of_the_following_types_appear_infinitely_circular_Colon_0,
+      quotedAndCommaSeparated(circularTypeNames),
+    );
+  else c.error(c.currentNode, Diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite);
+  return c.errorType;
+}
+
+function instantiateTypeWithAliasSlow(
+  c: Checker,
+  type: Type,
+  mapper: TypeMapper,
+  alias: TypeAlias | undefined,
+  isTypeParam: boolean,
+  knownNoVars: boolean,
+): Type {
+  const could = knownNoVars ? false : couldContainTypeVariables(c, type);
+  if (!could && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type))) return type;
+  if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
+    return instantiateTypeWithAliasLimit(c);
+  const index = mapper.activeSlot | 0;
+  if (index !== -1 && alias === undefined) {
+    const cache = c.activeMapperCaches[index]!;
+    const cached = cache.getCachedType(type.id);
+    if (cached !== undefined) return cached;
+    return instantiateTypeWithAliasMiss(c, type, mapper, undefined, isTypeParam, index, false);
+  }
+  return instantiateTypeWithAliasMiss(c, type, mapper, alias, isTypeParam, index, false);
+}
+
+function instantiateTypeWithAliasMiss(
+  c: Checker,
+  type: Type,
+  mapper: TypeMapper,
+  alias: TypeAlias | undefined,
+  isTypeParam: boolean,
+  index: number,
+  checkProbe: boolean,
+): Type {
+  index = index | 0;
+  if (isTypeParam && c.fastMode) {
+    const mk = mapper.mapperKind | 0;
+    if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) return getMappedType(type, mapper);
+  }
   let depth = 0;
   let aliasCacheKey: string | undefined = undefined;
   if (index !== -1) {
-    let cached: Type | undefined = undefined;
     if (alias === undefined) {
-      const cache = c.activeMapperCaches[index]!;
-      const k = type.id | 0;
-      const slots = cache.slots;
-      const i0 = (k ^ (k >>> 15)) & cache.mask;
-      const p0 = i0 << 1;
-      if ((slots[p0]! | 0) === cache.gen) {
-        if ((slots[p0 + 1]! | 0) === k) return cache.values[i0]!;
-        cached = cache.getCachedType(k);
+      if (checkProbe) {
+        const cached = c.activeMapperCaches[index]!.getCachedType(type.id);
+        if (cached !== undefined) return cached;
       }
     } else {
       // The alias cache is keyed by the type and the alias; the key is built once, here, for the
       // lookup and the store below, since it is a string allocation on the hottest checker path.
       aliasCacheKey = type.id + aliasKey(alias);
       const cache = c.activeMapperAliasCaches[index];
-      if (cache !== undefined) cached = cache.get(aliasCacheKey);
+      const cached = cache !== undefined ? cache.get(aliasCacheKey) : undefined;
+      if (cached !== undefined) return cached;
     }
-    if (cached !== undefined) return cached;
   } else {
     // Leaf TypeParameter lookup on a top-level Simple/Array/ArrayToSingle mapper cannot recurse or touch any cache.
     if (isTypeParam) {
@@ -292,7 +361,18 @@ export function instantiateTypeWithAlias(
         const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
         return tp === sm.source ? sm.target : tp;
       }
-      if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) {
+      if (mk === TypeMapperKind.Array) {
+        c.instantiationCount++;
+        c.totalInstantiations++;
+        const am = mapper as ArrayTypeMapper;
+        const sources = am.sources;
+        const targets = am.targets;
+        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+        if (sources.length === 2 && targets.length === 2)
+          return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+        return am.map(tp);
+      }
+      if (mk === TypeMapperKind.ArrayToSingle) {
         c.instantiationCount++;
         c.totalInstantiations++;
         return getMappedType(type, mapper);
@@ -623,7 +703,7 @@ function getObjectTypeInstantiation(
   mapper: TypeMapper,
   alias: TypeAlias | undefined,
 ): Type {
-  if ((type.objectFlags & ObjectFlags.Reference) === 0 && c.withoutOuterTypeParameters.has(type.id)) return type;
+  if ((type.objectFlags & ObjectFlags.WithoutOuterTypeParameters) !== 0) return type;
   let declaration: Node;
   if ((type.objectFlags & ObjectFlags.Reference) !== 0) declaration = (type as TypeReference).node!;
   else if ((type.objectFlags & ObjectFlags.InstantiationExpressionType) !== 0)
@@ -661,11 +741,12 @@ function getObjectTypeInstantiation(
     links.outerTypeParameters = typeParameters;
   }
   if (typeParameters.length === 0) {
-    if ((type.objectFlags & ObjectFlags.Reference) === 0) c.withoutOuterTypeParameters.add(type.id);
+    if ((type.objectFlags & ObjectFlags.Reference) === 0) type.objectFlags |= ObjectFlags.WithoutOuterTypeParameters;
     return type;
   }
   const typeMapper = type.mapper;
-  const newAlias = alias ?? instantiateTypeAlias(c, type.alias, mapper);
+  const newAlias =
+    alias !== undefined ? alias : type.alias !== undefined ? instantiateTypeAlias(c, type.alias, mapper) : undefined;
   const singleSignature = (type.objectFlags & ObjectFlags.SingleSignatureType) !== 0;
   const generic = sideOf(c, target);
   let instantiations = generic.instantiations;

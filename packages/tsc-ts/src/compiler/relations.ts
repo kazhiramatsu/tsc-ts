@@ -392,7 +392,7 @@ export class Relation {
     }
     this.slots = slots;
     this.mask = mask;
-    this.growAt = (newCap * 5) >> 3;
+    this.growAt = (newCap * 5) >>> 3;
   }
 }
 
@@ -700,8 +700,9 @@ export function isSimpleTypeRelatedTo(
   // Every rule below that can succeed needs one of these target flags, one of these source flags, or
   // the wildcard source. Most pairs (objects, type parameters, intersections) have none of them; the
   // test is small enough to inline into callers.
+  const tFlags = target.flags;
   if (
-    (target.flags &
+    (tFlags &
       (TypeFlags.Any |
         TypeFlags.Unknown |
         TypeFlags.String |
@@ -713,14 +714,16 @@ export function isSimpleTypeRelatedTo(
         TypeFlags.ESSymbol |
         TypeFlags.Enum |
         TypeFlags.EnumLiteral |
-        TypeFlags.NonPrimitive |
-        TypeFlags.Union)) ===
+        TypeFlags.NonPrimitive)) ===
       0 &&
+    ((tFlags & TypeFlags.Union) === 0 ||
+      !c.strictNullChecks ||
+      (target as UnionType).types.length < 3 ||
+      ((target as UnionType).types[0]!.flags & TypeFlags.Undefined) === 0) &&
     (source.flags & (TypeFlags.Any | TypeFlags.Never | TypeFlags.Undefined | TypeFlags.Null)) === 0 &&
     source !== c.wildcardType
   )
     return false;
-  if (areEnumMembersOfDifferentValues(source, target)) return false;
   return isSimpleTypeRelatedToWorker(c, source, target, relation, reporter);
 }
 
@@ -731,6 +734,7 @@ function isSimpleTypeRelatedToWorker(
   relation: Relation,
   reporter: Relater | undefined,
 ): boolean {
+  if (areEnumMembersOfDifferentValues(source, target)) return false;
   const s = source.flags;
   const t = target.flags;
   if ((t & TypeFlags.Any) !== 0 || (s & TypeFlags.Never) !== 0 || source === c.wildcardType) return true;
@@ -840,17 +844,17 @@ function someTypeIsEmptyAnonymousObject(c: Checker, types: readonly Type[]): boo
 
 export function isUnknownLikeUnionType(c: Checker, t: Type): boolean {
   if (!c.strictNullChecks || (t.flags & TypeFlags.Union) === 0) return false;
+  const types = (t as UnionType).types;
+  if (
+    types.length < 3 ||
+    (types[0]!.flags & TypeFlags.Undefined) === 0 ||
+    (types[1]!.flags & TypeFlags.Null) === 0
+  )
+    return false;
   const side = sideOf(c, t);
   if ((side.objectFlags & ObjectFlags.IsUnknownLikeUnionComputed) === 0) {
     side.objectFlags |= ObjectFlags.IsUnknownLikeUnionComputed;
-    const types = typesOf(t);
-    if (
-      types.length >= 3 &&
-      (types[0]!.flags & TypeFlags.Undefined) !== 0 &&
-      (types[1]!.flags & TypeFlags.Null) !== 0 &&
-      someTypeIsEmptyAnonymousObject(c, types)
-    )
-      side.objectFlags |= ObjectFlags.IsUnknownLikeUnion;
+    if (someTypeIsEmptyAnonymousObject(c, types)) side.objectFlags |= ObjectFlags.IsUnknownLikeUnion;
   }
   return (side.objectFlags & ObjectFlags.IsUnknownLikeUnion) !== 0;
 }
@@ -1387,24 +1391,20 @@ export class Relater extends TypeComparer {
   ): Ternary {
     const c = this.c;
     if (originalSource === originalTarget) return Ternary.True;
-    // An object source and primitive target only need the simple check.
-    if ((originalSource.flags & TypeFlags.Object) !== 0 && (originalTarget.flags & TypeFlags.Primitive) !== 0) {
-      if (
-        (this.relation === c.comparableRelation &&
-          (originalTarget.flags & TypeFlags.Never) === 0 &&
-          isSimpleTypeRelatedTo(c, originalTarget, originalSource, this.relation, undefined)) ||
-        isSimpleTypeRelatedTo(c, originalSource, originalTarget, this.relation, reportErrors ? this : undefined)
-      )
-        return Ternary.True;
-      if (reportErrors)
-        this.reportErrorResults(originalSource, originalTarget, originalSource, originalTarget, headMessage);
-      return Ternary.False;
-    }
-    // Normalize: regular literals, non-deferred references, simplified types, resolved substitutions.
-    // Inline the common already-normalized cases (non-reference Object, intersection-free Union, non-normalizable flags).
     const sFlags = originalSource.flags;
-    const source =
-      ((sFlags & TypeFlags.Object) !== 0 && (originalSource.objectFlags & ObjectFlags.Reference) === 0) ||
+    const tFlags = originalTarget.flags;
+    // An object source and primitive target only need the simple check.
+    if ((sFlags & TypeFlags.Object) !== 0 && (tFlags & TypeFlags.Primitive) !== 0) {
+      return this.isRelatedToExObjPrim(originalSource, originalTarget, reportErrors, headMessage);
+    }
+    const sNorm =
+      ((sFlags & TypeFlags.Object) !== 0 &&
+        ((originalSource.objectFlags & ObjectFlags.Reference) === 0 ||
+          ((originalSource.objectFlags &
+            (ObjectFlags.IdenticalBaseTypeCalculated | ObjectFlags.IdenticalBaseTypeExists)) ===
+            ObjectFlags.IdenticalBaseTypeCalculated &&
+            (originalSource as TypeReference).node === undefined &&
+            ((originalSource as TypeReference).target!.objectFlags & ObjectFlags.Tuple) === 0))) ||
       ((sFlags & TypeFlags.Union) !== 0 && (originalSource.objectFlags & ObjectFlags.ContainsIntersections) === 0) ||
       (sFlags &
         (TypeFlags.Freshable |
@@ -1413,12 +1413,15 @@ export class Relater extends TypeComparer {
           TypeFlags.Intersection |
           TypeFlags.Substitution |
           TypeFlags.Simplifiable)) ===
-        0
-        ? originalSource
-        : getNormalizedType(c, originalSource, false);
-    const tFlags = originalTarget.flags;
-    let target =
-      ((tFlags & TypeFlags.Object) !== 0 && (originalTarget.objectFlags & ObjectFlags.Reference) === 0) ||
+        0;
+    const tNorm =
+      ((tFlags & TypeFlags.Object) !== 0 &&
+        ((originalTarget.objectFlags & ObjectFlags.Reference) === 0 ||
+          ((originalTarget.objectFlags &
+            (ObjectFlags.IdenticalBaseTypeCalculated | ObjectFlags.IdenticalBaseTypeExists)) ===
+            ObjectFlags.IdenticalBaseTypeCalculated &&
+            (originalTarget as TypeReference).node === undefined &&
+            ((originalTarget as TypeReference).target!.objectFlags & ObjectFlags.Tuple) === 0))) ||
       ((tFlags & TypeFlags.Union) !== 0 && (originalTarget.objectFlags & ObjectFlags.ContainsIntersections) === 0) ||
       (tFlags &
         (TypeFlags.Freshable |
@@ -1427,15 +1430,172 @@ export class Relater extends TypeComparer {
           TypeFlags.Intersection |
           TypeFlags.Substitution |
           TypeFlags.Simplifiable)) ===
-        0
-        ? originalTarget
-        : getNormalizedType(c, originalTarget, true);
+        0;
+    if (sNorm && tNorm) {
+      if (this.relation === c.identityRelation) {
+        if (sFlags !== tFlags) return Ternary.False;
+        if ((sFlags & TypeFlags.Singleton) !== 0) return Ternary.True;
+        return this.recursiveTypeRelatedTo(originalSource, originalTarget, false, IntersectionState.None, recursionFlags);
+      }
+      return this.isRelatedToExSameNormalized(
+        originalSource,
+        originalTarget,
+        recursionFlags,
+        reportErrors,
+        headMessage,
+        intersectionState,
+      );
+    }
+    return this.isRelatedToExNormalize(
+      originalSource,
+      originalTarget,
+      recursionFlags,
+      reportErrors,
+      headMessage,
+      intersectionState,
+    );
+  }
+
+  private isRelatedToExObjPrim(
+    originalSource: Type,
+    originalTarget: Type,
+    reportErrors: boolean,
+    headMessage: DiagnosticMessage | undefined,
+  ): Ternary {
+    const c = this.c;
+    if (
+      (this.relation === c.comparableRelation &&
+        (originalTarget.flags & TypeFlags.Never) === 0 &&
+        isSimpleTypeRelatedTo(c, originalTarget, originalSource, this.relation, undefined)) ||
+      isSimpleTypeRelatedTo(c, originalSource, originalTarget, this.relation, reportErrors ? this : undefined)
+    )
+      return Ternary.True;
+    if (reportErrors)
+      this.reportErrorResults(originalSource, originalTarget, originalSource, originalTarget, headMessage);
+    return Ternary.False;
+  }
+
+  private isRelatedToExSameNormalized(
+    source: Type,
+    target: Type,
+    recursionFlags: RecursionFlags,
+    reportErrors: boolean,
+    headMessage: DiagnosticMessage | undefined,
+    intersectionState: IntersectionState,
+  ): Ternary {
+    if (!reportErrors) return this.isRelatedToExNormalizedNoErr(source, target, recursionFlags, intersectionState);
+    return this.isRelatedToExSameNormalizedErr(source, target, recursionFlags, headMessage, intersectionState);
+  }
+
+  private isRelatedToExSameNormalizedErr(
+    source: Type,
+    target: Type,
+    recursionFlags: RecursionFlags,
+    headMessage: DiagnosticMessage | undefined,
+    intersectionState: IntersectionState,
+  ): Ternary {
+    return this.isRelatedToExNormalized(
+      source,
+      target,
+      source,
+      target,
+      recursionFlags,
+      true,
+      headMessage,
+      intersectionState,
+    );
+  }
+
+  private isRelatedToExNormalize(
+    originalSource: Type,
+    originalTarget: Type,
+    recursionFlags: RecursionFlags,
+    reportErrors: boolean,
+    headMessage: DiagnosticMessage | undefined,
+    intersectionState: IntersectionState,
+  ): Ternary {
+    const c = this.c;
+    const source = getNormalizedType(c, originalSource, false);
+    const target = getNormalizedType(c, originalTarget, true);
     if (source === target) return Ternary.True;
     if (this.relation === c.identityRelation) {
       if (source.flags !== target.flags) return Ternary.False;
       if ((source.flags & TypeFlags.Singleton) !== 0) return Ternary.True;
       return this.recursiveTypeRelatedTo(source, target, false, IntersectionState.None, recursionFlags);
     }
+    if (!reportErrors) return this.isRelatedToExNormalizedNoErr(source, target, recursionFlags, intersectionState);
+    return this.isRelatedToExNormalized(
+      originalSource,
+      originalTarget,
+      source,
+      target,
+      recursionFlags,
+      reportErrors,
+      headMessage,
+      intersectionState,
+    );
+  }
+
+  /**
+   * 5-arg sibling-tail-callable fast path for `!reportErrors` normalized pairs: bypasses
+   * `isSimpleTypeRelatedTo` and `isWeakType` for the dominant non-fresh, non-weak Object -> Object
+   * case directly into `recursiveTypeRelatedTo`.
+   */
+  private isRelatedToExNormalizedNoErr(
+    source: Type,
+    target: Type,
+    recursionFlags: RecursionFlags,
+    intersectionState: IntersectionState,
+  ): Ternary {
+    if (source.flags === TypeFlags.Object && target.flags === TypeFlags.Object) {
+      if ((intersectionState & IntersectionState.Target) !== 0) {
+        return this.recursiveTypeRelatedTo(source, target, false, intersectionState, recursionFlags);
+      }
+      if ((source.objectFlags & ObjectFlags.FreshLiteral) === 0 && (target.objectFlags & ObjectFlags.MembersResolved) !== 0) {
+        const resolved = target as StructuredType;
+        if (
+          resolved.callSignatures.length !== 0 ||
+          resolved.constructSignatures.length !== 0 ||
+          resolved.indexInfos.length !== 0 ||
+          (resolved.pendingMembers === undefined &&
+            (resolved.propertiesValue.length === 0 || (resolved.propertiesValue[0]!.flags & SymbolFlags.Optional) === 0))
+        ) {
+          return this.recursiveTypeRelatedTo(source, target, false, intersectionState, recursionFlags);
+        }
+      }
+    }
+    return this.isRelatedToExNormalizedNoErrSlow(source, target, recursionFlags, intersectionState);
+  }
+
+  private isRelatedToExNormalizedNoErrSlow(
+    source: Type,
+    target: Type,
+    recursionFlags: RecursionFlags,
+    intersectionState: IntersectionState,
+  ): Ternary {
+    return this.isRelatedToExNormalized(
+      source,
+      target,
+      source,
+      target,
+      recursionFlags,
+      false,
+      undefined,
+      intersectionState,
+    );
+  }
+
+  private isRelatedToExNormalized(
+    originalSource: Type,
+    originalTarget: Type,
+    source: Type,
+    target: Type,
+    recursionFlags: RecursionFlags,
+    reportErrors: boolean,
+    headMessage: DiagnosticMessage | undefined,
+    intersectionState: IntersectionState,
+  ): Ternary {
+    const c = this.c;
     // Fast path: a type parameter related to exactly its constraint.
     if ((source.flags & TypeFlags.TypeParameter) !== 0 && getConstraintOfType(c, source) === target)
       return Ternary.True;
@@ -1868,10 +2028,6 @@ export class Relater extends TypeComparer {
   ): Ternary {
     const c = this.c;
     if (this.overflow) return Ternary.False;
-    let idHi: number;
-    let idLo: number;
-    let constrained = false;
-    let entry: number = RelationComparisonResult.None;
     const sObjFlags = source.objectFlags;
     const tObjFlags = target.objectFlags;
     let s = source.id | 0;
@@ -1892,16 +2048,16 @@ export class Relater extends TypeComparer {
         s = t;
         t = tmp;
       }
-      idHi = s;
-      idLo = (((t << 2) | intersectionState) << 6) | 0;
+      const idLo = (((t << 2) | intersectionState) << 6) | 0;
       const h = Math.imul(s ^ Math.imul(idLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
       const slots = rel.slots;
       const p0 = ((h ^ (h >>> 15)) & rel.mask) << 1;
       const sHi0 = slots[p0]! | 0;
+      const basePacked = ((reportErrors ? 1 : 0) | ((intersectionState & 3) << 1) | ((recursionFlags & 3) << 3)) | 0;
       if (sHi0 === s) {
         const w0 = slots[p0 + 1]! | 0;
         if ((w0 & ~63) === idLo) {
-          entry = w0 & 63;
+          const entry = w0 & 63;
           if (
             entry !== RelationComparisonResult.None &&
             (entry &
@@ -1913,19 +2069,70 @@ export class Relater extends TypeComparer {
           ) {
             return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
           }
-        } else {
-          entry = rel.get(idHi, idLo);
+          return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
         }
-      } else if (sHi0 !== 0) {
-        entry = rel.get(idHi, idLo);
+        return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo);
       }
-    } else {
-      const keyInfo = getRelationKey(c, source, target, intersectionState, this.relation === c.identityRelation, false);
-      idHi = keyInfo.hi;
-      idLo = keyInfo.lo;
-      constrained = keyInfo.constrained;
-      entry = this.relation.get(idHi, idLo);
+      if (sHi0 === 0) {
+        return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
+      }
+      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo);
     }
+    return this.recursiveTypeRelatedToSlowKey(source, target, reportErrors, intersectionState, recursionFlags);
+  }
+
+  private recursiveTypeRelatedToProbe(
+    source: Type,
+    target: Type,
+    packed: number,
+    idHi: number,
+    idLo: number,
+  ): Ternary {
+    packed = packed | 0;
+    idHi = idHi | 0;
+    idLo = idLo | 0;
+    const entry = this.relation.get(idHi, idLo) | 0;
+    return this.recursiveTypeRelatedToMiss(source, target, packed | (entry << 6), idHi, idLo);
+  }
+
+  private recursiveTypeRelatedToSlowKey(
+    source: Type,
+    target: Type,
+    reportErrors: boolean,
+    intersectionState: IntersectionState,
+    recursionFlags: RecursionFlags,
+  ): Ternary {
+    const c = this.c;
+    const keyInfo = getRelationKey(c, source, target, intersectionState, this.relation === c.identityRelation, false);
+    const idHi = keyInfo.hi | 0;
+    const idLo = keyInfo.lo | 0;
+    const entry = this.relation.get(idHi, idLo) | 0;
+    const packed =
+      ((reportErrors ? 1 : 0) |
+        ((intersectionState & 3) << 1) |
+        ((recursionFlags & 3) << 3) |
+        (keyInfo.constrained ? 32 : 0) |
+        (entry << 6)) |
+      0;
+    return this.recursiveTypeRelatedToMiss(source, target, packed, idHi, idLo);
+  }
+
+  private recursiveTypeRelatedToMiss(
+    source: Type,
+    target: Type,
+    packed: number,
+    idHi: number,
+    idLo: number,
+  ): Ternary {
+    const c = this.c;
+    packed = packed | 0;
+    idHi = idHi | 0;
+    idLo = idLo | 0;
+    const reportErrors = (packed & 1) !== 0;
+    const intersectionState = ((packed >>> 1) & 3) as IntersectionState;
+    const recursionFlags = ((packed >>> 3) & 3) as RecursionFlags;
+    const constrained = (packed & 32) !== 0;
+    const entry = (packed >>> 6) & 63;
     if (entry !== RelationComparisonResult.None) {
       if (
         reportErrors &&
@@ -1974,6 +2181,7 @@ export class Relater extends TypeComparer {
       this.sourceIdentities[sourceDepth] = 0;
       this.sourceDepth = sourceDepth + 1;
       if (
+        sourceDepth >= 2 &&
         (this.expandingFlags & ExpandingFlags.Source) === 0 &&
         isDeeplyNestedStackEntry(c, this.sourceStack, this.sourceIdentities, 0, sourceDepth + 1, 3)
       )
@@ -1984,6 +2192,7 @@ export class Relater extends TypeComparer {
       this.targetIdentities[targetDepth] = 0;
       this.targetDepth = targetDepth + 1;
       if (
+        targetDepth >= 2 &&
         (this.expandingFlags & ExpandingFlags.Target) === 0 &&
         isDeeplyNestedStackEntry(c, this.targetStack, this.targetIdentities, 0, targetDepth + 1, 3)
       )
@@ -2015,11 +2224,14 @@ export class Relater extends TypeComparer {
   }
 
   hasMaybeKey(hi: number, lo: number): boolean {
+    const len = this.maybeKeysLen | 0;
+    if (len === 0) return false;
+    hi = hi | 0;
+    lo = lo | 0;
     if (this.maybeKeysSetActive) return this.maybeKeysSet.has(maybePairKey(hi, lo));
     const keys = this.maybeKeys;
-    const len = this.maybeKeysLen;
-    for (let i = 0; i < len; i += 2) {
-      if (keys[i]! === hi && keys[i + 1]! === lo) return true;
+    for (let i = 0; i < len; i = (i + 2) | 0) {
+      if ((keys[i]! | 0) === hi && (keys[i + 1]! | 0) === lo) return true;
     }
     return false;
   }
@@ -4209,6 +4421,36 @@ function visibilityToString(flags: ModifierFlags): string {
 // ---- Helpers
 
 export function getNormalizedType(c: Checker, t: Type, writing: boolean): Type {
+  const flags = t.flags;
+  const objectFlags = t.objectFlags;
+  if ((flags & TypeFlags.Object) !== 0) {
+    if ((objectFlags & ObjectFlags.Reference) === 0) return t;
+    if (
+      (objectFlags & (ObjectFlags.IdenticalBaseTypeCalculated | ObjectFlags.IdenticalBaseTypeExists)) ===
+        ObjectFlags.IdenticalBaseTypeCalculated &&
+      (t as TypeReference).node === undefined &&
+      ((t as TypeReference).target!.objectFlags & ObjectFlags.Tuple) === 0
+    )
+      return t;
+    return getNormalizedTypeSlow(c, t, writing);
+  }
+  if ((flags & TypeFlags.Union) !== 0) {
+    if ((objectFlags & ObjectFlags.ContainsIntersections) === 0) return t;
+    return getNormalizedTypeSlow(c, t, writing);
+  }
+  if (
+    (flags &
+      (TypeFlags.Freshable |
+        TypeFlags.Intersection |
+        TypeFlags.Substitution |
+        TypeFlags.Simplifiable)) ===
+    0
+  )
+    return t;
+  return getNormalizedTypeSlow(c, t, writing);
+}
+
+function getNormalizedTypeSlow(c: Checker, t: Type, writing: boolean): Type {
   for (;;) {
     const flags = t.flags;
     const objectFlags = t.objectFlags;
@@ -5109,20 +5351,38 @@ function getRecursionIdentityFromTarget(t: Type): RecursionId {
     (t.flags & TypeFlags.Object) !== 0 &&
     (t.objectFlags & (ObjectFlags.ObjectLiteral | ObjectFlags.ArrayLiteral)) === 0
   ) {
-    if ((t.objectFlags & ObjectFlags.Reference) !== 0 && (t as TypeReference).node !== undefined)
-      return nodeRecursionId((t as TypeReference).node!);
+    if ((t.objectFlags & ObjectFlags.Reference) !== 0) {
+      const node = (t as TypeReference).node;
+      if (node !== undefined) {
+        const nid = node.id | 0;
+        return nid !== 0 ? (nid << 2) | 1 : nodeRecursionId(node);
+      }
+    }
+    const sym = t.symbol;
     if (
-      t.symbol !== undefined &&
-      !((t.objectFlags & ObjectFlags.Anonymous) !== 0 && (t.symbol.flags & SymbolFlags.Class) !== 0) &&
+      sym !== undefined &&
+      !((t.objectFlags & ObjectFlags.Anonymous) !== 0 && (sym.flags & SymbolFlags.Class) !== 0) &&
       (t.objectFlags & ObjectFlags.FromTypeNode) === 0
-    )
-      return symbolRecursionId(t.symbol);
+    ) {
+      const sid = sym.id | 0;
+      return sid !== 0 ? (sid << 2) | 2 : symbolRecursionId(sym);
+    }
     if (isTupleType(t) && (t.objectFlags & ObjectFlags.FromTypeNode) === 0)
-      return typeRecursionId((t as TypeReference).target!);
+      return ((t as TypeReference).target!.id << 2) | 3;
   }
-  if ((t.flags & TypeFlags.TypeParameter) !== 0 && t.symbol !== undefined) return symbolRecursionId(t.symbol);
-  if ((t.flags & TypeFlags.Conditional) !== 0) return nodeRecursionId((t as ConditionalType).root.node);
-  return typeRecursionId(t);
+  if ((t.flags & TypeFlags.TypeParameter) !== 0) {
+    const sym = t.symbol;
+    if (sym !== undefined) {
+      const sid = sym.id | 0;
+      return sid !== 0 ? (sid << 2) | 2 : symbolRecursionId(sym);
+    }
+  }
+  if ((t.flags & TypeFlags.Conditional) !== 0) {
+    const node = (t as ConditionalType).root.node;
+    const nid = node.id | 0;
+    return nid !== 0 ? (nid << 2) | 1 : nodeRecursionId(node);
+  }
+  return (t.id << 2) | 3;
 }
 
 function nodeRecursionId(node: Node): RecursionId {
