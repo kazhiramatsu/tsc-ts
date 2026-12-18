@@ -1204,8 +1204,11 @@ export class Parser extends ScannerErrorReporter {
    * length, or the shared empty array; empties the scratch array for the next list at its depth. */
   private closeList(list: Node[]): Node[] {
     this.listDepth--;
-    if (list.length === 0) return emptyListNodes;
-    const nodes = list.slice();
+    const length = list.length;
+    if (length === 0) return emptyListNodes;
+    // Parser scratch lists contain only appended nodes. A short literal
+    // copies them directly into the result's inline slots.
+    const nodes = length === 1 ? [list[0]!] : length === 2 ? [list[0]!, list[1]!] : list.slice();
     list.length = 0;
     return nodes;
   }

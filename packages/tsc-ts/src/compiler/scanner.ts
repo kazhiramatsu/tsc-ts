@@ -193,41 +193,14 @@ for (let kind = 0; kind <= SyntaxKind.LastToken; kind++) tokenToText.push('');
 for (const [text, kind] of textToToken) tokenToText[kind] = text;
 for (const [text, kind] of textToKeyword) tokenToText[kind] = text;
 
-// Keywords bucketed by first letter and length, so identifiers are classified
-// without allocating their text.
-const keywordBucketStart = new Int32Array(26 * 13 + 2);
-const keywordKinds = new Uint16Array(textToKeyword.size);
-// The code units of every keyword, 12 slots each, in bucket order.
-const keywordCodeUnits = new Uint16Array(textToKeyword.size * 12);
-{
-  for (const text of textToKeyword.keys()) keywordBucketStart[keywordBucket(text) + 2]++;
-  for (let i = 2; i < keywordBucketStart.length; i++) keywordBucketStart[i] += keywordBucketStart[i - 1];
-  for (const [text, kind] of textToKeyword) {
-    const slot = keywordBucketStart[keywordBucket(text) + 1]++;
-    keywordKinds[slot] = kind;
-    for (let j = 0; j < text.length; j++) keywordCodeUnits[slot * 12 + j] = text.charCodeAt(j);
-  }
-}
-
-function keywordBucket(text: string): number {
-  return (text.charCodeAt(0) - CharacterCodes.a) * 13 + text.length;
-}
-
-/** The keyword kind of the code units `chars[start, end)`, or `Identifier`. */
-function keywordKindAt(chars: Uint16Array, start: number, end: number): SyntaxKind {
-  const length = (end - start) | 0;
-  if (length < 2 || length > 12) return SyntaxKind.Identifier;
-  const first = chars[start] | 0;
-  if (first < CharacterCodes.a || first > CharacterCodes.z) return SyntaxKind.Identifier;
-  const bucket = ((first - CharacterCodes.a) * 13 + length) | 0;
-  const last = keywordBucketStart[bucket + 1] | 0;
-  for (let i = keywordBucketStart[bucket] | 0; i < last; i = (i + 1) | 0) {
-    const base = (i * 12) | 0;
-    let j = 1;
-    while (j < length && (keywordCodeUnits[(base + j) | 0] | 0) === (chars[(start + j) | 0] | 0)) j = (j + 1) | 0;
-    if (j === length) return (keywordKinds[i]! | 0) as SyntaxKind;
-  }
-  return SyntaxKind.Identifier;
+// A slot holds a candidate, never proof of a match. The multiplier separates
+// today's keywords in 512 slots. Future collisions fall back to the text map.
+const keywordSlots = new Int32Array(512);
+for (const [text, kind] of textToKeyword) {
+  let hash = 0x811c9dc5 | 0;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+  const slot = Math.imul(finishHash(hash), 1630) >>> 23;
+  keywordSlots[slot] = keywordSlots[slot] === 0 ? kind : -1;
 }
 
 /** The keyword kind of `text`, or `Identifier`. */
@@ -1379,9 +1352,17 @@ export class Scanner {
 
   /** The kind of the identifier just scanned by `scanIdentifier`. */
   private identifierKind(): SyntaxKind {
-    return this.valueStart >= 0
-      ? keywordKindAt(this.chars, this.valueStart, this.valueEnd)
-      : getIdentifierToken(this.tokenValue);
+    const start = this.valueStart;
+    if (start < 0) return getIdentifierToken(this.tokenValue);
+    const end = this.valueEnd;
+    const length = (end - start) | 0;
+    if (length < 2 || length > 12) return SyntaxKind.Identifier;
+    const hash = start === this.hashStart && end === this.hashEnd ? this.valueHash : rangeHash(this.chars, start, end);
+    const kind = keywordSlots[Math.imul(hash, 1630) >>> 23] | 0;
+    if (kind === 0) return SyntaxKind.Identifier;
+    if (kind < 0) return getIdentifierToken(this.text.substring(start, end));
+    const word = tokenToText[kind]!;
+    return word.length === length && this.text.startsWith(word, start) ? kind : SyntaxKind.Identifier;
   }
 
   /** The line breaks the text holds, found once per text. */
@@ -1570,7 +1551,8 @@ export class Scanner {
       const end = this.end;
       // The FNV-1a offset basis, as in `rangeHash` (a literal: native builds load module constants).
       let hash = 0x811c9dc5 | 0;
-      for (let i = start; i < pos; i = (i + 1) | 0) hash = Math.imul(hash ^ (chars[i] | 0), 0x01000193);
+      for (let i = start; i < identifierStart; i = (i + 1) | 0) hash = Math.imul(hash ^ (chars[i] | 0), 0x01000193);
+      hash = Math.imul(hash ^ ch, 0x01000193);
       while (pos < end) {
         const c = chars[pos] | 0;
         if (!isASCIIIdentifierPart(c)) break;
