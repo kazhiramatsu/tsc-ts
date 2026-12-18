@@ -346,7 +346,7 @@ export class NameResolver {
                 ? undefined
                 : this.lookup(classSymbol.members ?? emptyTable, name, typeMeaning);
           } else {
-            const classMembers = classSymbol?.members;
+            const classMembers = classSymbol !== undefined ? classSymbol.members : undefined;
             const rawClass =
               classMembers !== undefined && classMembers.size !== 0 && typeMeaning !== SymbolFlags.None
                 ? classMembers.get(name)

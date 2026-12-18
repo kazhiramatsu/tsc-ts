@@ -505,6 +505,27 @@ export function getWidenedUniqueESSymbolType(c: Checker, type: Type): Type {
 
 // ---- Ordering (tsgo's CompareTypes)
 
+const nodeFileCacheBits = 12;
+const nodeFileCacheSize = 1 << nodeFileCacheBits;
+
+function lookupNodeFileSlot(c: Checker, n: Node): number {
+  let nodes = c.nodeFileCacheNodes;
+  if (nodes === undefined) {
+    nodes = new Array<Node | undefined>(nodeFileCacheSize);
+    c.nodeFileCacheNodes = nodes;
+    c.nodeFileCacheFiles = new Array<SourceFile | undefined>(nodeFileCacheSize);
+    c.nodeFileCacheIdx = new Int32Array(nodeFileCacheSize);
+  }
+  const slot = Math.imul((n.pos ^ (n.end << 7)) | 0, 0x9e3779b1) >>> (32 - nodeFileCacheBits);
+  if (nodes[slot] !== n) {
+    const sf = getSourceFileOfNode(n);
+    nodes[slot] = n;
+    c.nodeFileCacheFiles![slot] = sf;
+    c.nodeFileCacheIdx![slot] = c.fileIndex.get(sf) ?? 0;
+  }
+  return slot;
+}
+
 export function compareNodes(c: Checker, n1: Node | undefined, n2: Node | undefined): number {
   if (n1 === n2) return 0;
   if (n1 === undefined) return 1;
@@ -512,9 +533,12 @@ export function compareNodes(c: Checker, n1: Node | undefined, n2: Node | undefi
   // Siblings are in one file: most compared declarations are members of one declaration.
   const parent = n1.parent;
   if (parent !== undefined && parent === n2.parent) return n1.pos - n2.pos;
-  const s1 = sourceFileOf(n1);
-  const s2 = sourceFileOf(n2);
-  if (s1 !== s2) return (c.fileIndex.get(s1) ?? 0) - (c.fileIndex.get(s2) ?? 0);
+  const slot1 = lookupNodeFileSlot(c, n1);
+  const s1 = c.nodeFileCacheFiles![slot1];
+  const f1 = c.nodeFileCacheIdx![slot1]!;
+  const slot2 = lookupNodeFileSlot(c, n2);
+  const s2 = c.nodeFileCacheFiles![slot2];
+  if (s1 !== s2) return f1 - c.nodeFileCacheIdx![slot2]!;
   return n1.pos - n2.pos;
 }
 
@@ -705,8 +729,9 @@ function declarationPlaces(c: Checker, t: Type): number[] {
   const visit = (symbol: Symbol | undefined): void => {
     if (symbol === undefined || declarationCount(symbol) === 0) return;
     const node = symbol.declaration!;
-    const file = sourceFileOf(node);
-    (file.isDeclarationFile ? libraryPlaces : places).push((c.fileIndex.get(file) ?? 0) * 0x4000000 + node.pos);
+    const slot = lookupNodeFileSlot(c, node);
+    const file = c.nodeFileCacheFiles![slot]!;
+    (file.isDeclarationFile ? libraryPlaces : places).push(c.nodeFileCacheIdx![slot]! * 0x4000000 + node.pos);
   };
   const mapper = (m: TypeMapper | undefined): void => {
     if (m === undefined) return;
@@ -1324,7 +1349,7 @@ function hasConstrainedIntersection(types: readonly Type[]): boolean {
   return false;
 }
 
-function recycleTypeList(c: Checker, list: Type[]): void {
+export function recycleTypeList(c: Checker, list: Type[]): void {
   list.length = 0;
   c.freeTypeLists.push(list);
 }
@@ -1425,7 +1450,11 @@ function getUnionTypeWorker(
       return c.unknownType;
     }
     if ((includes & TypeFlags.Undefined) !== 0) {
-      if (typeSet.length >= 2 && typeSet[0]! === c.undefinedType && typeSet[1]! === c.missingType) typeSet.splice(1, 1);
+      if (typeSet.length >= 2 && typeSet[0]! === c.undefinedType && typeSet[1]! === c.missingType) {
+        const n = (typeSet.length - 1) | 0;
+        for (let i = 1; i < n; i = (i + 1) | 0) typeSet[i] = typeSet[i + 1]!;
+        typeSet.length = n;
+      }
     }
     if (
       (includes &
@@ -1441,9 +1470,14 @@ function getUnionTypeWorker(
     if (
       (includes & TypeFlags.StringLiteral) !== 0 &&
       (includes & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) !== 0
-    )
+    ) {
+      c.unionImpureCount = (c.unionImpureCount + 1) | 0;
       removeStringLiteralsMatchedByTemplateLiterals(c, typeSet);
-    if ((includes & TypeFlags.IncludesConstrainedTypeVariable) !== 0) removeConstrainedTypeVariables(c, typeSet);
+    }
+    if ((includes & TypeFlags.IncludesConstrainedTypeVariable) !== 0) {
+      c.unionImpureCount = (c.unionImpureCount + 1) | 0;
+      removeConstrainedTypeVariables(c, typeSet);
+    }
     if (unionReduction === UnionReduction.Subtype && typeSet.length >= 2) {
       const reduced = removeSubtypes(c, typeSet, (includes & TypeFlags.Object) !== 0);
       if (reduced === undefined) {
@@ -1926,8 +1960,8 @@ export function getIntersectionType(c: Checker, types: Type[]): Type {
  */
 class OrderedTypeSet {
   private static readonly INDEX_AFTER = 8;
-  readonly values: Type[];
-  private index: Set<Type> | undefined;
+  values: Type[];
+  index: Set<Type> | undefined;
   /** The enum literal types in the set, by the plain value they denote, once it has any. */
   enumLiterals: Map<string | number, Type> | undefined;
   includes = 0;
@@ -2040,6 +2074,27 @@ function disjoint(includes: number, kind: TypeFlags): boolean {
   return (includes & kind) !== 0 && (includes & (TypeFlags.DisjointDomains & ~kind)) !== 0;
 }
 
+const freeOrderedTypeSets: OrderedTypeSet[] = [];
+
+function borrowOrderedTypeSet(buf: Type[]): OrderedTypeSet {
+  const set = freeOrderedTypeSets.pop();
+  if (set !== undefined) {
+    set.values = buf;
+    set.index = undefined;
+    set.enumLiterals = undefined;
+    set.includes = 0;
+    return set;
+  }
+  return new OrderedTypeSet(buf);
+}
+
+function releaseOrderedTypeSet(set: OrderedTypeSet): void {
+  set.values = emptyTypes;
+  set.index = undefined;
+  set.enumLiterals = undefined;
+  if (freeOrderedTypeSets.length < 32) freeOrderedTypeSets.push(set);
+}
+
 export function getIntersectionTypeEx(
   c: Checker,
   types: Type[],
@@ -2047,10 +2102,11 @@ export function getIntersectionTypeEx(
   alias: TypeAlias | undefined,
 ): Type {
   const buf = c.freeTypeLists.pop() ?? [];
-  const set = new OrderedTypeSet(buf);
+  const set = borrowOrderedTypeSet(buf);
   addTypesToIntersection(c, set, types);
   const typeSet = set.values;
   const includes = set.includes;
+  releaseOrderedTypeSet(set);
   let objectFlags = ObjectFlags.None;
   if ((includes & TypeFlags.Never) !== 0) {
     const res = typeSet.includes(c.silentNeverType) ? c.silentNeverType : c.neverType;
@@ -2774,15 +2830,24 @@ function createTupleTargetType(c: Checker, elementInfos: TupleElementInfo[], rea
   const typeParameters: Type[] = [];
   const members: SymbolTable = new Map<string, Symbol>();
   let combinedFlags = ElementFlags.None;
+  const sharedElems = c.fastMode;
+  if (sharedElems) {
+    const elemParams = c.tupleElementTypeParameters;
+    const elemNames = c.tupleElementNames;
+    while (elemParams.length < arity) {
+      elemNames.push(String(elemParams.length));
+      elemParams.push(c.newTypeParameter(undefined));
+    }
+  }
   for (let i = 0; i < arity; i++) {
-    const typeParameter = c.newTypeParameter(undefined);
+    const typeParameter = sharedElems ? c.tupleElementTypeParameters[i]! : c.newTypeParameter(undefined);
     typeParameters.push(typeParameter);
     const flags = elementInfos[i]!.flags;
     combinedFlags |= flags;
     if ((combinedFlags & ElementFlags.Variable) === 0) {
       const property = c.newSymbolWithCheckFlags(
         SymbolFlags.Property | ((flags & ElementFlags.Optional) !== 0 ? SymbolFlags.Optional : 0),
-        String(i),
+        sharedElems ? c.tupleElementNames[i]! : String(i),
         readonly ? CheckFlags.Readonly : CheckFlags.None,
       );
       c.symbolTypes.set(getSymbolId(property), typeParameter);

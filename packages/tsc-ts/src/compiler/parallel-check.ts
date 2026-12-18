@@ -1968,7 +1968,6 @@ function planLocalityStaticSchedule(
   checked: CheckedProgram,
   count: number,
   checkedOrder: readonly number[],
-  costs?: CheckCosts,
 ): CheckPlan {
   const ranges: number[] = [];
   if (count <= 1 || checkedOrder.length === 0) {
@@ -1983,57 +1982,54 @@ function planLocalityStaticSchedule(
     const i = checkedOrder[k]!;
     members[association.checkers[i]!]!.push(i);
   }
-  const cost = costs?.cost;
-  let heavyThreshold = 0;
-  if (cost !== undefined) {
-    let totalCost = 0;
-    for (let k = 0; k < checkedOrder.length; k++) totalCost += cost[checkedOrder[k]!]!;
-    heavyThreshold = totalCost / (count * 200);
-    // On small projects (e.g. hono), put the heaviest file's bucket on c0 (first worker / P-core);
-    // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
-    if (checkedOrder.length < 250) {
-      const bucketOrder: number[] = [];
-      const bucketMax: number[] = [];
-      const bucketSum: number[] = [];
-      for (let c = 0; c < count; c++) {
-        bucketOrder.push(c);
-        let mx = 0;
-        let sm = 0;
-        const list = members[c]!;
-        for (let k = 0; k < list.length; k++) {
-          const v = cost[list[k]!]!;
-          if (v > mx) mx = v;
-          sm += v;
-        }
-        bucketMax.push(mx);
-        bucketSum.push(sm);
+  const len = textLengths(checked.program);
+  let totalLen = 0;
+  for (let k = 0; k < checkedOrder.length; k++) totalLen += len[checkedOrder[k]!]!;
+  // Only genuinely heavy tail-risk files move ahead of program order: at least 1/200 of an average
+  // checker's share (tsrs's tuning for 10k-file repos) and at least 2.5x the average file size
+  // so small/medium repos keep ~93% of files in cache-warm directory/program order.
+  const heavyThreshold = Math.max(totalLen / (count * 200), (totalLen * 2.5) / checkedOrder.length);
+  // On small projects (e.g. hono), put the heaviest file's bucket on c0 (first worker / P-core);
+  // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
+  if (checkedOrder.length < 250) {
+    const bucketOrder: number[] = [];
+    const bucketMax: number[] = [];
+    const bucketSum: number[] = [];
+    for (let c = 0; c < count; c++) {
+      bucketOrder.push(c);
+      let mx = 0;
+      let sm = 0;
+      const list = members[c]!;
+      for (let k = 0; k < list.length; k++) {
+        const v = len[list[k]!]!;
+        if (v > mx) mx = v;
+        sm += v;
       }
-      bucketOrder.sort((a, b) => bucketMax[b]! - bucketMax[a]! || bucketSum[b]! - bucketSum[a]! || a - b);
-      const sortedMembers: number[][] = [];
-      for (let c = 0; c < count; c++) sortedMembers.push(members[bucketOrder[c]!]!);
-      for (let c = 0; c < count; c++) members[c] = sortedMembers[c]!;
+      bucketMax.push(mx);
+      bucketSum.push(sm);
     }
+    bucketOrder.sort((a, b) => bucketMax[b]! - bucketMax[a]! || bucketSum[b]! - bucketSum[a]! || a - b);
+    const sortedMembers: number[][] = [];
+    for (let c = 0; c < count; c++) sortedMembers.push(members[bucketOrder[c]!]!);
+    for (let c = 0; c < count; c++) members[c] = sortedMembers[c]!;
   }
   const order: number[] = [];
   for (let c = 0; c < count; c++) {
     const list = members[c]!;
     const start = order.length;
-    if (cost !== undefined && list.length > 1) {
-      // Move only heavy files (> 1/200 of an average checker share) to the front, descending by cost;
-      // keep the remaining files in ascending program order to preserve checker cache locality.
+    if (list.length > 1) {
       const heavy: number[] = [];
       const light: number[] = [];
       for (let k = 0; k < list.length; k++) {
         const idx = list[k]!;
-        if (cost[idx]! > heavyThreshold) heavy.push(idx);
+        if (len[idx]! > heavyThreshold) heavy.push(idx);
         else light.push(idx);
       }
-      if (heavy.length > 1) heavy.sort((a, b) => cost[b]! - cost[a]! || a - b);
+      if (heavy.length > 1) heavy.sort((a, b) => len[b]! - len[a]! || a - b);
       if (light.length > 1) light.sort((a, b) => a - b);
       for (let k = 0; k < heavy.length; k++) order.push(heavy[k]!);
       for (let k = 0; k < light.length; k++) order.push(light[k]!);
     } else {
-      if (list.length > 1) list.sort((a, b) => a - b);
       for (let k = 0; k < list.length; k++) order.push(list[k]!);
     }
     ranges.push(start, order.length);
@@ -3176,7 +3172,7 @@ export function startParallelCheck(
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality
-      ? planLocalityStaticSchedule(checked, checkers, checkedOrder, checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined)
+      ? planLocalityStaticSchedule(checked, checkers, checkedOrder)
       : planStaticSchedule(
           checked,
           checkers,
@@ -3202,6 +3198,29 @@ export function startParallelCheck(
     if (fewer < count) {
       count = fewer;
       plan = planFor(count);
+    }
+    // Port of tsrs `default_checker_count` (`checked / 32`, min 4) for `--fast`: avoid N-way type
+    // duplication on small projects without huge shared-statement files (e.g. hono: 187 files -> 5
+    // checkers), while preserving full parallelism on projects with huge shared files (e.g. compiler).
+    if (
+      fast &&
+      checking &&
+      count > tsgoCheckers &&
+      program.options.checkers === undefined &&
+      process.env.TSC_TS_CHECKERS === undefined
+    ) {
+      let maxChars = 0;
+      for (let k = 0; k < checkedOrder.length; k++) {
+        const len = files[checkedOrder[k]!]!.text.length;
+        if (len > maxChars) maxChars = len;
+      }
+      if (maxChars < 200_000) {
+        const byFiles = Math.max(tsgoCheckers, Math.ceil(checkedOrder.length / 32));
+        if (byFiles < count) {
+          count = byFiles;
+          plan = planFor(count);
+        }
+      }
     }
     // A pinned count is a maximum: admit only the checkers whose estimated peak fits the memory limit, never
     // fewer than tsgo's four. This runs after `decideCheck` so the library-bound cut, sharing and learning read

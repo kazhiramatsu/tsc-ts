@@ -4244,14 +4244,23 @@ export class Parser extends ScannerErrorReporter {
 
   parseTypeLiteral(): TypeNode {
     const pos = this.nodePos();
-    return this.finishNode(new TypeLiteralNode(this.parseObjectTypeMembers(false)), pos);
+    const members = this.parseObjectTypeMembers(true, true);
+    const deferred = this.lastObjectMembersDeferred;
+    const result = this.finishNode(new TypeLiteralNode(members), pos);
+    if (deferred) result.flags |= NodeFlags.DeferredMembers;
+    return result;
   }
 
-  parseObjectTypeMembers(allowDefer = false): NodeList {
+  parseObjectTypeMembers(allowDefer = false, rejectThisAndInfer = false): NodeList {
     this.lastObjectMembersDeferred = false;
     this.lastObjectMembersSawThis = false;
-    if (allowDefer && this.lazyDtsMembers && this.token() === SyntaxKind.OpenBraceToken) {
-      const skipped = this.trySkipObjectTypeMembers();
+    if (
+      allowDefer &&
+      this.lazyDtsMembers &&
+      (this.contextFlags & NodeFlags.JSDoc) === 0 &&
+      this.token() === SyntaxKind.OpenBraceToken
+    ) {
+      const skipped = this.trySkipObjectTypeMembers(rejectThisAndInfer);
       if (skipped !== undefined) return skipped;
     }
     if (this.parseExpected(SyntaxKind.OpenBraceToken)) {
@@ -4263,12 +4272,12 @@ export class Parser extends ScannerErrorReporter {
   }
 
   /**
-   * Fast balanced-brace scan over a `.d.ts` interface body (`{ ... }`), deferring AST
-   * construction until a checker accesses the interface's members (`--fast`). Falls back to eager
-   * parsing on tiny bodies (< 64 chars), template literals, unclosed strings/comments, or `import(`
-   * so `file.imports` stays exact.
+   * Fast balanced-brace scan over a `.d.ts` interface or type-literal body (`{ ... }`), deferring AST
+   * construction until a checker accesses its members (`--fast`). Falls back to eager parsing on tiny
+   * bodies (< 64 chars), template literals, unclosed strings/comments, `import(` (so `file.imports`
+   * stays exact), or (for `TypeLiteral`) `this`/`infer` (which bind into enclosing containers).
    */
-  private trySkipObjectTypeMembers(): NodeList | undefined {
+  private trySkipObjectTypeMembers(rejectThisAndInfer = false): NodeList | undefined {
     const chars = this.scanner.chars;
     const len = chars.length;
     const openEnd = this.scanner.getTokenEnd();
@@ -4343,7 +4352,7 @@ export class Parser extends ScannerErrorReporter {
         hasContent = true;
         if (
           ch === 116 /* t */ &&
-          !sawThis &&
+          (rejectThisAndInfer || !sawThis) &&
           i + 3 < len &&
           chars[i + 1] === 104 /* h */ &&
           chars[i + 2] === 105 /* i */ &&
@@ -4351,9 +4360,23 @@ export class Parser extends ScannerErrorReporter {
           (i === openEnd || !isDeferredIdentChar(chars[i - 1]!)) &&
           (i + 4 >= len || !isDeferredIdentChar(chars[i + 4]!))
         ) {
+          if (rejectThisAndInfer) return undefined;
           sawThis = true;
           i += 4;
           continue;
+        }
+        if (
+          rejectThisAndInfer &&
+          ch === 105 /* i */ &&
+          i + 4 < len &&
+          chars[i + 1] === 110 /* n */ &&
+          chars[i + 2] === 102 /* f */ &&
+          chars[i + 3] === 101 /* e */ &&
+          chars[i + 4] === 114 /* r */ &&
+          (i === openEnd || !isDeferredIdentChar(chars[i - 1]!)) &&
+          (i + 5 >= len || !isDeferredIdentChar(chars[i + 5]!))
+        ) {
+          return undefined;
         }
         if (
           ch === 105 /* i */ &&
@@ -7536,10 +7559,12 @@ function isDeferredDtsFileName(fileName: string): boolean {
   if (!isDeclarationFileName(fileName)) return false;
   const slash = fileName.lastIndexOf('/');
   const base = slash >= 0 ? fileName.substring(slash + 1) : fileName;
-  // Core ES libs (`lib.es5.d.ts`, `lib.es2015.*.d.ts`, ...) are materialized by every checker thread;
-  // parse them once on parse threads and share frozen. Defer DOM/WebWorker libs and package `.d.ts`.
-  if (base.startsWith('lib.')) return base.startsWith('lib.dom') || base.startsWith('lib.webworker');
-  return true;
+  // Core libs (`lib.*.d.ts`) and `@types/node` (plus its `undici-types` reference) are global
+  // libraries resolved by every checker thread (tsrs `fileregions.rs: global_library_files`);
+  // parse them once on parse threads and share frozen. Defer module-scoped `node_modules/` `.d.ts`.
+  if (base.startsWith('lib.')) return false;
+  if (fileName.includes('/@types/node/') || fileName.includes('/undici-types/')) return false;
+  return fileName.includes('/node_modules/');
 }
 
 function isDeferredIdentChar(ch: number): boolean {

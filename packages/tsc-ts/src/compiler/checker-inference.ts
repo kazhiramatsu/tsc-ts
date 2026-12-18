@@ -1,6 +1,6 @@
 // Type inference: inference contexts, inferring from source to target types, and the inferred
 // types of type parameters.
-import { sideOf, signatureSideOf } from './side-state.js';
+import { lazyObjectFlags, sideOf, signatureSideOf } from './side-state.js';
 import {
   type NamedTupleMember,
   type ParameterDeclaration,
@@ -627,6 +627,7 @@ export function inferTypes(
   const saveSyms = c.symbolCount;
   const saveInst = c.instantiationCount;
   const saveTotalInst = c.totalInstantiations;
+  const saveImpure = c.unionImpureCount;
   const saveReports = c.reports;
   const saveCycles = c.resolutionCycleCount;
   const saveRel = c.reliabilityFlags;
@@ -648,6 +649,7 @@ export function inferTypes(
     c.symbolCount === saveSyms &&
     c.instantiationCount === saveInst &&
     c.totalInstantiations === saveTotalInst &&
+    c.unionImpureCount === saveImpure &&
     c.reports === saveReports &&
     c.resolutionCycleCount === saveCycles &&
     c.flowTypeCache === undefined
@@ -2268,8 +2270,28 @@ function isTupleTypeStructureMatching(t1: Type, t2: Type): boolean {
   return true;
 }
 
+function mayBeConstTypeVariable(t: Type): boolean {
+  const flags = t.flags;
+  if (
+    (flags &
+      (TypeFlags.TypeParameter |
+        TypeFlags.UnionOrIntersection |
+        TypeFlags.IndexedAccess |
+        TypeFlags.Conditional |
+        TypeFlags.Substitution)) !==
+    0
+  )
+    return true;
+  return (t.objectFlags & (ObjectFlags.Mapped | ObjectFlags.Tuple)) !== 0 || isGenericTupleType(t);
+}
+
 export function isConstTypeVariable(c: Checker, t: Type | undefined, depth: number): boolean {
   if (depth >= 5 || t === undefined) return false;
+  if (
+    (lazyObjectFlags(c, t) & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
+    ObjectFlags.CouldContainTypeVariablesComputed
+  )
+    return false;
   if ((t.flags & TypeFlags.TypeParameter) !== 0) {
     if (t.symbol === undefined) return false;
     const count = declarationCount(t.symbol);
@@ -2278,7 +2300,12 @@ export function isConstTypeVariable(c: Checker, t: Type | undefined, depth: numb
     return false;
   }
   if ((t.flags & TypeFlags.UnionOrIntersection) !== 0) {
-    for (const s of typesOf(t)) if (isConstTypeVariable(c, s, depth)) return true;
+    if ((t.flags & TypeFlags.Union) !== 0 && (t.objectFlags & ObjectFlags.PrimitiveUnion) !== 0) return false;
+    const types = typesOf(t);
+    for (let i = 0; i < types.length; i = (i + 1) | 0) {
+      const s = types[i]!;
+      if (mayBeConstTypeVariable(s) && isConstTypeVariable(c, s, depth)) return true;
+    }
     return false;
   }
   if ((t.flags & TypeFlags.IndexedAccess) !== 0)

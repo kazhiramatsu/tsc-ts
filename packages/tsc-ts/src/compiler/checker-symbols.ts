@@ -1827,7 +1827,22 @@ function getResolvedMembersOrExports(c: Checker, symbol: Symbol, isStatic: boole
       }
     }
     if (deferredTable !== undefined && deferredTable.size !== 0) {
-      early = early.size === 0 ? deferredTable : combineSymbolTables(c, early, deferredTable);
+      if (early.size === 0) {
+        early = deferredTable;
+      } else {
+        const prevEarly = early;
+        early = combineSymbolTables(c, early, deferredTable);
+        // Preserve already-created TypeParameter identities when an interface declares a member
+        // with the same name as one of its type parameters (e.g. `interface Foo<t, $> { t: t; $: ... }`).
+        for (const [name, orig] of prevEarly) {
+          if ((orig.flags & SymbolFlags.TypeParameter) === 0) continue;
+          const merged = early.get(name);
+          if (merged !== undefined && merged !== orig) {
+            const origType = c.existingSymbolLinks(orig)?.declaredType;
+            if (origType !== undefined) c.symbolLinks(merged).declaredType = origType;
+          }
+        }
+      }
       links.resolvedMembers = early;
     }
   }

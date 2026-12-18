@@ -196,6 +196,8 @@ export const enum ObjectFlags {
   IsNeverIntersectionComputed = 1 << 25,
   IsNeverIntersection = 1 << 26,
   IsConstrainedTypeVariable = 1 << 27,
+  ShouldNormalizeIntersectionComputed = 1 << 28,
+  ShouldNormalizeIntersection = 1 << 29,
 
   ObjectTypeKindMask = ClassOrInterface |
     Reference |
@@ -1370,10 +1372,18 @@ export interface TypeChecking {
   falseTypeOf(t: ConditionalType): Type;
 }
 
+export const enum TypeExtraFlags {
+  None = 0,
+  IsWeakTypeComputed = 1 << 0,
+  IsWeakType = 1 << 1,
+}
+
 export class Type implements ProgramLifetime {
   flags: TypeFlags;
   objectFlags: ObjectFlags;
   readonly id: number;
+  /** Extra memoized flags (packs into the 4-byte padding after `id` on 64-bit targets). */
+  extraFlags: number;
   symbol: Symbol | undefined;
   alias: TypeAlias | undefined;
   /** For types with a computed base constraint (type variables, structured types, …). */
@@ -1385,6 +1395,7 @@ export class Type implements ProgramLifetime {
     this.flags = flags;
     this.objectFlags = sideStateForAll ? objectFlags | ObjectFlags.SideState : objectFlags;
     this.id = id | 0;
+    this.extraFlags = 0;
     this.symbol = symbol;
     this.alias = undefined;
     this.resolvedBaseConstraint = undefined;

@@ -36,6 +36,7 @@ import {
   TupleType,
   type Type,
   TypeAlias,
+  TypeExtraFlags,
   TypeFlags,
   TypeParameter,
   type TypeReference,
@@ -610,7 +611,9 @@ export function getBaseTypes(c: Checker, t: Type): Type[] {
       }
     }
     // Circular defaults may leave members partially resolved; reset them.
-    membersHolder(c, t).objectFlags &= ~ObjectFlags.MembersResolved;
+    const holder = membersHolder(c, t);
+    holder.objectFlags &= ~ObjectFlags.MembersResolved;
+    holder.extraFlags &= ~(TypeExtraFlags.IsWeakTypeComputed | TypeExtraFlags.IsWeakType);
     c.augmentMemberNames = undefined;
     c.augmentFirstMask = -1;
     c.augmentLastMask = -1;

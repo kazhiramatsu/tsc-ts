@@ -1584,11 +1584,13 @@ function resolveAnonymousTypeMembers(c: Checker, t: ObjectType): void {
       setStructuredTypeMembers(c, t, members, emptySignatures, emptySignatures, emptyIndexInfos);
     } else if (baseConstructorType === c.anyType) baseConstructorIndexInfo = c.anyBaseTypeIndexInfo;
   }
-  let indexInfos: IndexInfo[] = [];
+  let indexInfos: IndexInfo[] = emptyIndexInfos;
   const indexSymbol = members.get(InternalSymbolName.Index);
-  if (indexSymbol !== undefined) indexInfos = getIndexInfosOfIndexSymbol(c, indexSymbol, [...members.values()]);
+  if (indexSymbol !== undefined)
+    indexInfos = getIndexInfosOfIndexSymbol(c, indexSymbol, members.size === 0 ? emptySymbols : [...members.values()]);
   else {
-    if (baseConstructorIndexInfo !== undefined) indexInfos.push(baseConstructorIndexInfo);
+    let added: IndexInfo[] | undefined;
+    if (baseConstructorIndexInfo !== undefined) added = [baseConstructorIndexInfo];
     if ((symbol.flags & SymbolFlags.Enum) !== 0) {
       let numberLike = (getDeclaredTypeOfSymbol(c, symbol).flags & TypeFlags.Enum) !== 0;
       if (!numberLike)
@@ -1597,8 +1599,12 @@ function resolveAnonymousTypeMembers(c: Checker, t: ObjectType): void {
             numberLike = true;
             break;
           }
-      if (numberLike) indexInfos.push(c.enumNumberIndexInfo);
+      if (numberLike) {
+        if (added === undefined) added = [c.enumNumberIndexInfo];
+        else added.push(c.enumNumberIndexInfo);
+      }
     }
+    if (added !== undefined) indexInfos = added;
   }
   resolved.indexInfos = indexInfos.length === 0 ? emptyIndexInfos : indexInfos;
   // Members are resolved before signatures, which may use `typeof` on this type (#6072).

@@ -433,6 +433,10 @@ export class Checker implements TypeChecking {
   objectLastMask = -1;
   /** Pooled arrays for `getUnmatchedPropertyRecording` in `propertiesRelatedTo`. */
   readonly unmatchedFoundPool: (Symbol | undefined)[][] = [];
+  /** Direct-mapped cache from AST Node to (SourceFile, fileIndex) for `compareNodes` / `declarationPlaces`. */
+  nodeFileCacheNodes: (Node | undefined)[] | undefined = undefined;
+  nodeFileCacheFiles: (SourceFile | undefined)[] | undefined = undefined;
+  nodeFileCacheIdx: Int32Array | undefined = undefined;
 
   // Counters for type and signature ids.
   typeCount = 0;
@@ -574,8 +578,13 @@ export class Checker implements TypeChecking {
   /** `unionOfUnionTypes` without an alias, by both ids and the reduction packed into one number. */
   readonly unionOfUnionTypesById = new Map<number, Type>();
   readonly unionTypesByInputList = new TypeListCache<Type>();
+  /** Counter for impure union reductions (template-literal / constrained-type-var), matching tsrs `union_front_cache.impure`. */
+  unionImpureCount = 0;
   readonly intersectionTypes = new TypeListCache<Type>();
   readonly tupleTypes = new Map<string, Type>();
+  /** Shared tuple element type parameters & index names for `--fast` (`tsrs` `checker_12.rs`). */
+  readonly tupleElementTypeParameters: Type[] = [];
+  readonly tupleElementNames: string[] = [];
   readonly indexedAccessTypes = new Map<string, Type>();
   /** Unaliased deferred indexed accesses packed as `(objectId * 2^22 + indexId) * 16 + persistent`. */
   readonly indexedAccessTypesById = new Map<number, Type>();
@@ -1421,8 +1430,14 @@ export function disposeChecker(c: Checker): void {
   c.unionOfUnionTypes.clear();
   c.unionOfUnionTypesById.clear();
   c.unionTypesByInputList.clear();
+  c.unionImpureCount = 0;
+  c.nodeFileCacheNodes = undefined;
+  c.nodeFileCacheFiles = undefined;
+  c.nodeFileCacheIdx = undefined;
   c.intersectionTypes.clear();
   c.tupleTypes.clear();
+  c.tupleElementTypeParameters.length = 0;
+  c.tupleElementNames.length = 0;
   c.indexedAccessTypes.clear();
   c.indexedAccessTypesById.clear();
   c.indexedAccessUnionMemo.clear();
@@ -1467,6 +1482,9 @@ export function disposeChecker(c: Checker): void {
   c.memoCacheCount = 0;
   c.relationComparers = [];
   c.inferenceCaches.unstartedInferences.clear();
+  c.inferenceCaches.longInferTargets.clear();
+  c.inferenceCaches.fastInferKeys = undefined;
+  c.inferenceCaches.fastInferVals = undefined;
 }
 
 export const enum VarianceReporting {

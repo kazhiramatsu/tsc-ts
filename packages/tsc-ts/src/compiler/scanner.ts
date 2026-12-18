@@ -388,6 +388,7 @@ class IdentifierTable {
   private names: IdentifierName[];
   private texts: string[];
   private count: number;
+  private mask: number;
   // Per entry: 1 once its name was recorded among the file's identifier texts (`markRecorded`).
   private recorded: Uint8Array;
 
@@ -407,6 +408,7 @@ class IdentifierTable {
     this.names = [];
     this.texts = [];
     this.count = 0;
+    this.mask = ((this.slots.length >> 1) - 1) | 0;
   }
 
   /** Returns the typed-array scratch buffers to the 1-slot thread-local pool for the next file. */
@@ -472,7 +474,7 @@ class IdentifierTable {
     const slots = this.slots;
     const lengths = this.lengths;
     const texts = this.texts;
-    const mask = ((slots.length >> 1) - 1) | 0;
+    const mask = this.mask | 0;
     const slot0 = hash & mask;
     const p0 = slot0 << 1;
     const entry0 = slots[p0]! | 0;
@@ -546,7 +548,11 @@ class IdentifierTable {
     const p = slot << 1;
     slots[p] = (index + 1) | 0;
     slots[p + 1] = hash;
-    if (this.count * 2 > mask + 1) this.slots = rehash(slots);
+    if (this.count * 2 > mask + 1) {
+      const next = rehash(slots);
+      this.slots = next;
+      this.mask = ((next.length >> 1) - 1) | 0;
+    }
     return index;
   }
 }
@@ -1598,19 +1604,21 @@ export class Scanner {
 
   /** Fast path for ASCII identifiers and keywords, outlined out of `scan` to avoid spilling in the 45-case switch. */
   private scanAsciiIdentifier(ch: number, start: number, rawEnd: number): SyntaxKind {
+    ch = ch | 0;
+    start = start | 0;
+    rawEnd = rawEnd | 0;
     const chars = this.chars;
-    const charsLen = chars.length;
+    const charsLen = chars.length | 0;
     const end = rawEnd < charsLen ? rawEnd : charsLen;
     const identPart = asciiIdentPart;
-    const idLen = identPart.length;
-    let p = start + 1;
+    let p = (start + 1) | 0;
     let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
-    for (; p < end; p++) {
-      const c = chars[p] | 0;
-      if (c >= idLen || identPart[c] === 0) break;
+    for (; p < end; p = (p + 1) | 0) {
+      const c = chars[p]! | 0;
+      if (c >= 128 || (identPart[c]! | 0) === 0) break;
       hash = Math.imul(hash ^ c, 0x01000193);
     }
-    const next = p < end ? chars[p] | 0 : CharacterCodes.EOF;
+    const next = p < end ? chars[p]! | 0 : CharacterCodes.EOF;
     if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
       this.pos = p | 0;
       this.valueStart = start | 0;

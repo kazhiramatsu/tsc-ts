@@ -714,12 +714,12 @@ export function getIndexedAccessTypeOrUndefinedEx(
         const cached = byIndex.get(k2);
         if (cached !== undefined) return cached === null ? undefined : cached;
       }
-      const saveDepth = c.instantiationDepth;
       const saveTypes = c.typeCount;
       const saveInst = c.instantiationCount;
       const saveTotalInst = c.totalInstantiations;
       const saveReports = c.reports;
       const saveCycles = c.resolutionCycleCount;
+      const saveImpure = c.unionImpureCount;
       const propTypes: Type[] = [];
       let missing = false;
       for (const t of typesOf(indexType)) {
@@ -747,10 +747,10 @@ export function getIndexedAccessTypeOrUndefinedEx(
         c.typeCount !== saveTypes &&
         !(c.typeCount === saveTypes + 1 && result !== undefined && result.id === c.typeCount);
       if (
-        saveDepth === 0 &&
         !createdOther &&
         c.instantiationCount === saveInst &&
         c.totalInstantiations === saveTotalInst &&
+        c.unionImpureCount === saveImpure &&
         c.reports === saveReports &&
         c.resolutionCycleCount === saveCycles &&
         c.flowTypeCache === undefined &&

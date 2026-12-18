@@ -40,6 +40,7 @@ import {
   type TemplateLiteralType,
   Ternary,
   type Type,
+  TypeExtraFlags,
   TypeFlags,
   type TypePredicate,
   TypePredicateKind,
@@ -4545,14 +4546,27 @@ function getNormalizedUnionOrIntersectionType(c: Checker, t: Type, writing: bool
 }
 
 function shouldNormalizeIntersection(c: Checker, t: Type): boolean {
+  const side = sideOf(c, t);
+  const cached = side.objectFlags;
+  if ((cached & ObjectFlags.ShouldNormalizeIntersectionComputed) !== 0)
+    return (cached & ObjectFlags.ShouldNormalizeIntersection) !== 0;
   let hasInstantiable = false;
   let hasNullableOrEmpty = false;
-  for (const u of typesOf(t)) {
+  let result = false;
+  const types = typesOf(t);
+  for (let i = 0; i < types.length; i = (i + 1) | 0) {
+    const u = types[i]!;
     hasInstantiable = hasInstantiable || (u.flags & TypeFlags.Instantiable) !== 0;
     hasNullableOrEmpty = hasNullableOrEmpty || (u.flags & TypeFlags.Nullable) !== 0 || isEmptyAnonymousObjectType(c, u);
-    if (hasInstantiable && hasNullableOrEmpty) return true;
+    if (hasInstantiable && hasNullableOrEmpty) {
+      result = true;
+      break;
+    }
   }
-  return false;
+  side.objectFlags |=
+    ObjectFlags.ShouldNormalizeIntersectionComputed |
+    (result ? ObjectFlags.ShouldNormalizeIntersection : ObjectFlags.None);
+  return result;
 }
 
 function getNormalizedTupleType(c: Checker, t: Type, writing: boolean): Type {
@@ -4569,18 +4583,24 @@ function getNormalizedTupleType(c: Checker, t: Type, writing: boolean): Type {
 
 export function isWeakType(c: Checker, t: Type): boolean {
   if ((t.flags & TypeFlags.Object) !== 0) {
+    const side = sideOf(c, t);
+    const ef = side.extraFlags;
+    if ((ef & TypeExtraFlags.IsWeakTypeComputed) !== 0) return (ef & TypeExtraFlags.IsWeakType) !== 0;
     const resolved = resolveStructuredTypeMembers(c, t);
-    return (
+    const result =
       resolved.callSignatures.length === 0 &&
       resolved.constructSignatures.length === 0 &&
       resolved.indexInfos.length === 0 &&
       hasResolvedProperties(resolved) &&
-      resolvedPropertiesAreOptional(resolved)
-    );
+      resolvedPropertiesAreOptional(resolved);
+    if ((resolved.objectFlags & ObjectFlags.MembersResolved) !== 0)
+      resolved.extraFlags |= TypeExtraFlags.IsWeakTypeComputed | (result ? TypeExtraFlags.IsWeakType : 0);
+    return result;
   }
   if ((t.flags & TypeFlags.Substitution) !== 0) return isWeakType(c, (t as SubstitutionType).baseType);
   if ((t.flags & TypeFlags.Intersection) !== 0) {
-    for (const u of typesOf(t)) if (!isWeakType(c, u)) return false;
+    const types = typesOf(t);
+    for (let i = 0; i < types.length; i = (i + 1) | 0) if (!isWeakType(c, types[i]!)) return false;
     return true;
   }
   return false;
@@ -4751,13 +4771,26 @@ function discriminateTypeByDiscriminants(c: Checker, target: Type, discriminants
         : Ternary.False,
     );
   for (const prop of discriminants) {
+    const propType = getTypeOfSymbol(c, prop);
+    const propIsUnion = (propType.flags & TypeFlags.Union) !== 0;
+    const propConstituents = propIsUnion ? typesOf(propType) : undefined;
     let matched = false;
     for (let i = 0; i < types.length; i++) {
       if (include[i] === Ternary.False) continue;
       const targetType = getTypeOfPropertyOrIndexSignatureOfType(c, types[i]!, prop.name);
       if (targetType === undefined) continue;
-      if (someType(getTypeOfSymbol(c, prop), (s) => relater.isRelatedToSimple(s, targetType) !== Ternary.False))
-        matched = true;
+      let related = false;
+      if (!propIsUnion) {
+        related = relater.isRelatedToSimple(propType, targetType) !== Ternary.False;
+      } else {
+        for (let j = 0; j < propConstituents!.length; j++) {
+          if (relater.isRelatedToSimple(propConstituents![j]!, targetType) !== Ternary.False) {
+            related = true;
+            break;
+          }
+        }
+      }
+      if (related) matched = true;
       else include[i] = Ternary.Maybe;
     }
     // Without a match the discriminant is ignored.

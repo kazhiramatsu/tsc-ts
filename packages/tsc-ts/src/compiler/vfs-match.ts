@@ -113,15 +113,11 @@ export function readDirectory(
     new GlobMatcher(includes, excludes, absolutePath, caseSensitive, MatchUsage.Directories),
     extensions,
     onMatch,
+    hostPrefetch !== undefined ? prefetchSkipDirs(absolutePath, excludes) : undefined,
   );
   const basePaths = getBasePaths(path, includes, caseSensitive);
-  if (hostPrefetch !== undefined && basePaths.length >= 1) {
-    const roots: string[] = [];
-    for (const basePath of basePaths) roots.push(combinePaths(currentDirectory, basePath));
-    prefetchDirectories(roots, 8, prefetchSkipDirs(absolutePath, excludes));
-  }
   for (const basePath of basePaths) {
-    visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '');
+    visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '', 0);
   }
   const results = visitor.results;
   if (results.length === 1) return results[0];
@@ -673,6 +669,7 @@ class GlobVisitor {
     private readonly extensions: readonly string[],
     /** Called with each file as it matches. */
     private readonly onMatch: ((path: string) => void) | undefined,
+    private readonly skipDirs: string[] | undefined,
   ) {
     const buckets = Math.max(fileMatcher.includes.length, 1);
     this.results = [];
@@ -680,7 +677,7 @@ class GlobVisitor {
   }
 
   /** Walks `absolutePath`; `realPath` is its known real path, or `''` to look it up. */
-  visit(path: string, absolutePath: string, depth: number, realPath: string): void {
+  visit(path: string, absolutePath: string, depth: number, realPath: string, prefetchedDepth: number): void {
     if (realPath === '') realPath = this.fs.realpath(absolutePath);
     const canonical = getCanonicalFileName(realPath, this.fs.useCaseSensitiveFileNames);
     if (this.visited.has(canonical)) return;
@@ -704,9 +701,10 @@ class GlobVisitor {
     }
 
     const directories = entries.directories;
-    if (hostPrefetch !== undefined && (directories.length >= 2 || (this.visited.size === 1 && directories.length === 1))) {
-      // The subdirectories the walk enters (already filtered by includes/excludes), read ahead together,
-      // then entered in the same order.
+    const symlinks = entries.symlinks;
+    if (hostPrefetch !== undefined && prefetchedDepth <= 1 && directories.length >= 1) {
+      // Prefetch only the subdirectories that match `directoryMatcher`, passing tsconfig exclude skips
+      // so unrelated repo subtrees (e.g. tests/, dist-bench.noindex/, docs/) are never read ahead.
       const matched: string[] = [];
       const matchedPaths: string[] = [];
       for (const directory of directories) {
@@ -714,23 +712,27 @@ class GlobVisitor {
         matched.push(directory);
         matchedPaths.push(absolutePrefix + directory);
       }
+      let nextPrefetched = 0;
       if (matchedPaths.length >= 2 || (this.visited.size === 1 && matchedPaths.length === 1)) {
-        prefetchDirectories(matchedPaths, this.directoryMatcher.hasExcludes ? 1 : 4);
+        const prefetchDepth = depth === unlimitedDepth ? 8 : Math.min(8, depth);
+        prefetchDirectories(matchedPaths, prefetchDepth, this.skipDirs);
+        nextPrefetched = prefetchDepth;
       }
-      const symlinks = entries.symlinks;
       for (let i = 0; i < matched.length; i++) {
         const directory = matched[i]!;
-        const childRealPath = symlinks !== undefined && !symlinks.has(directory) ? combinePaths(realPath, directory) : '';
-        this.visit(pathPrefix + directory, matchedPaths[i]!, depth, childRealPath);
+        const isPlain = symlinks !== undefined && !symlinks.has(directory);
+        const childRealPath = isPlain ? combinePaths(realPath, directory) : '';
+        this.visit(pathPrefix + directory, matchedPaths[i]!, depth, childRealPath, isPlain ? nextPrefetched : 0);
       }
       return;
     }
+    const nextPrefetched = prefetchedDepth > 1 ? prefetchedDepth - 1 : 0;
     for (const directory of directories) {
       if (!this.directoryMatcher.matchesDirectory(absolutePrefix, directory)) continue;
       // Real paths of plain subdirectories follow from the parent's; symlinks need a lookup.
-      const symlinks = entries.symlinks;
-      const childRealPath = symlinks !== undefined && !symlinks.has(directory) ? combinePaths(realPath, directory) : '';
-      this.visit(pathPrefix + directory, absolutePrefix + directory, depth, childRealPath);
+      const isPlain = symlinks !== undefined && !symlinks.has(directory);
+      const childRealPath = isPlain ? combinePaths(realPath, directory) : '';
+      this.visit(pathPrefix + directory, absolutePrefix + directory, depth, childRealPath, isPlain ? nextPrefetched : 0);
     }
   }
 }

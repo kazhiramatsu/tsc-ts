@@ -57,6 +57,7 @@ import {
   getTypeReferenceArity,
   mapType,
   mapTypeEx,
+  recycleTypeList,
   isTupleType,
   tupleTargetOf,
   typesOf,
@@ -931,10 +932,47 @@ function getTypeOfPropertyOfContextualTypeEx(
   name: string,
   nameType: Type | undefined,
 ): Type | undefined {
-  // Most contextual types are not unions: map them without a closure (as mapTypeEx would).
+  // Map contextual unions inline (no closure allocation, mirroring `mapTypeEx(..., true)`).
   if ((t.flags & TypeFlags.Union) === 0)
     return (t.flags & TypeFlags.Never) !== 0 ? t : getTypeOfPropertyOfContextualConstituent(c, t, name, nameType);
-  return mapTypeEx(c, t, (u) => getTypeOfPropertyOfContextualConstituent(c, u, name, nameType), true);
+  return mapContextualPropertyUnion(c, t as UnionType, name, nameType);
+}
+
+function mapContextualPropertyUnion(
+  c: Checker,
+  union: UnionType,
+  name: string,
+  nameType: Type | undefined,
+): Type | undefined {
+  const origin = union.origin;
+  const types =
+    origin !== undefined && (origin.flags & TypeFlags.Union) !== 0 ? (origin as UnionType).types : union.types;
+  let mapped: Type[] | undefined;
+  const len = types.length;
+  for (let i = 0; i < len; i++) {
+    const s = types[i]!;
+    const m =
+      (s.flags & TypeFlags.Union) !== 0
+        ? mapContextualPropertyUnion(c, s as UnionType, name, nameType)
+        : (s.flags & TypeFlags.Never) !== 0
+          ? s
+          : getTypeOfPropertyOfContextualConstituent(c, s, name, nameType);
+    if (mapped !== undefined) {
+      if (m !== undefined) mapped.push(m);
+    } else if (m !== s) {
+      mapped = c.freeTypeLists.pop() ?? [];
+      for (let j = 0; j < i; j++) mapped.push(types[j]!);
+      if (m !== undefined) mapped.push(m);
+    }
+  }
+  if (mapped === undefined) return union;
+  if (mapped.length === 0) {
+    recycleTypeList(c, mapped);
+    return undefined;
+  }
+  const res = getUnionTypeEx(c, mapped, UnionReduction.None, undefined, undefined);
+  recycleTypeList(c, mapped);
+  return res;
 }
 
 function getTypeOfPropertyOfContextualConstituent(
@@ -944,39 +982,55 @@ function getTypeOfPropertyOfContextualConstituent(
   nameType: Type | undefined,
 ): Type | undefined {
   if ((u.flags & TypeFlags.Intersection) !== 0) {
-    let types: Type[] = [];
-    let indexInfoCandidates: Type[] = [];
+    let firstType: Type | undefined;
+    let types: Type[] | undefined;
+    let indexInfoCandidates: Type[] | undefined;
     let ignoreIndexInfos = false;
-    for (const constituent of typesOf(u)) {
+    const constituents = typesOf(u);
+    for (let i = 0; i < constituents.length; i++) {
+      const constituent = constituents[i]!;
       if ((constituent.flags & TypeFlags.Object) === 0) continue;
       if (
         isGenericMappedType(c, constituent) &&
         getMappedTypeNameTypeKind(c, constituent as MappedType) !== MappedTypeNameTypeKind.Remapping
       ) {
-        types = appendContextualPropertyTypeConstituent(
-          c,
-          types,
-          getIndexedMappedTypeSubstitutedTypeOfContextualType(c, constituent as MappedType, name, nameType),
-        );
+        const sub = getIndexedMappedTypeSubstitutedTypeOfContextualType(c, constituent as MappedType, name, nameType);
+        if (sub !== undefined) {
+          const v = (sub.flags & TypeFlags.Any) !== 0 ? c.unknownType : sub;
+          if (types !== undefined) types.push(v);
+          else if (firstType === undefined) firstType = v;
+          else types = [firstType, v];
+        }
         continue;
       }
       const propertyType = getTypeOfConcretePropertyOfContextualType(c, constituent, name);
       if (propertyType === undefined) {
-        if (!ignoreIndexInfos) indexInfoCandidates.push(constituent);
+        if (!ignoreIndexInfos) {
+          if (indexInfoCandidates === undefined) indexInfoCandidates = [constituent];
+          else indexInfoCandidates.push(constituent);
+        }
         continue;
       }
       ignoreIndexInfos = true;
-      indexInfoCandidates = [];
-      types = appendContextualPropertyTypeConstituent(c, types, propertyType);
+      indexInfoCandidates = undefined;
+      const v = (propertyType.flags & TypeFlags.Any) !== 0 ? c.unknownType : propertyType;
+      if (types !== undefined) types.push(v);
+      else if (firstType === undefined) firstType = v;
+      else types = [firstType, v];
     }
-    for (const candidate of indexInfoCandidates)
-      types = appendContextualPropertyTypeConstituent(
-        c,
-        types,
-        getTypeFromIndexInfosOfContextualType(c, candidate, name, nameType),
-      );
-    if (types.length === 0) return undefined;
-    return types.length === 1 ? types[0]! : getIntersectionType(c, types);
+    if (indexInfoCandidates !== undefined) {
+      for (let i = 0; i < indexInfoCandidates.length; i++) {
+        const idxType = getTypeFromIndexInfosOfContextualType(c, indexInfoCandidates[i]!, name, nameType);
+        if (idxType !== undefined) {
+          const v = (idxType.flags & TypeFlags.Any) !== 0 ? c.unknownType : idxType;
+          if (types !== undefined) types.push(v);
+          else if (firstType === undefined) firstType = v;
+          else types = [firstType, v];
+        }
+      }
+    }
+    if (types !== undefined) return getIntersectionType(c, types);
+    return firstType;
   }
   if ((u.flags & TypeFlags.Object) === 0) return undefined;
   if (isGenericMappedType(c, u) && getMappedTypeNameTypeKind(c, u as MappedType) !== MappedTypeNameTypeKind.Remapping)
@@ -1051,13 +1105,6 @@ function getTypeFromIndexInfosOfContextualType(
     nameType ?? getStringLiteralType(c, name),
   );
   return info !== undefined ? info.valueType : undefined;
-}
-
-/** `any` gives no contextual information and would spoil other constituents, so it becomes `unknown`. */
-function appendContextualPropertyTypeConstituent(c: Checker, types: Type[], t: Type | undefined): Type[] {
-  if (t === undefined) return types;
-  types.push((t.flags & TypeFlags.Any) !== 0 ? c.unknownType : t);
-  return types;
 }
 
 function getContextualTypeForBinaryOperand(
