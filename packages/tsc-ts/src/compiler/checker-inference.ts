@@ -265,6 +265,7 @@ const enum ExpandingFlags {
 // Shared empty candidate lists: an InferenceInfo gets its own on its first candidate, as tsgo's nil
 // slices do. Never changed.
 const noCandidates: Type[] = [];
+const emptyInferences: InferenceInfo[] = [];
 
 /** Inferences for one type parameter. */
 export class InferenceInfo {
@@ -623,6 +624,29 @@ export class FastInferMemo {
 }
 
 /** Infers from `source` to `target` for the type parameters of `inferences`. */
+function acquireInferenceState(
+  c: Checker,
+  inferences: InferenceInfo[],
+  originalTarget: Type,
+  priority: InferencePriority,
+  contravariant: boolean,
+): InferenceState {
+  const pool = c.inferenceCaches.freeStates;
+  if (pool.length !== 0) {
+    const state = pool.pop()!;
+    state.reset(inferences, originalTarget, priority, contravariant);
+    return state;
+  }
+  return new InferenceState(c, inferences, originalTarget, priority, contravariant);
+}
+
+function releaseInferenceState(caches: InferenceCaches, state: InferenceState): void {
+  if (caches.freeStates.length < 16) {
+    state.clearForPool();
+    caches.freeStates.push(state);
+  }
+}
+
 export function inferTypes(
   c: Checker,
   inferences: InferenceInfo[],
@@ -631,6 +655,7 @@ export function inferTypes(
   priority: InferencePriority,
   contravariant: boolean,
 ): void {
+  const caches = c.inferenceCaches;
   const n = inferences.length | 0;
   if (
     !c.fastMode ||
@@ -639,15 +664,16 @@ export function inferTypes(
     n === 0 ||
     n > FastInferMaxInfos
   ) {
-    const state = new InferenceState(c, inferences, target, priority, contravariant);
+    const state = acquireInferenceState(c, inferences, target, priority, contravariant);
     state.inferFromTypes(source, target);
+    releaseInferenceState(caches, state);
     return;
   }
-  const caches = c.inferenceCaches;
   if (!caches.longInferTargets.has(target)) {
     const steps0 = caches.inferSteps;
-    const state = new InferenceState(c, inferences, target, priority, contravariant);
+    const state = acquireInferenceState(c, inferences, target, priority, contravariant);
     state.inferFromTypes(source, target);
+    releaseInferenceState(caches, state);
     if (caches.inferSteps - steps0 >= 16) caches.longInferTargets.add(target);
     return;
   }
@@ -671,8 +697,9 @@ export function inferTypes(
     const cclen = ccands.length | 0;
     if (pos + 6 + clen + cclen > FastInferMaxKeyWords) {
       if (memo !== undefined) memo.keyPool.push(key);
-      const state = new InferenceState(c, inferences, target, priority, contravariant);
+      const state = acquireInferenceState(c, inferences, target, priority, contravariant);
       state.inferFromTypes(source, target);
+      releaseInferenceState(caches, state);
       return;
     }
     const tp = info.typeParameter.id | 0;
@@ -747,8 +774,10 @@ export function inferTypes(
   const searches: Type[] = [];
   c.unresolvedPropertySearches = searches;
   c.reliabilityFlags = 0;
-  const state = new InferenceState(c, inferences, target, priority, contravariant);
+  const state = acquireInferenceState(c, inferences, target, priority, contravariant);
   state.inferFromTypes(source, target);
+  const cleared = state.clearedInferences;
+  releaseInferenceState(caches, state);
   const walkFlags = c.reliabilityFlags;
   c.reliabilityFlags = saveRel | walkFlags;
   c.unresolvedPropertySearches = outerSearches;
@@ -780,7 +809,7 @@ export function inferTypes(
     const snapshot: InferenceInfo[] = [];
     for (let k = 0; k < n; k = (k + 1) | 0) snapshot.push(inferences[k]!.clone());
     const uniqSearched = searches.length <= 1 ? searches : [...new Set(searches)];
-    memo.set(h, key, pos, new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched));
+    memo.set(h, key, pos, new FastInferEntry(snapshot, cleared, walkFlags, uniqSearched));
   }
   if (memo !== undefined) memo.keyPool.push(key);
 }
@@ -1087,8 +1116,8 @@ const enum InferenceStateFlags {
 
 class InferenceState {
   readonly c: Checker;
-  readonly inferences: InferenceInfo[];
-  readonly originalTarget: Type;
+  inferences: InferenceInfo[];
+  originalTarget: Type;
   priority: InferencePriority;
   inferencePriority: InferencePriority = InferencePriority.MaxValue;
   private stateFlags: InferenceStateFlags;
@@ -1112,7 +1141,7 @@ class InferenceState {
    * Where this walk's entries start on the checker's invokeOnce stacks (`InferenceCaches.invokeSourceStack`). The
    * `stackDepth` entries from there are live: the pairs being visited.
    */
-  readonly stackBase: InferencePriority;
+  stackBase: InferencePriority;
   stackDepth: InferencePriority = 0 as InferencePriority;
 
   constructor(
@@ -1128,6 +1157,36 @@ class InferenceState {
     this.priority = priority;
     this.stateFlags = contravariant ? InferenceStateFlags.Contravariant : InferenceStateFlags.None;
     this.stackBase = (c.inferenceCaches.invokeStackDepth | 0) as InferencePriority;
+  }
+
+  reset(
+    inferences: InferenceInfo[],
+    originalTarget: Type,
+    priority: InferencePriority,
+    contravariant: boolean,
+  ): void {
+    this.inferences = inferences;
+    this.originalTarget = originalTarget;
+    this.priority = priority;
+    this.inferencePriority = InferencePriority.MaxValue;
+    this.stateFlags = contravariant ? InferenceStateFlags.Contravariant : InferenceStateFlags.None;
+    this.propagationType = undefined;
+    this.visitedMode = -1 as InferencePriority;
+    this.visitedPairs = undefined;
+    this.firstVisitKey = -1;
+    this.firstVisitMode = 0 as InferencePriority;
+    this.firstVisitStatus = InferencePriority.MaxValue;
+    this.stackBase = (this.c.inferenceCaches.invokeStackDepth | 0) as InferencePriority;
+    this.stackDepth = 0 as InferencePriority;
+  }
+
+  clearForPool(): void {
+    this.inferences = emptyInferences;
+    this.originalTarget = this.c.anyType;
+    this.propagationType = undefined;
+    this.visited = undefined;
+    this.visitedSpelled = undefined;
+    this.visitedPairs = undefined;
   }
 
   get contravariant(): boolean {
@@ -3425,6 +3484,8 @@ export class InferenceCaches {
   inferSteps = 0;
   readonly longInferTargets = new Set<Type>();
   fastInferMemo: FastInferMemo | undefined = undefined;
+  /** Reusable `InferenceState` pool to avoid per-call 144B allocations in `inferTypes`. */
+  readonly freeStates: InferenceState[] = [];
 }
 
 // ---- Constraints of `infer` type parameters

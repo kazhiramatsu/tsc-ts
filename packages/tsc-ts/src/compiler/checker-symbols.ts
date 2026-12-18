@@ -232,7 +232,9 @@ export class CheckerNameResolver extends NameResolver {
       location !== undefined &&
       ((meaning & SymbolFlags.BlockScopedVariable) !== 0 ||
         ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
-          (meaning & SymbolFlags.Value) === SymbolFlags.Value))
+          (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
+      ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
+        (result.id !== 0 && result.id <= c.maxMergedSymbolId))
     )
       checkResolvedBlockScopedVariable(this.checker, result, location);
     // A module can't reference the value of a UMD global (`export as namespace`).
@@ -297,7 +299,12 @@ export class CheckerNameResolver extends NameResolver {
           declarationNameToString(file, location),
         );
     }
-    if (location !== undefined && (meaning & SymbolFlags.Value) !== 0)
+    if (
+      location !== undefined &&
+      (meaning & SymbolFlags.Value) !== 0 &&
+      (result.flags & SymbolFlags.Alias) !== 0 &&
+      (result.flags & SymbolFlags.Value) === 0
+    )
       checkTypeOnlyAliasUse(this.checker, location, result, result.name);
     // Under isolatedModules, a value import named like a global value that the file uses must be type-only.
     if (

@@ -1491,6 +1491,7 @@ export function disposeChecker(c: Checker): void {
   c.inferenceCaches.unstartedInferences.clear();
   c.inferenceCaches.longInferTargets.clear();
   c.inferenceCaches.fastInferMemo = undefined;
+  c.inferenceCaches.freeStates.length = 0;
 }
 
 export const enum VarianceReporting {
