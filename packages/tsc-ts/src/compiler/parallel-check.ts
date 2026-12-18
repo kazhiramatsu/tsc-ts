@@ -38,6 +38,7 @@
  * thread revives the diagnostics it receives against its own files.
  */
 import { lazyLibrariesAllowed } from './lazy-libraries.js';
+import { isFastMode } from './fast-mode.js';
 import {
   boardWords,
   helpWithStatements,
@@ -71,10 +72,11 @@ import { getEmitDeclarations, isIncremental } from './options.js';
 import { DeclarationSignatureWriter } from './incremental.js';
 import { useLazyJSDocTable } from './parser.js';
 import type { CheckedProgram } from './program-checker.js';
-import type { Program } from './program.js';
+import { type Program, sortAndDeduplicateDiagnostics } from './program.js';
 import type { SourceFile } from './ast.js';
 import { lastSymbolIdValue } from './symbol.js';
 import { shareMergedGlobals } from './checker-symbols.js';
+import { checkUnusedIdentifiers } from './checker-unused.js';
 import { availableCpus, cgroupMemoryLimit } from './cgroup.js';
 import { readFileSync } from 'node:fs';
 import { totalmem } from 'node:os';
@@ -271,6 +273,9 @@ export class CheckerResult {
      */
     readonly helped: number[] = [],
     readonly helpedReporting: number[] = [],
+    /** In `--fast` mode: file indices this helper found diagnostics in, and those raw diagnostics. */
+    readonly helpedDiagFiles: number[] = [],
+    readonly helpedDiagnostics: Diagnostic[][] = [],
   ) {}
 }
 
@@ -319,6 +324,7 @@ export type PackedResult = {
   readonly limitHits: number;
   readonly helped: number[];
   readonly helpedReporting: number[];
+  readonly helpedDiagFiles: Int32Array;
 };
 
 class ResultPacker {
@@ -411,6 +417,8 @@ export function packResult(result: CheckerResult, program: Program): PackedResul
   packer.reported(result.globals);
   packer.nums.push(result.emits.length);
   for (const emit of result.emits) packer.emit(emit);
+  packer.nums.push(result.helpedDiagnostics.length);
+  for (const list of result.helpedDiagnostics) packer.reported(list);
   return {
     index: result.index,
     files: Int32Array.from(result.files),
@@ -426,6 +434,7 @@ export function packResult(result: CheckerResult, program: Program): PackedResul
     limitHits: result.limitHits,
     helped: result.helped,
     helpedReporting: result.helpedReporting,
+    helpedDiagFiles: Int32Array.from(result.helpedDiagFiles),
   };
 }
 
@@ -542,6 +551,9 @@ export function unpackResult(
   const emits: EmitResult[] = [];
   const ne = unpacker.count();
   for (let k = 0; k < ne; k++) emits.push(unpacker.emit());
+  const helpedDiagnostics: Diagnostic[][] = [];
+  const nh = unpacker.count();
+  for (let k = 0; k < nh; k++) helpedDiagnostics.push(unpacker.reported());
   return new CheckerResult(
     packed.index,
     Array.from(packed.files),
@@ -559,6 +571,8 @@ export function unpackResult(
     packed.limitHits,
     packed.helped,
     packed.helpedReporting,
+    Array.from(packed.helpedDiagFiles),
+    helpedDiagnostics,
   );
 }
 
@@ -1914,6 +1928,7 @@ export function planStaticSchedule(
   checkedOrder: readonly number[] = checkedFiles(checked),
   costs?: CheckCosts,
   closureBudget = maxLibraryClosureEntries,
+  costFirst = false,
 ): CheckPlan {
   const ranges: number[] = [];
   if (count <= 1 || checkedOrder.length === 0) {
@@ -2078,9 +2093,11 @@ export function planStaticSchedule(
   }
 
   const order: number[] = [];
+  const cost = costs.cost;
   for (const checker of checkers) {
     const start = order.length;
-    checker.files.sort((a, b) => a - b);
+    if (costFirst) checker.files.sort((a, b) => cost[b]! - cost[a]! || a - b);
+    else checker.files.sort((a, b) => a - b);
     for (const i of checker.files) order.push(i);
     ranges.push(start, order.length);
   }
@@ -2390,11 +2407,13 @@ export function checkFromQueue(
   // resolved a type before it reached the file is part of the file's diagnostics.
   const staticOrder = Atomics.load(counter, 2) === staticSchedule;
   const helped = Atomics.load(counter, 2) === helpedSchedule;
+  const fast = isFastMode();
   const retirement = staticOrder ? 0 : retirementMemory(index);
   // A round of the shared queue is checked again on the fixed ranges once a checker made an
   // instantiation-limit hit (`startParallelCheck`): the main thread hears of the first hit when it is made,
   // not with this thread's result. Not where this thread writes files: the main thread lets such a round end.
-  if (endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
+  // In `--fast` mode, instantiation limits never freeze stealing or trigger a fixed-range recheck.
+  if (!fast && endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
     const post = parallelCheck.limitHit;
     if (post !== undefined) {
       const checker = checked.checker;
@@ -2409,16 +2428,18 @@ export function checkFromQueue(
     }
   }
   // The statements of the program's huge containers are shared between the checkers of the fixed ranges with
-  // help (shared-statements.ts), where this thread only checks: every statement's side effects are not then
-  // in one checker, which emit, declaration diagnostics and a checker continued at its file limit need.
+  // help (shared-statements.ts), or dynamic queue in `--fast` mode, where this thread only checks: every
+  // statement's side effects are not then in one checker, which emit, declaration diagnostics and a checker
+  // continued at its file limit need.
+  const allowSharedStatements = helped || (fast && !staticOrder);
   const sharedStatements =
     statements !== undefined &&
-    helped &&
+    allowSharedStatements &&
     !onMainThread &&
     checking &&
     limit === 0 &&
     writer === undefined &&
-    emitter === undefined
+    (fast || emitter === undefined)
       ? new SharedStatements(statements, files)
       : undefined;
   if (sharedStatements !== undefined) checked.checker.sharedStatements = sharedStatements;
@@ -2503,7 +2524,13 @@ export function checkFromQueue(
     done.push(i);
     const fileStart = verbose || timeline ? performance.now() : 0;
     // Without `checking` the file is only emitted: declaration emit checks what it needs.
-    const fileDiagnostics = checking ? checked.unfilteredDiagnosticsOfFile(files[i]!) : [];
+    // In `--fast` mode, board files return raw checker diagnostics so `joinSharedStatements` can merge
+    // helper diagnostics before applying `// @ts-expect-error` / `// @ts-ignore` directives.
+    const fileDiagnostics = checking
+      ? fast && sharedStatements !== undefined && sharedStatements.hasFile(i)
+        ? checked.checker.getDiagnostics(files[i]!)
+        : checked.unfilteredDiagnosticsOfFile(files[i]!)
+      : [];
     diagnostics.push(fileDiagnostics);
     if (blocksOnErrors && fileDiagnostics.length > 0) blockEmit(counter);
     if (timeline)
@@ -2558,11 +2585,23 @@ export function checkFromQueue(
     let taking = false;
     while (statementsLeft(sharedStatements)) {
       if (!taking) {
-        if (!takesOthersFiles(counter)) break;
+        if (helped && !takesOthersFiles(counter)) break;
         taking = true;
         mark('helping with statements');
       }
       if (!helpWithStatements(checked.checker, sharedStatements, Atomics.load(counter, 3))) break;
+    }
+  }
+  const helpedDiagFiles: number[] = [];
+  const helpedDiagnostics: Diagnostic[][] = [];
+  if (fast && sharedStatements !== undefined && sharedStatements.helpedFiles.length > 0) {
+    for (const fileIdx of sharedStatements.helpedFiles) {
+      if (done.indexOf(fileIdx) >= 0) continue;
+      const hd = checked.checker.diagnostics.forFile(files[fileIdx]!.fileName);
+      if (hd.length > 0) {
+        helpedDiagFiles.push(fileIdx);
+        helpedDiagnostics.push(hd);
+      }
     }
   }
   mark(`checked ${done.length} files, ${unitsDone.length} ranges`);
@@ -2611,6 +2650,8 @@ export function checkFromQueue(
     checked.checker.instantiationLimitHits,
     sharedStatements === undefined ? [] : sharedStatements.helped,
     sharedStatements === undefined ? [] : sharedStatements.reporting,
+    helpedDiagFiles,
+    helpedDiagnostics,
   );
 }
 
@@ -2959,11 +3000,40 @@ export function startParallelCheck(
   // except the ones an instantiation limit reports, which depend on what the checker resolved before (`finish`
   // checks the program again on the fixed ranges when one is reported), and the declarations checkers share are
   // resolved before checking starts. `TSC_TS_CHECK_DYNAMIC=0` keeps each checker's fixed range instead.
+  const fast = isFastMode();
   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
   // Such a check starts on the fixed ranges, with help (`helpedSchedule`), unless the queue is asked for.
+  // In `--fast` mode, keep `helpedSchedule` (preserving `planStaticSchedule`'s library/directory affinity
+  // which cuts total CPU by ~20-30% vs `planSchedule`), but sort each checker's range costliest-first
+  // and never freeze stealing or recheck on instantiation limits.
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
+  // In `--fast` mode, cap checkers for small projects (~24 checked files per checker, at least 4) unless
+  // `--checkers` was pinned or a huge file (>= 200 KB) benefits from full-core statement sharing.
+  if (fast && !fixedRanges && !(config?.checkersPinned) && program.options.checkers === undefined && count > tsgoCheckers) {
+    let maxCheckedChars = 0;
+    const lens = textLengths(program);
+    for (const i of checkedOrder) if (lens[i]! > maxCheckedChars) maxCheckedChars = lens[i]!;
+    if (maxCheckedChars < 200_000) {
+      const smallCap = Math.max(tsgoCheckers, Math.ceil(checkedOrder.length / 24));
+      if (smallCap < count) {
+        count = smallCap;
+        if (config !== undefined) {
+          config.checkers = count;
+          config.checkersSource = Source.Static;
+          config.checkersReasons.push(`fast small-project cap: ${checkedOrder.length} files -> ${count}`);
+        }
+      }
+    }
+  }
   const planFixed = (checkers: number): CheckPlan =>
-    planStaticSchedule(checked, checkers, checkedOrder, checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined);
+    planStaticSchedule(
+      checked,
+      checkers,
+      checkedOrder,
+      checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
+      maxLibraryClosureEntries,
+      fast && !fixedRanges,
+    );
   // The plan upstream checks by, which is also what the number of checkers is decided from (`checkSignals`
   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
   const planFor = (checkers: number): CheckPlan =>
@@ -3042,10 +3112,12 @@ export function startParallelCheck(
   }
   mark(`planned ${order.length} files, ${plan.heavy} heavy`);
   const perFile: (Diagnostic[] | undefined)[] = [];
+  const perFileHelped: (Diagnostic[] | undefined)[] = [];
   const perFileDeclarations: (Diagnostic[] | undefined)[] = [];
   const perFileEmits: (EmitResult | undefined)[] = [];
   for (let i = 0; i < files.length; i++) {
     perFile.push(undefined);
+    perFileHelped.push(undefined);
     perFileDeclarations.push(undefined);
     perFileEmits.push(undefined);
   }
@@ -3083,7 +3155,15 @@ export function startParallelCheck(
       joinRanges(checked, units, perUnit, perFile);
       if (statementBoards !== undefined) {
         const hitsBefore = checked.limitHitsOnNewCheckers;
-        joinSharedStatements(checked, statementBoards, boardHelped, boardReporting, perFile, threadFailed);
+        joinSharedStatements(
+          checked,
+          statementBoards,
+          boardHelped,
+          boardReporting,
+          perFile,
+          perFileHelped,
+          threadFailed,
+        );
         // A file checked again whole had a checker of its own, whose hits are the round's as any checker's.
         if (checked.limitHitsOnNewCheckers > hitsBefore) limitHit = true;
       }
@@ -3109,7 +3189,7 @@ export function startParallelCheck(
         process.stderr.write(
           `checkers: fixed ranges with help: ${['no checker took another\'s files', 'checkers took others\' files', 'kept fixed at an instantiation limit'][Atomics.load(scheduleWords, 0)]}\n`,
         );
-      if (dynamicCheck && !fixedSoFar && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
+      if (!fast && dynamicCheck && !fixedSoFar && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
         checked.threadTypeCount = typesAtStart;
         checked.threadInstantiations = instantiationsAtStart;
         checked.threadSymbolCount = symbolsAtStart;
@@ -3182,6 +3262,13 @@ export function startParallelCheck(
     for (const d of result.globals) checked.parallelGlobalDiagnostics.push(d);
     for (const b of result.helped) boardHelped[b] = 1;
     for (const b of result.helpedReporting) boardReporting[b] = 1;
+    for (let k = 0; k < result.helpedDiagFiles.length; k++) {
+      const fileIdx = result.helpedDiagFiles[k]!;
+      const diags = result.helpedDiagnostics[k]!;
+      let list = perFileHelped[fileIdx];
+      if (list === undefined) perFileHelped[fileIdx] = list = [];
+      for (const d of diags) list.push(d);
+    }
     if (trace) {
       const st = result.stats;
       const rel = (t: number | undefined): string => (t === undefined ? '?' : String(t - epoch));
@@ -3312,8 +3399,9 @@ export function startParallelCheck(
   // incremental program): a helper's is not the file's checker's. And not where the checkers share
   // results or resolve the library roots first: a checker that took another's results for a file's
   // declarations does not check that file (`forbidden`), which taking its statements would get around.
+  const checksUnused = program.options.noUnusedLocals === true || program.options.noUnusedParameters === true;
   const statementBoards =
-    helpedRound &&
+    (helpedRound || (fast && dynamicCheck && checking && count > 1)) &&
     shared &&
     !mainChecks &&
     sharing === undefined &&
@@ -3322,11 +3410,10 @@ export function startParallelCheck(
     emitsTo === undefined &&
     declarationsTo === undefined &&
     !checkersEmit(checked, emits) &&
-    !checkersReportDeclarations(checked) &&
-    program.options.noUnusedLocals !== true &&
-    program.options.noUnusedParameters !== true &&
+    (fast || !checkersReportDeclarations(checked)) &&
+    (fast || !checksUnused) &&
     program.options.importHelpers !== true
-      ? sharedStatementBoards(files, order, program.options)
+      ? sharedStatementBoards(files, order, program.options, fast && checksUnused ? lastSymbolIdValue() + 1 : 0)
       : undefined;
   if (statementBoards !== undefined && shared) publish(statementBoards.keys);
   if (trace && statementBoards !== undefined)
@@ -3457,12 +3544,15 @@ function joinSharedStatements(
   helped: readonly number[],
   reporting: readonly number[],
   perFile: (Diagnostic[] | undefined)[],
+  perFileHelped: readonly (Diagnostic[] | undefined)[],
   threadFailed: boolean,
 ): void {
   const files = checked.program.getSourceFiles();
   const words = new Int32Array(boards.words);
   const keys = boards.keys;
   const trace = process.env.TSC_TS_CHECKERS_TRACE !== undefined;
+  const fast = isFastMode();
+  const refKinds = fast && boards.refKinds !== undefined ? new Int32Array(boards.refKinds) : undefined;
   // A file's boards are consecutive.
   for (let b = 0; b < keys.length / 3;) {
     const i = keys[3 * b]!;
@@ -3473,8 +3563,39 @@ function joinSharedStatements(
       // The board's own word too: a checker sets it when it finds a diagnostic in the file.
       if (reporting[b] === 1 || Atomics.load(words, boardWords * b + 2) !== 0) clean = false;
     }
-    if (!taken) continue;
     const own = perFile[i];
+    if (fast) {
+      if (own === undefined) continue;
+      if (threadFailed && taken) {
+        perFile[i] = checked.unfilteredDiagnosticsOfFileOnNewChecker(files[i]!);
+        continue;
+      }
+      const extra = perFileHelped[i];
+      let unusedDiags: Diagnostic[] | undefined = undefined;
+      if (refKinds !== undefined) {
+        const mainChecker = checked.checker;
+        const prevRef = mainChecker.sharedRefKinds;
+        mainChecker.sharedRefKinds = refKinds;
+        checkUnusedIdentifiers(mainChecker, files[i]!);
+        mainChecker.sharedRefKinds = prevRef;
+        const found = mainChecker.diagnostics.forFile(files[i]!.fileName);
+        if (found.length > 0) unusedDiags = found;
+      }
+      let combined = own;
+      if (extra !== undefined || unusedDiags !== undefined) {
+        const merged = own.slice();
+        if (extra !== undefined) for (const d of extra) merged.push(d);
+        if (unusedDiags !== undefined) for (const d of unusedDiags) merged.push(d);
+        combined = sortAndDeduplicateDiagnostics(merged);
+      }
+      perFile[i] = checked.unfilteredDiagnosticsFromChecks(files[i]!, combined);
+      if (trace && taken)
+        process.stderr.write(
+          `checkers: ${files[i]!.fileName}: statements shared (fast merged, ${combined.length} raw diags)\n`,
+        );
+      continue;
+    }
+    if (!taken) continue;
     if (own === undefined) continue;
     if (clean && own.length === checked.unfilteredDiagnosticsOfCleanRanges(files[i]!).length) {
       if (trace) process.stderr.write(`checkers: ${files[i]!.fileName}: statements shared, no diagnostics\n`);
@@ -3574,6 +3695,8 @@ class Revival {
       copy.limitHits,
       copy.helped,
       copy.helpedReporting,
+      copy.helpedDiagFiles,
+      copy.helpedDiagnostics.map((diagnostics) => diagnostics.map((d) => this.diagnostic(d))),
     );
   }
 

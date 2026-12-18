@@ -1,4 +1,5 @@
 // Classes and interfaces.
+import { checkOwnClassMembers } from './shared-statements.js';
 import { checkCollisionsForDeclarationName, markPrivateIdentifierScope } from './checker-generated-code.js';
 import { isNamedEvaluationSource } from './transformers/named-evaluation.js';
 import { classOrConstructorParameterIsDecorated } from './transformers/decorator-utilities.js';
@@ -156,14 +157,16 @@ export function checkClassLikeDeferred(c: Checker, node: Node): void {
 }
 
 function checkClassMembers(c: Checker, node: Node): void {
-  for (
-    let childIndex = 0, childList = getMembers(node)!, childEnd = childList.length | 0;
-    childIndex < childEnd;
-    childIndex++
-  ) {
-    const member = childList.slots[childList.start + childIndex]!;
-    checkClassMember(c, member);
-  }
+  const shared = c.sharedStatements;
+  if (shared === undefined || !checkOwnClassMembers(c, shared, node, getMembers(node)!))
+    for (
+      let childIndex = 0, childList = getMembers(node)!, childEnd = childList.length | 0;
+      childIndex < childEnd;
+      childIndex++
+    ) {
+      const member = childList.slots[childList.start + childIndex]!;
+      checkClassMember(c, member);
+    }
   checkConstructorDeclaredProperties(c, node);
 }
 
@@ -258,7 +261,7 @@ function checkHeritageClauses(c: Checker, clauses: NodeList, isClass: boolean): 
   }
 }
 
-function checkClassMember(c: Checker, member: Node): void {
+export function checkClassMember(c: Checker, member: Node): void {
   checkJSDocLinksOfNode(c, member);
   if (
     member.kind === SyntaxKind.PropertyDeclaration ||

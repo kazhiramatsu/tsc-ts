@@ -140,11 +140,21 @@ export function checkSourceFile(c: Checker, file: SourceFile, checkUnused = fals
   c.flowAnalysisDisabled = false;
   c.flowAnalysisDisabledBody = undefined;
   const links = c.nodeLinks(file);
+  const shared = c.sharedStatements;
+  const deferUnused =
+    checkUnused && shared !== undefined && shared.refKinds !== undefined && shared.hasFileNode(file);
   if ((links.flags & NodeCheckFlags.TypeChecked) === 0) {
     links.flags |= NodeCheckFlags.TypeChecked;
-    checkSourceFileWorker(c, file);
+    if (deferUnused) {
+      const prevRef = c.sharedRefKinds;
+      c.sharedRefKinds = shared!.refKinds;
+      checkSourceFileWorker(c, file);
+      c.sharedRefKinds = prevRef;
+    } else {
+      checkSourceFileWorker(c, file);
+    }
   }
-  if (checkUnused && (links.flags & NodeCheckFlags.UnusedChecked) === 0) {
+  if (checkUnused && !deferUnused && (links.flags & NodeCheckFlags.UnusedChecked) === 0) {
     links.flags |= NodeCheckFlags.UnusedChecked;
     checkUnusedIdentifiers(c, file);
   }

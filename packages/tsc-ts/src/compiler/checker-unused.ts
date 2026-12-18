@@ -187,7 +187,12 @@ export function markPropertyAsReferenced(
   }
   const target = (prop.checkFlags & CheckFlags.Instantiated) !== 0 ? c.symbolTargets.get(getSymbolId(prop))! : prop;
   const id = getSymbolId(target);
-  c.symbolReferenceKinds.set(id, c.symbolReferenceKinds.get(id) | SymbolFlags.All);
+  const prev = c.symbolReferenceKinds.get(id);
+  if (prev !== SymbolFlags.All) {
+    c.symbolReferenceKinds.set(id, prev | SymbolFlags.All);
+    const sharedRef = c.sharedRefKinds;
+    if (sharedRef !== undefined && id < sharedRef.length) Atomics.or(sharedRef, id, SymbolFlags.All);
+  }
 }
 
 /** Marks the property a destructuring name selects from `objectType` as referenced. */
@@ -342,13 +347,19 @@ const enum UnusedKind {
   Parameter,
 }
 
+function symbolRefKinds(c: Checker, id: number): number {
+  const sharedRef = c.sharedRefKinds;
+  if (sharedRef !== undefined) return id < sharedRef.length ? sharedRef[id]! : 0;
+  return c.symbolReferenceKinds.get(id);
+}
+
 function isReferenced(c: Checker, symbol: Symbol): boolean {
-  return c.symbolReferenceKinds.get(getSymbolId(symbol)) !== 0;
+  return symbolRefKinds(c, getSymbolId(symbol)) !== 0;
 }
 
 function referenceKindsOfDeclaration(c: Checker, node: Node): SymbolFlags {
   const symbol = getSymbolOfDeclaration(c, node);
-  return symbol === undefined ? SymbolFlags.None : c.symbolReferenceKinds.get(getSymbolId(symbol));
+  return symbol === undefined ? SymbolFlags.None : symbolRefKinds(c, getSymbolId(symbol));
 }
 
 function reportUnused(c: Checker, location: Node, kind: UnusedKind, diagnostic: Diagnostic): void {
@@ -438,7 +449,7 @@ function checkUnusedLocalsAndParameters(c: Checker, node: Node): void {
   let variableParents: Set<Node> | undefined;
   let importClauses: Map<Node, Node[]> | undefined;
   for (const local of locals.values()) {
-    const referenceKinds = c.symbolReferenceKinds.get(getSymbolId(local));
+    const referenceKinds = symbolRefKinds(c, getSymbolId(local));
     if ((local.flags & SymbolFlags.TypeParameter) !== 0) {
       if ((local.flags & SymbolFlags.Variable) === 0 || (referenceKinds & SymbolFlags.Variable) !== 0) continue;
     } else if (
@@ -645,7 +656,11 @@ function checkUnusedTypeParameters(c: Checker, node: Node): void {
 
 function isUnreferencedTypeParameter(c: Checker, typeParameter: Node): boolean {
   const symbol = getSymbol(typeParameter);
-  const referenceKinds = symbol === undefined ? 0 : c.symbolReferenceKinds.get(getSymbolId(getMergedSymbol(c, symbol)));
+  let referenceKinds = 0;
+  if (symbol !== undefined) {
+    referenceKinds = symbolRefKinds(c, getSymbolId(getMergedSymbol(c, symbol)));
+    if (referenceKinds === 0 && c.sharedRefKinds !== undefined) referenceKinds = symbolRefKinds(c, getSymbolId(symbol));
+  }
   return (
     (referenceKinds & SymbolFlags.TypeParameter) === 0 && !isIdentifierThatStartsWithUnderscore(getName(typeParameter))
   );

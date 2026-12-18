@@ -499,6 +499,13 @@ export const commonOptionsWithBuild: readonly OptionDeclaration[] = [
     description: Diagnostics.Allow_loading_external_content_mapper_plugins_that_execute_code_during_compilation,
     defaultValueDescription: false,
   },
+  {
+    // Opt-in fast checking mode (`fast-mode.ts`); omitted from `--help` (no `category`).
+    name: 'fast',
+    kind: 'boolean',
+    isCommandLineOnly: true,
+    defaultValueDescription: false,
+  },
 ];
 
 /** Options of `tsc` that `tsc --build` rejects. */

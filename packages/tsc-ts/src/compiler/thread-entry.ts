@@ -27,6 +27,7 @@ import type { Program } from './program.js';
 import { assignSymbolIdsAtCreation, reserveSymbolIds, shareSymbolIds } from './symbol.js';
 import { mark, setTimelineThread } from './timeline.js';
 import { setThreadSharingData, type ThreadSharingData } from './shared-results.js';
+import { parseFastArg, setFastMode } from './fast-mode.js';
 
 /** What threads need from the command line that starts them. */
 export interface ThreadDrivers {
@@ -235,6 +236,8 @@ function runCheckerThread(job: CheckerThreadData, drivers: ThreadDrivers): void 
 
   const startedAt = Date.now();
   setTimelineThread('c' + String(job.index));
+  const fastArg = parseFastArg(job.args);
+  if (fastArg !== undefined) setFastMode(fastArg);
   mark('thread start');
   parallelCheck.writer = drivers.outputWriter();
   formattedReports.format = job.reportFormat;
@@ -290,6 +293,8 @@ function runCheckerThread(job: CheckerThreadData, drivers: ThreadDrivers): void 
 function runParseThread(job: ParseThreadData, drivers: ThreadDrivers): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
 
   setTimelineThread('p' + String(job.index));
+  const fastArg = parseFastArg(job.args);
+  if (fastArg !== undefined) setFastMode(fastArg);
   mark('thread start');
   // Ids, also of the nodes of the config, come in chunks from the counter shared with the other threads.
   shareNodeIds(new Int32Array(job.counter, 0, 1));

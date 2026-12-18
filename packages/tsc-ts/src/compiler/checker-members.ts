@@ -3,6 +3,7 @@
 import type { Node } from './ast.js';
 import { getCombinedModifierFlags, getDeclarationOfKind } from './binder-utilities.js';
 import { Diagnostics } from './diagnostics.js';
+import { isFastMode } from './fast-mode.js';
 import { ModifierFlags, getSymbol, MappedTypeNode, getName } from './ast.js';
 import { SyntaxKind } from './syntax-kind.js';
 import type { Checker } from './checker.js';
@@ -2197,6 +2198,9 @@ export function getSignaturesOfType(c: Checker, t: Type, kind: SignatureKind): S
 
 export function getSignaturesOfStructuredType(c: Checker, t: Type, kind: SignatureKind): Signature[] {
   if ((t.flags & TypeFlags.StructuredType) === 0) return emptySignatures;
+  // Mapped types never have call or construct signatures; in `--fast` mode avoid resolving their
+  // members solely to answer a signature query.
+  if (isFastMode() && (t.objectFlags & ObjectFlags.Mapped) !== 0) return emptySignatures;
   const resolved = resolveStructuredTypeMembers(c, t);
   return kind === SignatureKind.Call ? resolved.callSignatures : resolved.constructSignatures;
 }

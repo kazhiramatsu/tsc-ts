@@ -702,6 +702,8 @@ export class Checker implements TypeChecking {
    * (shared-statements.ts); undefined for a checker that checks every container whole.
    */
   sharedStatements: SharedStatements | undefined = undefined;
+  /** Shared symbol-reference-kind bitmask used with `sharedStatements` in `--fast` mode when unused checks are enabled. */
+  sharedRefKinds: Int32Array | undefined = undefined;
   /** Instantiations over the checker's lifetime (statistics). */
   totalInstantiations = 0;
   /** Ids of the mappers of the instantiations in progress: the first `activeMapperDepth` entries are live. */

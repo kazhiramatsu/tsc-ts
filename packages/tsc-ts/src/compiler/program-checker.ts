@@ -392,6 +392,17 @@ export class CheckedProgram {
   }
 
   /**
+   * The diagnostics of `file`, as `unfilteredDiagnosticsOfFile` gives them, from pre-computed raw
+   * checker diagnostics `checks` (used by `--fast` shared-statements merging so comment directives
+   * apply over the union of owner and helper diagnostics).
+   */
+  unfilteredDiagnosticsFromChecks(file: SourceFile, checks: readonly Diagnostic[]): Diagnostic[] {
+    const result = this.getBindAndCheckDiagnostics(file, checks);
+    for (const d of this.getIncludeProcessorDiagnostics(file)) result.push(d);
+    return result;
+  }
+
+  /**
    * The diagnostics of `file`, as `unfilteredDiagnosticsOfFile` gives them, from a new checker that checks it
    * whole: for a file checked in ranges that found diagnostics in it (parallel-check.ts), part of which this
    * thread's checker may have checked.

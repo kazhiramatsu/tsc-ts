@@ -7,6 +7,7 @@ import { exitWithDoctorReport } from './compiler/doctor-report.js';
 import { runThread, startThreads, type ThreadData, type ThreadDrivers } from './compiler/thread-entry.js';
 import { runDoctor } from './drivers/doctor.js';
 import { setLazyLibrariesAllowed } from './compiler/lazy-libraries.js';
+import { isFastMode, parseFastArg, setFastMode } from './compiler/fast-mode.js';
 import { mark, markMemory, timeline } from './compiler/timeline.js';
 import {
   outputWriterOfThread,
@@ -61,8 +62,19 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
   }
   const doctor = args[0] === 'doctor';
   const serves = apiServer !== undefined && args[0] === '--api';
-  // The API serves each file's tree and symbols: it parses every library.
-  if (serves) setLazyLibrariesAllowed(false);
+  // The API serves each file's tree and symbols: it parses every library and disables `--fast`.
+  if (serves) {
+    setLazyLibrariesAllowed(false);
+    setFastMode(false);
+  } else {
+    const fastArg = parseFastArg(args);
+    if (fastArg !== undefined) {
+      setFastMode(fastArg);
+      process.env.TSC_TS_FAST = fastArg ? '1' : '0';
+    } else if (isFastMode()) {
+      process.env.TSC_TS_FAST = '1';
+    }
+  }
   if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope);
   const status = doctor
     ? runDoctor(args.slice(1))

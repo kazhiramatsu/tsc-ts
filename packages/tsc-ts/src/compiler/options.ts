@@ -228,6 +228,7 @@ export interface CompilerOptions {
   singleThreaded?: boolean;
   quiet?: boolean;
   checkers?: number;
+  fast?: boolean;
 }
 
 export interface BuildOptions {
@@ -400,6 +401,7 @@ export const compilerOptionNames: readonly string[] = [
   'singleThreaded',
   'quiet',
   'checkers',
+  'fast',
 ];
 
 function stringValue(value: OptionValue): string | undefined {
@@ -808,6 +810,9 @@ export function setCompilerOption(options: CompilerOptions, name: string, value:
     case 'checkers':
       options.checkers = numberValue(value);
       break;
+    case 'fast':
+      options.fast = value === true;
+      break;
   }
 }
 
@@ -1137,6 +1142,7 @@ export function mergeCompilerOptions(
   target.singleThreaded = merged(source.singleThreaded, target.singleThreaded, nulls, 'singleThreaded');
   target.quiet = merged(source.quiet, target.quiet, nulls, 'quiet');
   target.checkers = merged(source.checkers, target.checkers, nulls, 'checkers');
+  target.fast = merged(source.fast, target.fast, nulls, 'fast');
   return target;
 }
 
@@ -1414,6 +1420,8 @@ export function getCompilerOption(options: CompilerOptions, name: string): Compi
       return options.quiet;
     case 'checkers':
       return options.checkers;
+    case 'fast':
+      return options.fast;
   }
   return undefined;
 }

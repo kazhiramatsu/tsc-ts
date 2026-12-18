@@ -138,7 +138,24 @@ export class CheckerNameResolver extends NameResolver {
   symbolReferenced(symbol: Symbol, meaning: SymbolFlags): void {
     const kinds = this.checker.symbolReferenceKinds;
     const id = getSymbolId(symbol);
-    kinds.set(id, kinds.get(id) | meaning);
+    const prev = kinds.get(id);
+    if ((prev & meaning) !== meaning) {
+      kinds.set(id, prev | meaning);
+      const sharedRef = this.checker.sharedRefKinds;
+      if (sharedRef !== undefined) {
+        if (id < sharedRef.length) {
+          Atomics.or(sharedRef, id, meaning);
+        } else {
+          for (const d of getDeclarations(symbol)) {
+            const s = getSymbol(d);
+            if (s !== undefined) {
+              const sid = getSymbolId(s);
+              if (sid < sharedRef.length) Atomics.or(sharedRef, sid, meaning);
+            }
+          }
+        }
+      }
+    }
   }
 
   getRequiresScopeChangeCache(node: Node): Tristate {

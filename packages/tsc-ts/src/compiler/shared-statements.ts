@@ -27,10 +27,12 @@
 // What needs the side effects of every statement in one checker keeps a container whole
 // (`sharedStatementBoards`, and the round's conditions in parallel-check.ts): unused identifiers, emit and
 // declaration diagnostics, imported helpers, and the names the emit of private identifiers reserves.
-import { type Node, type NodeList, type SourceFile, getBody, getLocals, getStatements } from './ast.js';
+import { type Node, type NodeList, ScriptKind, type SourceFile, getBody, getLocals, getMembers, getStatements } from './ast.js';
 import type { Checker } from './checker.js';
+import { checkClassMember } from './checker-classes.js';
 import { checkUnusedRenamedBindingElements } from './checker-declarations.js';
 import { checkDeferredNodes, checkSourceElement, produceDeferredDiagnostics } from './checker-source-file.js';
+import { isFastMode } from './fast-mode.js';
 import { type CompilerOptions, getEmitScriptTarget, ScriptTarget } from './options.js';
 import { SyntaxKind } from './syntax-kind.js';
 import { mark, timeline } from './timeline.js';
@@ -38,13 +40,16 @@ import { mark, timeline } from './timeline.js';
 /**
  * The least text, in characters, of a container whose statements are shared (TSC_TS_SHARE_STATEMENTS;
  * 0 for none; 1, for tests, shares every file's and every top-level function's).
+ * In `--fast` mode the default drops from 200_000 to 20_000 so mid-size tail files are also shared.
  */
-export const sharedContainerText: number = (() => {
+export function sharedContainerThreshold(): number {
   const raw = process.env.TSC_TS_SHARE_STATEMENTS;
-  if (raw === undefined) return 200_000;
-  const n = Number(raw);
-  return n >= 0 ? n : 200_000;
-})();
+  if (raw !== undefined) {
+    const n = Number(raw);
+    if (n >= 0) return n;
+  }
+  return isFastMode() ? 40_000 : 200_000;
+}
 
 /** The words of a board: [0] the cursor, [1] the runs helpers took, [2] 1 once a checker found a diagnostic in the file. */
 export const boardWords = 4;
@@ -53,15 +58,21 @@ const mostAtOnce = 64;
 
 /** What the checker threads of a round are given: the boards' containers and their memory. */
 export interface SharedStatementsData {
-  /** For each board: the file's index, the top-level statement whose body is the container (-1: the file), the statements. */
+  /**
+   * For each board: the file's index, the container selector (`-1`: the file, `s >= 0`: top-level
+   * function `s`'s body, `-(s + 2) <= -2`: top-level class `s`'s members in `--fast` mode), and
+   * the element count.
+   */
   readonly keys: number[];
   readonly words: SharedArrayBuffer;
+  /** Shared `symbolReferenceKinds` bitmask for `--fast` mode when `noUnusedLocals` / `noUnusedParameters` is on. */
+  readonly refKinds: SharedArrayBuffer | undefined;
 }
 
 /**
  * The boards of the program's huge containers, or undefined when it has none: the files of `order` of
- * at least `sharedContainerText` characters, and in them the functions declared at the top of at least
- * as many. A module only: the declarations at the top of a script are globals. Not a container whose
+ * at least `sharedContainerThreshold()` characters, and in them the functions declared at the top of at least
+ * as many (plus large top-level classes in `--fast` mode). A module only: the declarations at the top of a script are globals. Not a container whose
  * scope declares a name the emit of private identifiers reserves below ES2022: such a declaration is
  * checked against what every statement of its scope found.
  */
@@ -69,31 +80,45 @@ export function sharedStatementBoards(
   files: readonly SourceFile[],
   order: readonly number[],
   options: CompilerOptions,
+  refKindCount = 0,
 ): SharedStatementsData | undefined {
-  if (sharedContainerText === 0) return undefined;
+  const threshold = sharedContainerThreshold();
+  if (threshold === 0) return undefined;
+  const fast = isFastMode();
+  const minClassChars = fast ? Math.min(threshold, 12_000) : threshold;
   const reserves = getEmitScriptTarget(options) <= ScriptTarget.ES2021;
   const keys: number[] = [];
   for (const i of order) {
     if (i < 0) continue;
     const file = files[i]!;
-    if (file.isDeclarationFile || file.text.length < sharedContainerText || file.externalModuleIndicator === undefined)
+    if (file.isDeclarationFile || file.text.length < minClassChars || file.externalModuleIndicator === undefined)
       continue;
     const statements = getStatements(file)!;
     if (reserves && declaresReservedName(file)) continue;
-    if (statements.length >= 2) keys.push(i, -1, statements.length);
+    if (file.text.length >= threshold && statements.length >= 2) keys.push(i, -1, statements.length);
+    const isJs = file.scriptKind === ScriptKind.JS || file.scriptKind === ScriptKind.JSX;
     for (let s = 0; s < statements.length; s++) {
       const statement = statements.slots[statements.start + s]!;
-      if (statement.kind !== SyntaxKind.FunctionDeclaration || statement.end - statement.pos < sharedContainerText)
-        continue;
-      const body = getBody(statement);
-      if (body === undefined || body.kind !== SyntaxKind.Block) continue;
-      const inner = getStatements(body)!;
-      if (inner.length < 2 || (reserves && declaresReservedName(statement))) continue;
-      keys.push(i, s, inner.length);
+      const len = statement.end - statement.pos;
+      if (statement.kind === SyntaxKind.FunctionDeclaration && len >= threshold) {
+        const body = getBody(statement);
+        if (body === undefined || body.kind !== SyntaxKind.Block) continue;
+        const inner = getStatements(body)!;
+        if (inner.length < 2 || (reserves && declaresReservedName(statement))) continue;
+        keys.push(i, s, inner.length);
+      } else if (fast && !isJs && statement.kind === SyntaxKind.ClassDeclaration && len >= minClassChars) {
+        const members = getMembers(statement);
+        if (members === undefined || members.length < 2) continue;
+        keys.push(i, -(s + 2), members.length);
+      }
     }
   }
   if (keys.length === 0) return undefined;
-  return { keys, words: new SharedArrayBuffer(4 * boardWords * (keys.length / 3)) };
+  return {
+    keys,
+    words: new SharedArrayBuffer(4 * boardWords * (keys.length / 3)),
+    refKinds: refKindCount > 0 ? new SharedArrayBuffer(4 * refKindCount) : undefined,
+  };
 }
 
 function declaresReservedName(scope: Node): boolean {
@@ -106,33 +131,56 @@ function declaresReservedName(scope: Node): boolean {
 export class SharedStatements {
   readonly keys: readonly number[];
   readonly words: Int32Array;
+  readonly refKinds: Int32Array | undefined;
   private readonly files: readonly SourceFile[];
   /** The board of each container, by node. */
   private readonly boards = new Map<Node, number>();
+  /** File indices and SourceFile nodes that have at least one board. */
+  private readonly fileSet = new Set<number>();
+  private readonly fileNodes = new Set<SourceFile>();
   /** The boards this checker took statements of as a helper, and those in whose file it then had diagnostics. */
   readonly helped: number[] = [];
   readonly reporting: number[] = [];
+  /** Unique file indices this checker took statements/members of as a helper. */
+  readonly helpedFiles: number[] = [];
 
   constructor(data: SharedStatementsData, files: readonly SourceFile[]) {
     this.keys = data.keys;
     this.words = new Int32Array(data.words);
+    this.refKinds = data.refKinds === undefined ? undefined : new Int32Array(data.refKinds);
     this.files = files;
     for (let b = 0; b < this.keys.length / 3; b++) {
+      const fileIdx = this.keys[3 * b]!;
+      this.fileSet.add(fileIdx);
+      this.fileNodes.add(files[fileIdx]!);
       const container = this.container(b);
       if (container !== undefined) this.boards.set(container, b);
     }
+  }
+
+  hasFile(fileIndex: number): boolean {
+    return this.fileSet.has(fileIndex);
+  }
+
+  hasFileNode(file: SourceFile): boolean {
+    return this.fileNodes.has(file);
+  }
+
+  isClassBoard(b: number): boolean {
+    return this.keys[3 * b + 1]! <= -2;
   }
 
   file(b: number): SourceFile {
     return this.files[this.keys[3 * b]!]!;
   }
 
-  /** The container of board `b`: its file, or the body of the function at the top of it. */
+  /** The container of board `b`: its file, the body of a top-level function, or a top-level class. */
   container(b: number): Node | undefined {
     const file = this.file(b);
     const s = this.keys[3 * b + 1]!;
-    if (s < 0) return file;
+    if (s === -1) return file;
     const statements = getStatements(file)!;
+    if (s <= -2) return statements.slots[statements.start + (-s - 2)]!;
     return getBody(statements.slots[statements.start + s]!);
   }
 
@@ -154,13 +202,14 @@ export function checkOwnStatements(c: Checker, shared: SharedStatements, contain
   const at = boardWords * b;
   const count = statements.length;
   const file = shared.file(b);
+  const stopOnDiag = !isFastMode();
   for (;;) {
     const k = Atomics.add(words, at, 1);
     if (k >= count) break;
     checkSourceElement(c, statements.slots[statements.start + k]!);
     // A helper leaves the container to this checker once it has a diagnostic in the file: the file is
     // then checked again whole, and what a helper checks of it is checked for nothing.
-    if (Atomics.load(words, at + 2) === 0 && c.diagnostics.forFile(file.fileName).length > 0)
+    if (stopOnDiag && Atomics.load(words, at + 2) === 0 && c.diagnostics.forFile(file.fileName).length > 0)
       Atomics.store(words, at + 2, 1);
   }
   if (timeline && Atomics.load(words, at + 1) > 0)
@@ -168,13 +217,43 @@ export function checkOwnStatements(c: Checker, shared: SharedStatements, contain
   return true;
 }
 
+/**
+ * Checks the members of class `container` that no other checker has taken, in `--fast` mode,
+ * and returns true; false when the class has no board.
+ */
+export function checkOwnClassMembers(c: Checker, shared: SharedStatements, container: Node, members: NodeList): boolean {
+  const b = shared.boardOf(container);
+  if (b < 0) return false;
+  const words = shared.words;
+  const at = boardWords * b;
+  const count = members.length;
+  const file = shared.file(b);
+  const stopOnDiag = !isFastMode();
+  for (;;) {
+    const k = Atomics.add(words, at, 1);
+    if (k >= count) break;
+    checkClassMember(c, members.slots[members.start + k]!);
+    if (stopOnDiag && Atomics.load(words, at + 2) === 0 && c.diagnostics.forFile(file.fileName).length > 0)
+      Atomics.store(words, at + 2, 1);
+  }
+  if (timeline && Atomics.load(words, at + 1) > 0)
+    mark(`members of ${file.fileName} shared: ${Atomics.load(words, at + 1)} runs taken by others`);
+  return true;
+}
+
 /** Whether a container has statements left that a helper may take (`helpWithStatements`). */
 export function statementsLeft(shared: SharedStatements): boolean {
   const words = shared.words;
   const keys = shared.keys;
+  const fast = isFastMode();
   for (let b = 0; b < keys.length / 3; b++) {
     const at = boardWords * b;
-    if (Atomics.load(words, at + 2) === 0 && keys[3 * b + 2]! - Atomics.load(words, at) > 1) return true;
+    const cur = Atomics.load(words, at);
+    if (fast) {
+      if (cur > 0 && keys[3 * b + 2]! - cur > 1) return true;
+    } else if (Atomics.load(words, at + 2) === 0 && keys[3 * b + 2]! - cur > 1) {
+      return true;
+    }
   }
   return false;
 }
@@ -187,12 +266,18 @@ export function statementsLeft(shared: SharedStatements): boolean {
 export function helpWithStatements(c: Checker, shared: SharedStatements, checkers: number): boolean {
   const words = shared.words;
   const keys = shared.keys;
+  const fast = isFastMode();
   let best = -1;
   let most = 1;
   for (let b = 0; b < keys.length / 3; b++) {
     const at = boardWords * b;
-    if (Atomics.load(words, at + 2) !== 0) continue;
-    const left = keys[3 * b + 2]! - Atomics.load(words, at);
+    const cur = Atomics.load(words, at);
+    if (fast) {
+      if (cur <= 0) continue;
+    } else if (Atomics.load(words, at + 2) !== 0) {
+      continue;
+    }
+    const left = keys[3 * b + 2]! - cur;
     if (left > most) {
       most = left;
       best = b;
@@ -208,26 +293,36 @@ export function helpWithStatements(c: Checker, shared: SharedStatements, checker
   const end = Math.min(count, start + run);
   Atomics.add(words, at + 1, 1);
   if (shared.helped.indexOf(best) < 0) shared.helped.push(best);
+  const fileIndex = keys[3 * best]!;
+  if (shared.helpedFiles.indexOf(fileIndex) < 0) shared.helpedFiles.push(fileIndex);
   const file = shared.file(best);
-  const statements = getStatements(shared.container(best)!)!;
+  const isClass = shared.isClassBoard(best);
+  const items = isClass ? getMembers(shared.container(best)!)! : getStatements(shared.container(best)!)!;
   // As a range of a file's statements is checked (`checkSourceFileRange`): the statements, then what they
   // deferred; the checks that end the container and the file are its checker's.
   c.flowAnalysisDisabled = false;
   c.flowAnalysisDisabledBody = undefined;
   c.fileBeingChecked = file;
-  for (let k = start; k < end; k++) checkSourceElement(c, statements.slots[statements.start + k]!);
+  const prevRef = c.sharedRefKinds;
+  if (shared.refKinds !== undefined) c.sharedRefKinds = shared.refKinds;
+  if (isClass) {
+    for (let k = start; k < end; k++) checkClassMember(c, items.slots[items.start + k]!);
+  } else {
+    for (let k = start; k < end; k++) checkSourceElement(c, items.slots[items.start + k]!);
+  }
   checkDeferredNodes(c, file);
   checkUnusedRenamedBindingElements(c);
   c.fileBeingChecked = undefined;
   produceDeferredDiagnostics(c);
+  c.sharedRefKinds = prevRef;
   // Deferred nodes of a later run are queued again (checkNodeDeferred).
   c.nodeLinks(file).deferredNodes = undefined;
   c.flowAnalysisDisabled = false;
   c.flowAnalysisDisabledBody = undefined;
   if (c.diagnostics.forFile(file.fileName).length > 0) {
-    Atomics.store(words, at + 2, 1);
+    if (!fast) Atomics.store(words, at + 2, 1);
     if (shared.reporting.indexOf(best) < 0) shared.reporting.push(best);
   }
-  if (timeline) mark(`helped ${file.fileName} statements ${start}-${end}`);
+  if (timeline) mark(`helped ${file.fileName} ${isClass ? 'members' : 'statements'} ${start}-${end}`);
   return true;
 }
