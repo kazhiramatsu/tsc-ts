@@ -479,6 +479,31 @@ export function areTypesComparable(c: Checker, type1: Type, type2: Type): boolea
   return isTypeComparableTo(c, type1, type2) || isTypeComparableTo(c, type2, type1);
 }
 
+/** The flags of a member of a numeric enum, and of a string enum. */
+const numericEnumMember = TypeFlags.NumberLiteral | TypeFlags.EnumLiteral;
+const stringEnumMember = TypeFlags.StringLiteral | TypeFlags.EnumLiteral;
+
+/**
+ * Whether `source` and `target` are two enum members of one kind with different values. Such a pair
+ * is related under no relation: the one rule that relates two enum members asks for equal values
+ * (and related enums), and every other rule needs a flag that neither type has. Narrowing by
+ * `kind === SyntaxKind.X` asks it of every member of the enum, both ways, and each answer otherwise
+ * comes at the end of the rules for simple types. (From tsrs: notes/perf-simple-relation-enum-members.md.)
+ * Asked where the rules for simple types start, after the test of the flags that lets most pairs go:
+ * asked of every pair `isTypeRelatedTo` is given, it cost vue's relations more than it saved them.
+ */
+function areEnumMembersOfDifferentValues(source: Type, target: Type): boolean {
+  const flags = source.flags;
+  if (flags !== target.flags) return false;
+  if (flags === numericEnumMember) {
+    const x = (source as LiteralType).numberValue;
+    const y = (target as LiteralType).numberValue;
+    // Two NaN are one value (`sameLiteralValue`).
+    return x !== y && (x === x || y === y);
+  }
+  return flags === stringEnumMember && (source as LiteralType).stringValue !== (target as LiteralType).stringValue;
+}
+
 export function isTypeRelatedTo(c: Checker, source: Type, target: Type, relation: Relation): boolean {
   if (isFreshLiteralType(source)) source = (source as LiteralType).regularType;
   if (isFreshLiteralType(target)) target = (target as LiteralType).regularType;
@@ -630,6 +655,7 @@ export function isSimpleTypeRelatedTo(
     source !== c.wildcardType
   )
     return false;
+  if (areEnumMembersOfDifferentValues(source, target)) return false;
   return isSimpleTypeRelatedToWorker(c, source, target, relation, reporter);
 }
 
