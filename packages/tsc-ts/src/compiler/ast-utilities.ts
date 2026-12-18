@@ -326,9 +326,18 @@ export function isFunctionLikeKind(kind: SyntaxKind): boolean {
     case SyntaxKind.IndexSignature:
     case SyntaxKind.FunctionType:
     case SyntaxKind.ConstructorType:
+    // Keep the declaration cases together with the signatures. This code
+    // runs for every parent visited while looking for a flow container.
+    case SyntaxKind.FunctionDeclaration:
+    case SyntaxKind.MethodDeclaration:
+    case SyntaxKind.Constructor:
+    case SyntaxKind.GetAccessor:
+    case SyntaxKind.SetAccessor:
+    case SyntaxKind.FunctionExpression:
+    case SyntaxKind.ArrowFunction:
       return true;
   }
-  return isFunctionLikeDeclarationKind(kind);
+  return false;
 }
 
 export function isFunctionLike(node: Node | undefined): boolean {

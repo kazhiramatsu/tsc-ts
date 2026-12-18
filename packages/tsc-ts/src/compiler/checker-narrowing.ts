@@ -93,12 +93,14 @@ import {
   createArrayType,
   isTupleType,
   newObjectType,
+  unionContainsType,
   unionContainsTypeOrPrimitive,
 } from './checker-type-factory.js';
 import {
   areTypesComparable,
   isDiscriminantProperty,
   isTypeAssignableTo,
+  matchIntersectionFactor,
   isTypeDerivedFrom,
   isTypeRelatedTo,
   isTypeStrictSubtypeOf,
@@ -305,8 +307,11 @@ const flowMemoStats = flowMemoMode === 'stats';
 const fmStats = flowMemoStats ? new Int32Array(8) : undefined;
 const flowMemoSize = 1024;
 const flowMemoShift = 22;
-const flowMemoSharedSlabLimit = 65536;
-const flowMemoCacheSlabLimit = 32768;
+// Each checker retains its own replay buffers. Reuse them at a walk
+// boundary while a few thousand entries still fit in cache. Entries that
+// need an older slice fail the generation check in tryApplyFlowMemoHit.
+const flowMemoSharedSlabLimit = 8192;
+const flowMemoCacheSlabLimit = 4096;
 /** Sentinel symbol representing a `ThisKeyword` root in `FlowMemoEntry` (never equals any real symbol). */
 const thisMemoSymbol = new Symbol(SymbolFlags.None, 'this');
 
@@ -1466,7 +1471,16 @@ export function getAssignmentReducedType(c: Checker, declaredType: Type, assigne
 
 function typeMaybeAssignableTo(c: Checker, source: Type, target: Type): boolean {
   if ((source.flags & TypeFlags.Union) === 0) return isTypeAssignableTo(c, source, target);
-  for (const t of typesOf(source)) if (isTypeAssignableTo(c, t, target)) return true;
+  const parts = typesOf(source);
+  if (c.fastMode && parts.length >= 16 && parts.length <= 512 &&
+      (target.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+    if (unionContainsType(c, source as UnionType, target)) return true;
+    // The assignment filter asks the reverse question for each declared
+    // arm. A successful comparison is sufficient, a miss still scans all.
+    const candidate = matchIntersectionFactor(c, target, source as UnionType);
+    if (candidate !== undefined && isTypeAssignableTo(c, candidate, target)) return true;
+  }
+  for (const t of parts) if (isTypeAssignableTo(c, t, target)) return true;
   return false;
 }
 

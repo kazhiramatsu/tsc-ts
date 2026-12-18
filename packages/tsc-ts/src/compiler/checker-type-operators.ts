@@ -74,7 +74,6 @@ import {
   VarianceFlags,
   getMappedType,
   TypeListCache,
-  typeListHash2,
   getNonDistributedTypeParameter,
 } from './checker-types.js';
 import {
@@ -2376,7 +2375,10 @@ export function resolveMappedTypeMembers(c: Checker, t: MappedType): void {
   const isHomomorphic = isMappedTypeWithKeyofConstraintDeclaration(c, t);
   if (c.fastMode && nameType === undefined && isHomomorphic) {
     const reduced = getReducedApparentType(c, modifiersType);
-    if ((reduced.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+    // A self-constrained type parameter can lead back to this mapped type, including
+    // via another mapped type or an intersection. Keep the eager resolution path
+    // for those sources so recursive lookups see its provisional empty members.
+    if ((reduced.flags & TypeFlags.Object) !== 0 && (reduced.objectFlags & ObjectFlags.Mapped) === 0) {
       for (const info of getIndexInfosOfType(c, modifiersType)) {
         if (
           !isTypeUsableAsPropertyName(info.keyType) &&
@@ -3023,7 +3025,7 @@ function finishConditionalInstantiation2(c: Checker, root: ConditionalRoot, a0: 
   } else {
     result = getConditionalType(c, root, newMapper, false, undefined);
   }
-  root.instantiations.set2(a0, a1, typeListHash2(a0.id | 0, a1.id | 0), typeArguments, result);
+  root.instantiations.set2(a0, a1, result);
   const results = c.conditionalResults;
   if (results !== undefined && (result.flags & TypeFlags.Conditional) !== 0 && !results.has(result))
     results.set(result, new ConditionalResultKey(root, typeArguments.slice(), undefined, 0));

@@ -42,8 +42,13 @@ export function isLateBoundName(name: string): boolean {
 
 export function maybeTypeOfKind(t: Type, kind: TypeFlags): boolean {
   if ((t.flags & kind) !== 0) return true;
-  if ((t.flags & TypeFlags.UnionOrIntersection) !== 0)
-    for (const u of typesOf(t)) if (maybeTypeOfKind(u, kind)) return true;
+  if ((t.flags & TypeFlags.UnionOrIntersection) === 0) return false;
+  const types = typesOf(t);
+  for (let i = 0; i < types.length; i++) {
+    const u = types[i]!;
+    if ((u.flags & kind) !== 0 || ((u.flags & TypeFlags.UnionOrIntersection) !== 0 && maybeTypeOfKind(u, kind)))
+      return true;
+  }
   return false;
 }
 

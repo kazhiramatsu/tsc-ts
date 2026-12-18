@@ -214,6 +214,7 @@ export function checkSourceFileRange(c: Checker, file: SourceFile, start: number
   c.flowAnalysisDisabled = false;
   c.flowAnalysisDisabledBody = undefined;
   c.fileBeingChecked = file;
+  if (c.deferredTypeArgChecks.size !== 0) runDeferredTypeArgumentChecks(c, file);
   for (let i = start; i < end; i++) checkSourceElement(c, statements.slots[statements.start + i]!);
   checkDeferredNodes(c, file);
   const whole = end === statements.length;

@@ -2035,10 +2035,11 @@ export function markPropertyAliasReferenced(
   leftType: Type,
 ): void {
   if (!marksReferencedAliases(c)) return;
-  if ((location.flags & NodeFlags.Ambient) !== 0 || isPartOfImportEqualsModuleReference(location)) return;
+  if ((location.flags & NodeFlags.Ambient) !== 0) return;
   const left =
     location.kind === SyntaxKind.PropertyAccessExpression ? getExpression(location)! : (location as QualifiedName).left;
   if (left.kind !== SyntaxKind.Identifier || getText(left) === 'this') return;
+  if (isPartOfImportEqualsModuleReference(location)) return;
   const parentSymbol = getResolvedSymbol(c, left);
   if (parentSymbol === c.unknownSymbol) return;
   if (
@@ -2211,26 +2212,20 @@ export function getExportsOfModuleWorker(c: Checker, moduleSymbol: Symbol): Symb
   }
   const typeOnlyExportStarMap = collector.typeOnlyExportStarMap;
   if (typeOnlyExportStarMap !== undefined) {
-    for (const name of collector.nonTypeOnlyNames) typeOnlyExportStarMap.delete(name);
+    for (const table of collector.valueExports) {
+      for (const name of table.keys()) typeOnlyExportStarMap.delete(name);
+    }
     c.symbolLinks(moduleSymbol).typeOnlyExportStarMap = typeOnlyExportStarMap;
   }
   return exports;
 }
 
-/** A name re-exported by several `export *` declarations. */
-class ExportCollision {
-  readonly specifierText: string;
-  exportsWithDuplicate: Node[] | undefined = undefined;
-
-  constructor(specifierText: string) {
-    this.specifierText = specifierText;
-  }
-}
-
 class ExportCollector {
   readonly c: Checker;
   readonly visited: Symbol[] = [];
-  readonly nonTypeOnlyNames = new Set<string>();
+  // Only type-only stars need the value names. Retain the contributing
+  // tables and enumerate their names once we know such a star exists.
+  readonly valueExports: SymbolTable[] = [];
   typeOnlyExportStarMap: Map<string, Node> | undefined = undefined;
 
   constructor(c: Checker) {
@@ -2241,15 +2236,27 @@ class ExportCollector {
   visit(symbol: Symbol | undefined, exportStar: Node | undefined, isTypeOnly: boolean): SymbolTable | undefined {
     if (!isTypeOnly && symbol !== undefined && symbol.exports !== undefined)
       // Added before the visited check: `export *` overrides an earlier `export type *` of the same module.
-      for (const name of symbol.exports.keys()) this.nonTypeOnlyNames.add(name);
+      this.valueExports.push(symbol.exports);
     if (symbol === undefined || symbol.exports === undefined || this.visited.includes(symbol)) return undefined;
     this.visited.push(symbol);
-    const symbols: SymbolTable = new Map(symbol.exports);
     const exportStars = symbol.exports.get(InternalSymbolName.ExportStar);
+    // A nested leaf is only read by its parent. Preserve a private table
+    // for the root (which can receive export-equals augmentations).
+    const symbols: SymbolTable = exportStar !== undefined && exportStars === undefined
+      ? symbol.exports
+      : new Map(symbol.exports);
     if (exportStars !== undefined) {
-      const nested: SymbolTable = new Map<string, Symbol>();
-      const lookupTable = new Map<string, ExportCollision>();
-      for (const node of getDeclarations(exportStars)) {
+      // A single star cannot conflict with another star. Direct exports
+      // still take precedence, and defaults never propagate.
+      const count = declarationCount(exportStars);
+      const nested = count === 1 ? symbols : new Map<string, Symbol>();
+      // Entries from a star are appended in declaration order. Remember
+      // just the end of each run. Only ambiguous names need a record
+      // of their later declarations or the first specifier's text.
+      const ends: number[] = [];
+      const duplicates = count === 1 ? undefined : new Map<string, Node[]>();
+      for (let i = 0; i < count; i++) {
+        const node = declarationAt(exportStars, i);
         const specifier = (node as ExportDeclaration).moduleSpecifier;
         const resolved = resolveExternalModuleName(
           this.c,
@@ -2259,21 +2266,34 @@ class ExportCollector {
           getTypeFromImportAttributes(this.c, getImportAttributes(node)),
         );
         const exported = this.visit(resolved, node, isTypeOnly || getIsTypeOnly(node));
-        this.extendExportSymbols(nested, exported, lookupTable, node);
+        this.extendExportSymbols(nested, exported, duplicates, node);
+        if (duplicates !== undefined) ends.push(nested.size);
       }
-      for (const [id, collision] of lookupTable) {
-        // A module that exports the name itself resolves the ambiguity.
-        const dups = collision.exportsWithDuplicate;
-        if (id === InternalSymbolName.ExportEquals || dups === undefined || symbols.has(id)) continue;
-        for (const node of dups)
-          this.c.error(
-            node,
-            Diagnostics.Module_0_has_already_exported_a_member_named_1_Consider_explicitly_re_exporting_to_resolve_the_ambiguity,
-            collision.specifierText,
-            id,
-          );
+      if (duplicates !== undefined && duplicates.size !== 0) {
+        let star = 0;
+        let position = 0;
+        for (const id of nested.keys()) {
+          while (position >= ends[star]!) star++;
+          position++;
+          // A module that exports the name itself resolves the ambiguity.
+          const dups = duplicates.get(id);
+          if (id === InternalSymbolName.ExportEquals || dups === undefined || symbols.has(id)) continue;
+          const specifier = (declarationAt(exportStars, star) as ExportDeclaration).moduleSpecifier!;
+          const specifierText = getSourceTextOfNode(getSourceFileOfNode(specifier), specifier);
+          for (const node of dups) {
+            const file = getSourceFileOfNode(node);
+            if (this.c.compilerOptions.skipLibCheck !== true || !file.isDeclarationFile)
+              (this.c.starConflictFiles ??= new Set<string>()).add(file.fileName);
+            this.c.error(
+              node,
+              Diagnostics.Module_0_has_already_exported_a_member_named_1_Consider_explicitly_re_exporting_to_resolve_the_ambiguity,
+              specifierText,
+              id,
+            );
+          }
+        }
       }
-      this.extendExportSymbols(symbols, nested, undefined, undefined);
+      if (nested !== symbols) this.extendExportSymbols(symbols, nested, undefined, undefined);
     }
     if (exportStar !== undefined && getIsTypeOnly(exportStar)) {
       if (this.typeOnlyExportStarMap === undefined) this.typeOnlyExportStarMap = new Map<string, Node>();
@@ -2285,33 +2305,23 @@ class ExportCollector {
   extendExportSymbols(
     target: SymbolTable,
     source: SymbolTable | undefined,
-    lookupTable: Map<string, ExportCollision> | undefined,
+    duplicates: Map<string, Node[]> | undefined,
     exportNode: Node | undefined,
   ): void {
     if (source === undefined) return;
-    let specifierText: string | undefined;
     for (const [id, sourceSymbol] of source) {
       if (id === InternalSymbolName.Default) continue;
       const targetSymbol = target.get(id);
       if (targetSymbol === undefined) {
         target.set(id, sourceSymbol);
-        if (lookupTable !== undefined && exportNode !== undefined) {
-          if (specifierText === undefined) {
-            const specifier = (exportNode as ExportDeclaration).moduleSpecifier!;
-            specifierText = getSourceTextOfNode(getSourceFileOfNode(specifier), specifier);
-          }
-          lookupTable.set(id, new ExportCollision(specifierText));
-        }
       } else if (
-        lookupTable !== undefined &&
+        duplicates !== undefined &&
         exportNode !== undefined &&
         resolveSymbol(this.c, targetSymbol) !== resolveSymbol(this.c, sourceSymbol)
       ) {
-        const collision = lookupTable.get(id);
-        if (collision !== undefined) {
-          if (collision.exportsWithDuplicate === undefined) collision.exportsWithDuplicate = [exportNode];
-          else collision.exportsWithDuplicate.push(exportNode);
-        }
+        const nodes = duplicates.get(id);
+        if (nodes === undefined) duplicates.set(id, [exportNode]);
+        else nodes.push(exportNode);
       }
     }
   }

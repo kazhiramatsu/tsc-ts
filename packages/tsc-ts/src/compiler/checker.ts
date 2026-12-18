@@ -41,7 +41,6 @@ import {
   IntLinkTable,
   LinkTable,
   PagedIdSet,
-  SparseLinkTable,
 } from './link-tables.js';
 import { ExprCheckRecord } from './expr-record.js';
 import { getErrorRangeForNode, getSourceFileOfNode } from './binder-utilities.js';
@@ -85,7 +84,6 @@ import {
   VarianceFlags,
   ActiveMapperCache,
   TypeListCache,
-  TypeListTable,
   type ConditionalType,
   type InterfaceType,
   type TypeChecking,
@@ -490,8 +488,8 @@ export class Checker implements TypeChecking {
   // Links of symbols and nodes by symbol and node id (see link-tables.ts). Values that many symbols
   // or nodes have are columns of their own; the rest share one links object per symbol or node,
   // created on first use.
-  readonly symbolLinkTable = new SparseLinkTable<SymbolLinks>();
-  readonly nodeLinkTable = new SparseLinkTable<NodeLinks>();
+  readonly symbolLinkTable = new CompactLinkTable<SymbolLinks>();
+  readonly nodeLinkTable = new CompactLinkTable<NodeLinks>();
   /** The holders of the lazily computed state of types with side state (`sideOf`), by type id. */
   readonly sideHolders = new LinkTable<Type>();
   /** The same for signatures with side state (`signatureSideOf`), by signature id. */
@@ -604,6 +602,8 @@ export class Checker implements TypeChecking {
   /** Counter for impure union reductions (template-literal / constrained-type-var), matching tsrs `union_front_cache.impure`. */
   unionImpureCount = 0;
   readonly intersectionTypes = new TypeListCache<Type>();
+  /** Unique matching arms for unions containing distributed intersections. */
+  readonly intersectionUnionMatches = new Map<Type, Map<Type, Type | null>>();
   readonly tupleTypes = new Map<string, Type>();
   /** Shared tuple element type parameters & index names for `--fast` (`tsrs` `checker_12.rs`). */
   readonly tupleElementTypeParameters: Type[] = [];
@@ -618,8 +618,6 @@ export class Checker implements TypeChecking {
   readonly templateLiteralTypes = new Map<string, Type>();
   /** Instantiations of template literal types: the instantiated types, tagged with the template's id. */
   readonly templateLiteralInstantiations = new TypeListCache<Type>();
-  /** The type argument lists that references and instantiations keep, one of each (`TypeListTable`). */
-  readonly typeLists = new TypeListTable();
   readonly stringMappingTypes = new Map<string, Type>();
   uppercaseLiteralTypes: Map<Type, LiteralType> | undefined = undefined;
   lowercaseLiteralTypes: Map<Type, LiteralType> | undefined = undefined;
@@ -743,6 +741,13 @@ export class Checker implements TypeChecking {
   resolutionStart = 0;
   /** The generic types whose variances are being computed, outermost first. */
   varianceStack: VarianceStackEntry[] = [];
+  /** Cycles involving more than one generic during variance measurement. */
+  mutualVarianceCycles = 0;
+  /** Mutual measurements with a different direction or no structural fallback. */
+  mixedVarianceCycles = 0;
+  /** Shared only within a single fast no-emit round of a published program. */
+  sharedVariances: Int32Array | undefined = undefined;
+  sharedVarianceLimit = 0;
 
   // Instantiation
   instantiationDepth = 0;
@@ -759,6 +764,8 @@ export class Checker implements TypeChecking {
   /** Instantiation-limit hits (`TS2589`, `TS5114`, `TS5115`), reported or not: a hit stops an instantiation
    * with the error type and primes this checker's caches, so later files can report differently. */
   instantiationLimitHits = 0;
+  /** Files with ambiguous export stars, including those visited from a different file. */
+  starConflictFiles: Set<string> | undefined;
   /**
    * Called at an instantiation-limit hit of this checker, where the round its thread checks in ends at the
    * first one (`checkFromQueue`); undefined elsewhere, and once it was called.

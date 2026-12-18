@@ -54,7 +54,6 @@ import {
   emptySymbols,
   emptyTypes,
   ReferenceCache,
-  typeListHash2,
 } from './checker-types.js';
 import { getNamedMembers, getMembersOfSymbol } from './checker-symbols.js';
 import {
@@ -890,6 +889,13 @@ function compareNumbers(a: number, b: number): number {
 /** tsgo's deterministic type order, which orders union constituents. */
 export function compareTypes(c: Checker, t1: Type, t2: Type): number {
   if (t1 === t2) return 0;
+  // Plain string literals have the same rank and no type name. Keep the
+  // tie-breakers below for fresh and regular literals with the same text.
+  if (t1.flags === TypeFlags.StringLiteral && t2.flags === TypeFlags.StringLiteral &&
+      t1.alias === undefined && t2.alias === undefined) {
+    const cmp = compareCodePoints((t1 as LiteralType).stringValue, (t2 as LiteralType).stringValue);
+    if (cmp !== 0) return cmp;
+  }
   let r = getSortOrderFlags(t1) - getSortOrderFlags(t2);
   if (r !== 0) return r;
   r = compareTypeNames(c, t1, t2);
@@ -2103,6 +2109,13 @@ function removeStringLiteralsMatchedByTemplateLiterals(c: Checker, types: Type[]
       minLengths.push(0);
     }
   }
+  // A successful match must have the pattern's fixed prefix. Index only a
+  // large product where every pattern supplies two UTF-16 units. Template
+  // order within a bucket is significant for the full type comparisons.
+  const groups =
+    templates.length >= 16 && types.length - templates.length >= 16
+      ? groupTemplatePrefixes(starts)
+      : undefined;
   let write = 0;
   const n = types.length;
   for (let i = 0; i < n; i++) {
@@ -2111,7 +2124,10 @@ function removeStringLiteralsMatchedByTemplateLiterals(c: Checker, types: Type[]
     if ((t.flags & TypeFlags.StringLiteral) !== 0) {
       const text = (t as LiteralType).stringValue;
       const length = text.length;
-      for (let j = 0; j < templates.length; j++) {
+      const bucket = groups !== undefined && length >= 2 ? groups.get(templatePrefix(text)) : undefined;
+      const count = groups === undefined ? templates.length : bucket === undefined ? 0 : bucket.length;
+      for (let k = 0; k < count; k++) {
+        const j = bucket === undefined ? k : bucket[k]!;
         if (length < minLengths[j]!) continue;
         const start = starts[j]!;
         if (start.length !== 0 && !text.startsWith(start)) continue;
@@ -2129,6 +2145,22 @@ function removeStringLiteralsMatchedByTemplateLiterals(c: Checker, types: Type[]
     }
   }
   if (write !== n) types.length = write;
+}
+
+function templatePrefix(text: string): number {
+  return (text.charCodeAt(0) << 16) | text.charCodeAt(1);
+}
+
+function groupTemplatePrefixes(starts: readonly string[]): Map<number, number[]> | undefined {
+  for (const start of starts) if (start.length < 2) return undefined;
+  const groups = new Map<number, number[]>();
+  for (let i = 0; i < starts.length; i++) {
+    const key = templatePrefix(starts[i]!);
+    const indices = groups.get(key);
+    if (indices === undefined) groups.set(key, [i]);
+    else indices.push(i);
+  }
+  return groups;
 }
 
 function isTypeMatchedByTemplateLiteralOrStringMapping(c: Checker, t: Type, template: Type): boolean {
@@ -3053,7 +3085,7 @@ export function createTypeReference1(c: Checker, target: Type, t0: Type): Type {
     target.symbol,
   ) as TypeReference;
   type.target = target;
-  type.resolvedTypeArguments = c.typeLists.intern1(t0, emptyTypes, true);
+  type.resolvedTypeArguments = [t0];
   references.add1(t0, type);
   return type;
 }
@@ -3069,18 +3101,20 @@ export function createTypeReference2(c: Checker, target: Type, t0: Type, t1: Typ
     references = new ReferenceCache();
     generic.references = references;
   }
-  const hash = typeListHash2(t0.id | 0, t1.id | 0);
   const type = newObjectType(
     c,
     ObjectFlags.Reference | ((t0.objectFlags | t1.objectFlags) & ObjectFlags.PropagatingFlags) | knownRefVarFlags2(t0, t1),
     target.symbol,
   ) as TypeReference;
   type.target = target;
-  type.resolvedTypeArguments = c.typeLists.intern2(hash, t0, t1);
-  references.add2(hash, t0, t1, type);
+  type.resolvedTypeArguments = [t0, t1];
+  references.add2(t0, t1, type);
   return type;
 }
 
+// A reference keeps its arguments on a miss. Callers must pass a stable
+// list. The reference cache compares elements and already canonicalizes
+// the result for each target, so the checker needs no second list cache.
 export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: Type[], objectFlags: ObjectFlags): Type {
   const generic = sideOf(c, target as InterfaceType);
   let references = generic.references;
@@ -3102,7 +3136,7 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
       target.symbol,
     ) as TypeReference;
     type.target = target;
-    type.resolvedTypeArguments = c.typeLists.intern1(t0, typeArguments);
+    type.resolvedTypeArguments = typeArguments;
     references.add1(t0, type);
     return type;
   }
@@ -3116,7 +3150,6 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
       references = new ReferenceCache();
       generic.references = references;
     }
-    const hash = typeListHash2(t0.id | 0, t1.id | 0);
     const type = newObjectType(
       c,
       ObjectFlags.Reference |
@@ -3126,8 +3159,8 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
       target.symbol,
     ) as TypeReference;
     type.target = target;
-    type.resolvedTypeArguments = c.typeLists.intern2(hash, t0, t1);
-    references.add2(hash, t0, t1, type);
+    type.resolvedTypeArguments = typeArguments;
+    references.add2(t0, t1, type);
     return type;
   }
   const hash = typeListHash(typeArguments, undefined, 0);
@@ -3143,7 +3176,7 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
     target.symbol,
   ) as TypeReference;
   type.target = target;
-  type.resolvedTypeArguments = c.typeLists.intern(hash, typeArguments, false);
+  type.resolvedTypeArguments = typeArguments;
   references.add(hash, type);
   return type;
 }

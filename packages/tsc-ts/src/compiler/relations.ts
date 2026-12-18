@@ -1,5 +1,6 @@
 // Type relations: identity, subtype, strict subtype, assignability and comparability, with
 // tsgo's result caching, recursion limits, variance measurement and error elaboration.
+import { publishVariances, readVariances } from './shared-variances.js';
 import { lazyObjectFlags, sideOf, sideOfIfAny } from './side-state.js';
 import {
   ModifierFlags,
@@ -2095,7 +2096,13 @@ export class Relater extends TypeComparer {
       if (unionContainsType(c, target as UnionType, source)) return Ternary.True;
       if (isLiteralRelatedByPrimitiveUnionForms(c, source, target, this.relation))
         return literalRelatedToPrimitiveUnion(c, source, target as UnionType) ? Ternary.True : Ternary.False;
-      const match = getMatchingUnionConstituentForType(c, target as UnionType, source);
+      // Distribution turns (A | B | ...) & X into (A & X) | (B & X) | ...
+      // Prefer an arm with an identical factor before a quadratic scan.
+      // Like a discriminant hit this is only a candidate, never a proof.
+      const match = getMatchingUnionConstituentForType(c, target as UnionType, source) ??
+        (c.fastMode && targetTypes.length >= 16
+          ? matchIntersectionFactor(c, source, target as UnionType)
+          : undefined);
       if (match !== undefined) {
         const related = this.isRelatedToEx(source, match, RecursionFlags.Target, false, undefined, intersectionState);
         if (related !== Ternary.False) return related;
@@ -3544,143 +3551,145 @@ export class Relater extends TypeComparer {
       !isObjectLiteralType(source) &&
       !isEmptyArrayLiteralType(c, source) &&
       !isTupleType(source);
-    if (c.fastMode) {
-      const lazyTargetProps = getLazyPropertiesInOrder(c, target);
-      if (lazyTargetProps !== undefined) {
-        const plainSource =
-          (source.flags & TypeFlags.Object) !== 0 &&
-          isOwnReducedApparentType(source) &&
-          (source.objectFlags & ObjectFlags.MembersResolved) !== 0 &&
-          ((source as StructuredType).pendingMembers === undefined ||
-            (source as StructuredType).pendingMembers!.materializedProperties !== undefined);
-        let lazyRecorded: (Symbol | undefined)[] | undefined;
-        if (plainSource) {
-          lazyRecorded = c.unmatchedFoundPool.length !== 0 ? c.unmatchedFoundPool.pop()! : [];
-          lazyRecorded.length = 0;
+    // The lazy list has the final names and optional/private flags. A
+    // narrow source (such as JSX attributes) can use the ordinary ordered
+    // index on a wide list, instantiating just the properties it hits.
+    const lazyTargetProps = c.fastMode ? getLazyPropertiesInOrder(c, target) : undefined;
+    const targetProperties = lazyTargetProps ?? getPropertiesOfType(c, target);
+    const found = lazyTargetProps !== undefined && targetProperties.length < 128
+      ? undefined
+      : positionsOfNamesFoundInSource(c, source, target, targetProperties);
+    if (lazyTargetProps !== undefined && found === undefined) {
+      const plainSource =
+        (source.flags & TypeFlags.Object) !== 0 &&
+        isOwnReducedApparentType(source) &&
+        (source.objectFlags & ObjectFlags.MembersResolved) !== 0 &&
+        ((source as StructuredType).pendingMembers === undefined ||
+          (source as StructuredType).pendingMembers!.materializedProperties !== undefined);
+      let lazyRecorded: (Symbol | undefined)[] | undefined;
+      if (plainSource) {
+        lazyRecorded = c.unmatchedFoundPool.length !== 0 ? c.unmatchedFoundPool.pop()! : [];
+        lazyRecorded.length = 0;
+      }
+      const plainMembers = lazyRecorded !== undefined ? getPlainResolvedMembers(source) : undefined;
+      const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
+      const augFirst = c.augmentFirstMask | 0;
+      const augLast = c.augmentLastMask | 0;
+      for (let i = 0; i < lazyTargetProps.length; i++) {
+        const tp = lazyTargetProps[i]!;
+        if (
+          !requireOptionalProperties &&
+          ((tp.flags & SymbolFlags.Optional) !== 0 || (tp.checkFlags & CheckFlags.Partial) !== 0)
+        ) {
+          if (lazyRecorded !== undefined) lazyRecorded.push(undefined);
+          continue;
         }
-        const plainMembers = lazyRecorded !== undefined ? getPlainResolvedMembers(source) : undefined;
-        const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
-        const augFirst = c.augmentFirstMask | 0;
-        const augLast = c.augmentLastMask | 0;
-        for (let i = 0; i < lazyTargetProps.length; i++) {
-          const tp = lazyTargetProps[i]!;
-          if (
-            !requireOptionalProperties &&
-            ((tp.flags & SymbolFlags.Optional) !== 0 || (tp.checkFlags & CheckFlags.Partial) !== 0)
-          ) {
-            if (lazyRecorded !== undefined) lazyRecorded.push(undefined);
-            continue;
-          }
-          if (isStaticPrivateIdentifierProperty(tp)) {
-            if (lazyRecorded !== undefined) lazyRecorded.push(undefined);
-            continue;
-          }
-          if (lazyRecorded !== undefined) {
-            const name = tp.name;
-            let sp: Symbol | undefined;
-            if (plainMembers !== undefined) {
-              const s = plainMembers.get(name);
-              if (s !== undefined) {
-                sp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
-              } else if (allAug !== undefined) {
-                const nlen = name.length | 0;
-                if (
-                  nlen !== 0 &&
-                  ((augFirst & (1 << (name.charCodeAt(0) & 31))) === 0 ||
-                    (augLast & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0 ||
-                    !allAug.has(name))
-                ) {
-                  sp = undefined;
-                } else {
-                  sp = getPropertyOfType(c, source, name);
-                }
+        if (isStaticPrivateIdentifierProperty(tp)) {
+          if (lazyRecorded !== undefined) lazyRecorded.push(undefined);
+          continue;
+        }
+        if (lazyRecorded !== undefined) {
+          const name = tp.name;
+          let sp: Symbol | undefined;
+          if (plainMembers !== undefined) {
+            const s = plainMembers.get(name);
+            if (s !== undefined) {
+              sp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
+            } else if (allAug !== undefined) {
+              const nlen = name.length | 0;
+              if (
+                nlen !== 0 &&
+                ((augFirst & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+                  (augLast & (1 << (name.charCodeAt(nlen - 1) & 31))) === 0 ||
+                  !allAug.has(name))
+              ) {
+                sp = undefined;
               } else {
                 sp = getPropertyOfType(c, source, name);
               }
             } else {
               sp = getPropertyOfType(c, source, name);
             }
-            if (sp === undefined) {
-              lazyRecorded.length = 0;
-              c.unmatchedFoundPool.push(lazyRecorded);
-              if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target)) {
-                const realProp = getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
-                this.reportUnmatchedProperty(source, target, realProp, requireOptionalProperties);
-              }
-              return Ternary.False;
-            }
-            lazyRecorded.push(sp);
-          } else if (!hasPropertyOfType(c, source, tp.name)) {
+          } else {
+            sp = getPropertyOfType(c, source, name);
+          }
+          if (sp === undefined) {
+            lazyRecorded.length = 0;
+            c.unmatchedFoundPool.push(lazyRecorded);
             if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target)) {
               const realProp = getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
               this.reportUnmatchedProperty(source, target, realProp, requireOptionalProperties);
             }
             return Ternary.False;
           }
-        }
-        if (isObjectLiteralType(target)) {
-          for (const sourceProp of getPropertiesOfType(c, source)) {
-            if (excludedProperties !== undefined && excludedProperties.has(sourceProp.name)) continue;
-            if (!hasPropertyOfObjectType(c, target, sourceProp.name)) {
-              if (lazyRecorded !== undefined) {
-                lazyRecorded.length = 0;
-                c.unmatchedFoundPool.push(lazyRecorded);
-              }
-              if (reportErrors)
-                this.reportError(Diagnostics.Property_0_does_not_exist_on_type_1, [
-                  symbolToString(c, sourceProp),
-                  typeToString(c, target),
-                ]);
-              return Ternary.False;
-            }
+          lazyRecorded.push(sp);
+        } else if (!hasPropertyOfType(c, source, tp.name)) {
+          if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target)) {
+            const realProp = getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
+            this.reportUnmatchedProperty(source, target, realProp, requireOptionalProperties);
           }
+          return Ternary.False;
         }
-        const numericNamesOnly = isTupleType(source) && isTupleType(target);
-        for (let i = 0; i < lazyTargetProps.length; i++) {
-          const lazyProp = lazyTargetProps[i]!;
-          const name = lazyProp.name;
-          if (excludedProperties !== undefined && excludedProperties.has(name)) continue;
-          if (
-            (lazyProp.flags & SymbolFlags.Prototype) === 0 &&
-            (!numericNamesOnly || isNumericLiteralName(name) || name === 'length') &&
-            (!optionalsOnly || (lazyProp.flags & SymbolFlags.Optional) !== 0)
-          ) {
-            const sourceProp =
-              (lazyRecorded !== undefined ? lazyRecorded[i] : undefined) ?? getPropertyOfType(c, source, name);
-            if (sourceProp !== undefined) {
-              const targetProp = getPropertyOfTypeEx(c, target, name, true, false) ?? lazyProp;
-              if (sourceProp !== targetProp) {
-                const related = this.propertyRelatedTo(
-                  source,
-                  target,
-                  sourceProp,
-                  targetProp,
-                  reportErrors,
-                  intersectionState,
-                  this.relation === c.comparableRelation,
-                );
-                if (related === Ternary.False) {
-                  if (lazyRecorded !== undefined) {
-                    lazyRecorded.length = 0;
-                    c.unmatchedFoundPool.push(lazyRecorded);
-                  }
-                  return Ternary.False;
-                }
-                result &= related;
-              }
-            }
-          }
-        }
-        if (lazyRecorded !== undefined) {
-          lazyRecorded.length = 0;
-          c.unmatchedFoundPool.push(lazyRecorded);
-        }
-        return result;
       }
+      if (isObjectLiteralType(target)) {
+        for (const sourceProp of getPropertiesOfType(c, source)) {
+          if (excludedProperties !== undefined && excludedProperties.has(sourceProp.name)) continue;
+          if (!hasPropertyOfObjectType(c, target, sourceProp.name)) {
+            if (lazyRecorded !== undefined) {
+              lazyRecorded.length = 0;
+              c.unmatchedFoundPool.push(lazyRecorded);
+            }
+            if (reportErrors)
+              this.reportError(Diagnostics.Property_0_does_not_exist_on_type_1, [
+                symbolToString(c, sourceProp),
+                typeToString(c, target),
+              ]);
+            return Ternary.False;
+          }
+        }
+      }
+      const numericNamesOnly = isTupleType(source) && isTupleType(target);
+      for (let i = 0; i < lazyTargetProps.length; i++) {
+        const lazyProp = lazyTargetProps[i]!;
+        const name = lazyProp.name;
+        if (excludedProperties !== undefined && excludedProperties.has(name)) continue;
+        if (
+          (lazyProp.flags & SymbolFlags.Prototype) === 0 &&
+          (!numericNamesOnly || isNumericLiteralName(name) || name === 'length') &&
+          (!optionalsOnly || (lazyProp.flags & SymbolFlags.Optional) !== 0)
+        ) {
+          const sourceProp =
+            (lazyRecorded !== undefined ? lazyRecorded[i] : undefined) ?? getPropertyOfType(c, source, name);
+          if (sourceProp !== undefined) {
+            const targetProp = getPropertyOfTypeEx(c, target, name, true, false) ?? lazyProp;
+            if (sourceProp !== targetProp) {
+              const related = this.propertyRelatedTo(
+                source,
+                target,
+                sourceProp,
+                targetProp,
+                reportErrors,
+                intersectionState,
+                this.relation === c.comparableRelation,
+              );
+              if (related === Ternary.False) {
+                if (lazyRecorded !== undefined) {
+                  lazyRecorded.length = 0;
+                  c.unmatchedFoundPool.push(lazyRecorded);
+                }
+                return Ternary.False;
+              }
+              result &= related;
+            }
+          }
+        }
+      }
+      if (lazyRecorded !== undefined) {
+        lazyRecorded.length = 0;
+        c.unmatchedFoundPool.push(lazyRecorded);
+      }
+      return result;
     }
-    const targetProperties = getPropertiesOfType(c, target);
-    // Where it is known which target names the source has, nothing else is looked up by name.
-    const found = positionsOfNamesFoundInSource(c, source, target, targetProperties);
     let recorded: (Symbol | undefined)[] | undefined;
     let unmatchedProperty: Symbol | undefined;
     if (found !== undefined) {
@@ -3701,14 +3710,19 @@ export class Relater extends TypeComparer {
         recorded.length = 0;
         c.unmatchedFoundPool.push(recorded);
       }
-      if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target))
+      if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target)) {
+        if (lazyTargetProps !== undefined)
+          unmatchedProperty = getPropertyOfTypeEx(c, target, unmatchedProperty.name, true, false) ?? unmatchedProperty;
         this.reportUnmatchedProperty(source, target, unmatchedProperty, requireOptionalProperties);
+      }
       return Ternary.False;
     }
     if (isObjectLiteralType(target)) {
       for (const sourceProp of getPropertiesOfType(c, source)) {
         if (excludedProperties !== undefined && excludedProperties.has(sourceProp.name)) continue;
-        if (getPropertyOfObjectType(c, target, sourceProp.name) === undefined) {
+        if (lazyTargetProps !== undefined
+            ? !hasPropertyOfObjectType(c, target, sourceProp.name)
+            : getPropertyOfObjectType(c, target, sourceProp.name) === undefined) {
           if (recorded !== undefined) {
             recorded.length = 0;
             c.unmatchedFoundPool.push(recorded);
@@ -3725,7 +3739,7 @@ export class Relater extends TypeComparer {
     const numericNamesOnly = isTupleType(source) && isTupleType(target);
     if (found !== undefined) {
       for (let k = 0; k < found.length; k++) {
-        const targetProp = targetProperties[found[k]!]!;
+        let targetProp = targetProperties[found[k]!]!;
         if (excludedProperties !== undefined && excludedProperties.has(targetProp.name)) continue;
         const name = targetProp.name;
         if (
@@ -3734,6 +3748,8 @@ export class Relater extends TypeComparer {
           (!optionalsOnly || (targetProp.flags & SymbolFlags.Optional) !== 0)
         ) {
           const sourceProp = getPropertyOfType(c, source, name);
+          if (sourceProp !== undefined && lazyTargetProps !== undefined)
+            targetProp = getPropertyOfTypeEx(c, target, name, true, false) ?? targetProp;
           if (sourceProp !== undefined && sourceProp !== targetProp) {
             const related = this.propertyRelatedTo(
               source,
@@ -4778,11 +4794,40 @@ function getNormalizedTupleType(c: Checker, t: Type, writing: boolean): Type {
   return changed ? createNormalizedTypeReference(c, (t as TypeReference).target!, normalized) : t;
 }
 
+/**
+ * A constructed reference cannot be weak if its declaration already supplies a signature,
+ * an indexer or a required property. An instantiation preserves the source symbol's flags,
+ * and a non-eager plan guarantees that no base can replace a named own member. Use only
+ * complete declaration data so this probe never starts or re-enters resolution.
+ */
+function hasNonWeakDeclaration(c: Checker, t: Type): boolean {
+  if (
+    (t.objectFlags & (ObjectFlags.Reference | ObjectFlags.MembersResolved | ObjectFlags.SideState)) !==
+    ObjectFlags.Reference
+  )
+    return false;
+  const ref = t as TypeReference;
+  if (ref.resolvedTypeArguments === undefined) return false;
+  const target = ref.target as InterfaceType | undefined;
+  if (target === undefined || target === t || (target.objectFlags & ObjectFlags.ClassOrInterface) === 0) return false;
+  const declared = sideOf(c, target);
+  if (!declared.declaredMembersResolved || !declared.baseTypesResolved) return false;
+  if (
+    declared.declaredCallSignatures.length !== 0 ||
+    declared.declaredConstructSignatures.length !== 0 ||
+    declared.declaredIndexInfos.length !== 0
+  )
+    return true;
+  const plan = declared.declaredMemberPlan;
+  return plan !== undefined && !plan.eager && plan.table === declared.declaredMembers && plan.hasRequiredOwnMembers;
+}
+
 export function isWeakType(c: Checker, t: Type): boolean {
   if ((t.flags & TypeFlags.Object) !== 0) {
     const side = sideOf(c, t);
     const ef = side.extraFlags;
     if ((ef & TypeExtraFlags.IsWeakTypeComputed) !== 0) return (ef & TypeExtraFlags.IsWeakType) !== 0;
+    if (c.fastMode && hasNonWeakDeclaration(c, t)) return false;
     const resolved = resolveStructuredTypeMembers(c, t);
     const result =
       resolved.callSignatures.length === 0 &&
@@ -5034,6 +5079,40 @@ export function getMatchingUnionConstituentForType(c: Checker, unionType: UnionT
   if (keyPropertyName === '') return undefined;
   const propType = getTypeOfPropertyOfType(c, t, keyPropertyName);
   return propType !== undefined ? getConstituentTypeForKeyType(c, unionType, propType) : undefined;
+}
+
+/**
+ * Prefer an identical object factor of a distributed union. Keep primitive
+ * unions and large products on the regular path: skipping their pairwise
+ * comparisons can bypass the relation complexity diagnostic (TS2859).
+ */
+export function matchIntersectionFactor(c: Checker, source: Type, target: UnionType): Type | undefined {
+  const arms = target.types;
+  if (
+    arms.length > 512 ||
+    (target.objectFlags & ObjectFlags.PrimitiveUnion) !== 0 ||
+    (source.flags & (TypeFlags.Object | TypeFlags.Intersection)) === 0 ||
+    ((source.flags | arms[0]!.flags) & TypeFlags.Intersection) === 0
+  ) return undefined;
+  let index = c.intersectionUnionMatches.get(target);
+  if (index === undefined) {
+    index = new Map<Type, Type | null>();
+    // Do not use a factor shared by multiple arms as a discriminator.
+    for (const arm of arms) {
+      if ((arm.flags & TypeFlags.Intersection) !== 0) {
+        for (const part of typesOf(arm)) {
+          if ((part.flags & TypeFlags.Object) !== 0) index.set(part, index.has(part) ? null : arm);
+        }
+      } else if ((arm.flags & TypeFlags.Object) !== 0) index.set(arm, index.has(arm) ? null : arm);
+    }
+    c.intersectionUnionMatches.set(target, index);
+  }
+  if ((source.flags & TypeFlags.Intersection) === 0) return index.get(source) ?? undefined;
+  for (const part of typesOf(source)) {
+    const arm = index.get(part);
+    if (arm) return arm;
+  }
+  return undefined;
 }
 
 /** The constituent of the union `target` that `source` most likely meant, for error elaboration. */
@@ -5743,7 +5822,8 @@ export function getVariances(c: Checker, t: Type): VarianceFlags[] {
   // Arrays and tuples are covariant.
   if (t === c.globalArrayType || t === c.globalReadonlyArrayType || (t.objectFlags & ObjectFlags.Tuple) !== 0)
     return c.arrayVariances;
-  return getVariancesWorker(c, t.symbol!, (t as InterfaceType).typeParameters());
+  // typeParameters() slices the type argument list. Most calls are hits.
+  return c.symbolLinks(t.symbol!).variances ?? getVariancesWorker(c, t.symbol!, (t as InterfaceType).typeParameters());
 }
 
 export function getAliasVariances(c: Checker, symbol: Symbol): VarianceFlags[] {
@@ -5772,6 +5852,10 @@ function getVariancesWorker(c: Checker, symbol: Symbol, typeParameters: readonly
       break;
     }
   if (stackIndex >= 0) {
+    // A direct self-reference has only one entry point. Remember cycles
+    // of distinct generics so we can exclude entry-dependent measurements
+    // from the shared table, including their enclosing measurements.
+    if (stackIndex + 1 < c.varianceStack.length) c.mutualVarianceCycles++;
     // A circularity. The variances computed can depend on where the circular region is entered, so the
     // computation restarts from the generic type with the smallest symbol in the region if that is not this one,
     // which keeps the results of circular generic types stable.
@@ -5790,6 +5874,26 @@ function getVariancesWorker(c: Checker, symbol: Symbol, typeParameters: readonly
     if (stored === undefined || stored.length === 0) links.variances = [];
     return links.variances!;
   }
+  // Only completed results for a shared program symbol may cross threads.
+  // The local cache and circularity handling above always take precedence.
+  const arity = typeParameters.length;
+  const id = symbol.id;
+  const shared = id > 0 && id <= c.sharedVarianceLimit && arity > 0 ? c.sharedVariances : undefined;
+  if (shared !== undefined) {
+    const known = readVariances(shared, c.sharedVarianceLimit, id, arity, c.varianceStack.length !== 0);
+    if (known !== undefined) {
+      // A hit need not have repeated the other checker's property searches.
+      // Do not memoize an inference relying on their absence.
+      if (c.unresolvedPropertySearches !== undefined) c.unionImpureCount++;
+      links.variances = known;
+      return known;
+    }
+  }
+  const reports = c.reports;
+  const cycles = c.resolutionCycleCount;
+  const mutualCycles = c.mutualVarianceCycles;
+  const mixedCycles = c.mixedVarianceCycles;
+  const limits = c.instantiationLimitHits;
   const saveResolutionStart = c.resolutionStart;
   if (c.varianceStack.length === 0) c.resolutionStart = c.resolutionDepth;
   c.varianceStack.push(new VarianceStackEntry(symbol, typeParameters));
@@ -5829,7 +5933,30 @@ function getVariancesWorker(c: Checker, symbol: Symbol, typeParameters: readonly
   if (stored === undefined || stored.length === 0) links.variances = variances;
   c.varianceStack.pop();
   if (c.varianceStack.length === 0) c.resolutionStart = saveResolutionStart;
-  return links.variances!;
+  const result = links.variances!;
+  // Only reuse a mutual measurement if all its parameters retain the
+  // circular approximation (covariance) with structural fallback. A mixed
+  // result can depend on the entry point, even with a deterministic restart.
+  // Keep enclosing measurements private too. Never publish a cycle sentinel.
+  if (mutualCycles !== c.mutualVarianceCycles) {
+    if (result.length !== arity || !allCovariantWithFallback(result)) c.mixedVarianceCycles++;
+  }
+  if (
+    shared !== undefined && result.length === arity &&
+    reports === c.reports && cycles === c.resolutionCycleCount && limits === c.instantiationLimitHits
+  ) {
+    publishVariances(
+      shared, c.sharedVarianceLimit, id, result, mixedCycles !== c.mixedVarianceCycles, c.varianceStack.length !== 0,
+    );
+  }
+  return result;
+}
+
+function allCovariantWithFallback(variances: readonly VarianceFlags[]): boolean {
+  for (let i = 0; i < variances.length; i++) {
+    if (variances[i] !== (VarianceFlags.Covariant | VarianceFlags.Unreliable)) return false;
+  }
+  return variances.length !== 0;
 }
 
 /** The variances stored in `links`, read again after computations that may have stored them. */

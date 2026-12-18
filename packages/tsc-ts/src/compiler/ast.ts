@@ -8400,6 +8400,8 @@ export class SourceFile extends Node {
   identifierTexts: string[];
   identifierCount: number;
   nodeCount: number;
+  /** Additional syntax weight for parallel checking, accumulated during binding. */
+  checkWeight = 0;
   textCount: number;
   /** The API's binary encoding of this file, when an API server keeps it (`keptEncodingOf`). */
   apiEncoding: Uint8Array | undefined;

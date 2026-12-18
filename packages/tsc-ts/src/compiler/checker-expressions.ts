@@ -401,13 +401,27 @@ export function checkExpressionForMutableLocationEx(c: Checker, node: Node, chec
     if ((f & (TypeFlags.Freshable | TypeFlags.UniqueESSymbol | TypeFlags.Union)) === 0) return t;
     if ((f & TypeFlags.Freshable) !== 0 && !isFreshLiteralType(t)) return t;
   }
-  if (isConstContext(c, node)) return getRegularTypeOfLiteralType(c, t);
+  // Keep the contextual type of this expression across the const-context
+  // test. The contextual type of a parent belongs to that parent only.
+  let contextualType: Type | undefined;
+  let queried = false;
+  const parent = node.parent;
+  if (parent !== undefined) {
+    if (isInlineImportAttributes(node)) return getRegularTypeOfLiteralType(c, t);
+    if (isValidConstAssertionArgument(c, node)) {
+      contextualType = getContextualType(c, node);
+      queried = true;
+      if (isConstTypeVariable(c, contextualType, 0)) return getRegularTypeOfLiteralType(c, t);
+    }
+    if (isConstContextParent(c, parent)) return getRegularTypeOfLiteralType(c, t);
+  }
   // An asserted type is kept as written.
   if (isTypeAssertion(node)) return t;
+  if (!queried || !c.fastMode) contextualType = getContextualType(c, node);
   return getWidenedLiteralLikeTypeForContextualType(
     c,
     t,
-    instantiateContextualType(c, getContextualType(c, node), node, ContextFlags.None),
+    instantiateContextualType(c, contextualType, node, ContextFlags.None),
   );
 }
 
@@ -1340,6 +1354,10 @@ export function isConstContext(c: Checker, node: Node): boolean {
   if (isInlineImportAttributes(node)) return true;
   // Literals contextually typed by a `const` type parameter are in a const context.
   if (isValidConstAssertionArgument(c, node) && isConstTypeVariable(c, getContextualType(c, node), 0)) return true;
+  return isConstContextParent(c, parent);
+}
+
+function isConstContextParent(c: Checker, parent: Node): boolean {
   switch (parent.kind) {
     case SyntaxKind.AsExpression:
     case SyntaxKind.TypeAssertionExpression:

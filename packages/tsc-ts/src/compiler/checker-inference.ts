@@ -398,8 +398,9 @@ export function createInferenceContext(
   flags: InferenceFlags,
   compareTypes: TypeComparer | undefined,
 ): InferenceContext {
-  const inferences: InferenceInfo[] = [];
-  for (const tp of typeParameters) inferences.push(new InferenceInfo(tp));
+  const n = typeParameters.length;
+  const inferences = n === 1 ? [new InferenceInfo(typeParameters[0]!)] : new Array<InferenceInfo>(n);
+  if (n !== 1) for (let i = 0; i < n; i++) inferences[i] = new InferenceInfo(typeParameters[i]!);
   return new InferenceContext(c, inferences, signature, flags, compareTypes ?? getComparer(c, ComparerKind.Assignable));
 }
 
@@ -1129,10 +1130,8 @@ class InferenceState {
    */
   visited: Map<number, Map<number, InferencePriority>> | undefined = undefined;
   visitedSpelled: Map<string, InferencePriority> | undefined = undefined;
-  /** The mode `visitedPairs` belongs to, or -1 before the first `visitedPairsOf`. */
-  visitedMode: InferencePriority = -1 as InferencePriority;
-  /** `visited`'s map for `visitedMode`; a walk mostly stays in one mode. */
-  visitedPairs: Map<number, InferencePriority> | undefined = undefined;
+  /** Pairs in the first mode need no outer map. Reuse the numeric table with the state. */
+  firstModePairs: Map<number, InferencePriority> | undefined = undefined;
   /** The first finished pair with packed ids (-1 before it), its mode and its status. */
   firstVisitKey = -1;
   firstVisitMode: InferencePriority = 0 as InferencePriority;
@@ -1171,8 +1170,6 @@ class InferenceState {
     this.inferencePriority = InferencePriority.MaxValue;
     this.stateFlags = contravariant ? InferenceStateFlags.Contravariant : InferenceStateFlags.None;
     this.propagationType = undefined;
-    this.visitedMode = -1 as InferencePriority;
-    this.visitedPairs = undefined;
     this.firstVisitKey = -1;
     this.firstVisitMode = 0 as InferencePriority;
     this.firstVisitStatus = InferencePriority.MaxValue;
@@ -1186,7 +1183,12 @@ class InferenceState {
     this.propagationType = undefined;
     this.visited = undefined;
     this.visitedSpelled = undefined;
-    this.visitedPairs = undefined;
+    const pairs = this.firstModePairs;
+    if (pairs !== undefined && pairs.size !== 0) {
+      // Do not retain an unusually large traversal on a pooled state.
+      if (pairs.size > 2048) this.firstModePairs = undefined;
+      else pairs.clear();
+    }
   }
 
   get contravariant(): boolean {
@@ -1536,7 +1538,7 @@ class InferenceState {
   getVisited(source: Type, target: Type, key: number, mode: number): InferencePriority | undefined {
     if (key >= 0) {
       if (key === this.firstVisitKey && mode === this.firstVisitMode) return this.firstVisitStatus;
-      const status = this.visited !== undefined ? this.visitedPairsOf(mode)?.get(key) : undefined;
+      const status = mode === this.firstVisitMode ? this.firstModePairs?.get(key) : this.visited?.get(mode)?.get(key);
       if (status !== undefined) return status;
     } else {
       const status = this.visitedSpelled?.get(source.id + ',' + target.id + ',' + mode);
@@ -1564,18 +1566,20 @@ class InferenceState {
       this.firstVisitKey = key;
       this.firstVisitMode = (mode | 0) as InferencePriority;
       this.firstVisitStatus = status;
+    } else if (mode === this.firstVisitMode) {
+      let pairs = this.firstModePairs;
+      if (pairs === undefined) this.firstModePairs = pairs = new Map<number, InferencePriority>();
+      pairs.set(key, status);
     } else {
       let modes = this.visited;
       if (modes === undefined) {
         modes = new Map<number, Map<number, InferencePriority>>();
         this.visited = modes;
       }
-      let pairs = this.visitedPairsOf(mode);
+      let pairs = modes.get(mode);
       if (pairs === undefined) {
         pairs = new Map<number, InferencePriority>();
         modes.set(mode, pairs);
-        this.visitedMode = (mode | 0) as InferencePriority;
-        this.visitedPairs = pairs;
       }
       pairs.set(key, status);
     }
@@ -1596,17 +1600,6 @@ class InferenceState {
       targetTypes,
       someTypeCouldHoldInference(c, targetTypes) ? getAliasVariances(c, sourceAlias.symbol) : noVariances,
     );
-  }
-
-  /** `visited`'s map of the pairs finished in `mode`, if there is one. */
-  visitedPairsOf(mode: number): Map<number, InferencePriority> | undefined {
-    if (mode === this.visitedMode) return this.visitedPairs;
-    const pairs = this.visited?.get(mode);
-    if (pairs !== undefined) {
-      this.visitedMode = (mode | 0) as InferencePriority;
-      this.visitedPairs = pairs;
-    }
-    return pairs;
   }
 
   inferFromMatchingTypes(sources: Type[], targets: Type[], kind: MatchKind): MatchedTypes {
@@ -3219,15 +3212,17 @@ function visitKey(source: Type, target: Type): number {
 
 /** Maps forward references to later type parameters to `unknown`, for instantiating defaults. */
 function newBackreferenceMapper(c: Checker, context: InferenceContext, index: number): TypeMapper {
-  return new ArrayToSingleTypeMapper(
-    context.inferences.slice(index).map((i) => i.typeParameter),
-    c.unknownType,
-  );
+  const inferences = context.inferences;
+  const n = inferences.length - index;
+  const parameters = new Array<Type>(n);
+  for (let i = 0; i < n; i++) parameters[i] = inferences[index + i]!.typeParameter;
+  return new ArrayToSingleTypeMapper(parameters, c.unknownType);
 }
 
 export function getInferredTypes(c: Checker, context: InferenceContext): Type[] {
-  const result: Type[] = [];
-  for (let i = 0; i < context.inferences.length; i++) result.push(getInferredType(c, context, i));
+  const n = context.inferences.length;
+  const result = new Array<Type>(n);
+  for (let i = 0; i < n; i++) result[i] = getInferredType(c, context, i);
   return result;
 }
 

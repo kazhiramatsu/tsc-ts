@@ -34,8 +34,8 @@ import { Colors, defaultIsPretty, header, printBuildHelp, printHelp, printVersio
 import { generateTSConfig } from './init.js';
 import { isIncremental, type CompilerOptions } from './options.js';
 import { combinePaths, getDirectoryPath, normalizePath } from './path.js';
-import { isFastMode } from './fast-mode.js';
-import { checkerThreads, parallelCheck } from './parallel-check.js';
+import { fastCheckerCap, isFastMode } from './fast-mode.js';
+import { checkerThreads, memoryLimit, parallelCheck } from './parallel-check.js';
 import { largeLibraries, ParseSession, parallelParse, reportPreparedFiles, spawnOnBytes } from './parallel-parse.js';
 import { getDefaultLibFileName, getLibFileName } from './program-utilities.js';
 import { preParseConfig, type RunConfig } from './run-config.js';
@@ -454,6 +454,23 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
   ): CommandLineResult => {
     mark('program start');
     const program = new Program(config, host, loader);
+    // A single-use checker keeps most of the new objects reachable until process exit.
+    // Avoid promoting them repeatedly when there is room for a short private phase.
+    const opts = config.options;
+    if (
+      opts.singleThreaded === true && opts.noEmit === true && isFastMode() &&
+      opts.noCheck !== true && opts.listFilesOnly !== true && !isIncremental(opts) &&
+      parallelParse.endShared !== undefined
+    ) {
+      // Use the actual parsed graph as the size signal. A large, partially filled nursery
+      // can make a late collection more expensive than regular small collections.
+      const mib = 1024 * 1024;
+      const resident = process.memoryUsage.rss() / mib;
+      const limit = Math.min(768, Math.floor(memoryLimit() / (32 * mib)));
+      if (resident > 0 && limit >= 256 && 2 * resident <= limit) {
+        parallelParse.endShared(Math.min(limit, Math.max(256, Math.ceil(3 * resident))));
+      }
+    }
     mark(`program built, ${program.getSourceFiles().length} files`);
     const parseTime = performance.now() - parseStart;
     reportPreparedFiles(program.getSourceFiles().map((f) => f.fileName));
@@ -544,10 +561,8 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
         if (prewarmThreads > 1) {
           session.onTail = () => {
             if (parsedChars < 40_000 || estChecked < 4) return false;
-            // Live parse workers will be recycled into `warmCheckers` on `finish()`,
-            // so only prewarm the remaining delta needed for checking. Respect the `--fast`
-            // small-project cap (`floor(checked / 40)`, min 4) matching `parallel-check.ts`
-            // so small projects don't warm unused worker isolates.
+            // Reuse the live parse workers on finish(). Use the planner's
+            // small-project cap when starting any additional checkers.
             let targetThreads = prewarmThreads;
             if (
               isFastMode() &&
@@ -556,7 +571,7 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
               process.env.TSC_TS_CHECKERS === undefined &&
               maxCheckedChars < 200_000
             ) {
-              const cap = Math.max(4, Math.floor(Math.max(estChecked, config.fileNames.length) / 40));
+              const cap = fastCheckerCap(Math.max(estChecked, config.fileNames.length));
               if (cap < targetThreads) targetThreads = cap;
             }
             const liveParse = parallelParse.recycle !== undefined ? session.aliveCount() : 0;

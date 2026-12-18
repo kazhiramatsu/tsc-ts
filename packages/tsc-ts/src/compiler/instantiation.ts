@@ -47,20 +47,12 @@ import {
   type ConditionalType,
   emptyTypes,
   newTypeMapper,
-  SimpleTypeMapper,
-  PrependTypeMapper,
-  ArrayTypeMapper,
-  ThisArgumentTypeMapper,
-  IndexedArrayTypeMapper,
   ActiveMapperCache,
   TypeListCache,
-  typeListHash2,
   getMappedType,
-  getMappedTypeSlow,
   getNonDistributedTypeParameter,
   mapperMapsThisOnly,
 } from './checker-types.js';
-import { isFastMode } from './fast-mode.js';
 import {
   IntersectionFlags,
   UnionReduction,
@@ -240,58 +232,15 @@ export function instantiateTypeWithAlias(
   }
   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
     return instantiateTypeWithAliasLimit(c);
-  // In `--fast` mode, leaf TypeParameter lookups on any pure mapper (`((mk - 1) >>> 0) < 7`,
-  // including Prepend miss, Merged, Array, ThisArgument, IndexedArray, ArrayToSingle) skip
-  // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
-  if (isTypeParam && c.fastMode) {
-    const mk = mapper.mapperKind | 0;
-    if (((mk - 1) >>> 0) < 7) {
-      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-      if (mk === TypeMapperKind.Simple) {
-        const sm = mapper as SimpleTypeMapper;
-        return tp === sm.source ? sm.target : tp;
-      }
-      if (mk === TypeMapperKind.Prepend) {
-        const pm = mapper as PrependTypeMapper;
-        if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
-        return getMappedTypeSlow(tp, mapper, mk);
-      }
-      if (mk === TypeMapperKind.Array) {
-        const am = mapper as ArrayTypeMapper;
-        const sources = am.sources;
-        const targets = am.targets;
-        const slen = sources.length;
-        if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
-        if (slen === 3)
-          return tp === sources[0]
-            ? targets[0]!
-            : tp === sources[1]
-              ? targets[1]!
-              : tp === sources[2]
-                ? targets[2]!
-                : tp;
-        if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
-        return getMappedTypeSlow(tp, mapper, mk);
-      }
-      if (mk === TypeMapperKind.ThisArgument) {
-        const tm = mapper as ThisArgumentTypeMapper;
-        const sources = tm.sources;
-        const slen = sources.length;
-        if (slen === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
-        if (slen === 3)
-          return tp === sources[0]
-            ? tm.targets[0]!
-            : tp === sources[1]
-              ? tm.targets[1]!
-              : tp === sources[2]
-                ? tm.thisTarget
-                : tp;
-        return getMappedTypeSlow(tp, mapper, mk);
-      }
-      return getMappedTypeSlow(tp, mapper, mk);
-    }
-  }
+  // A direct substitution cannot re-enter the checker. It still spends one
+  // instantiation on a miss, and an active mapper must retain the result.
+  // Counting after the probe preserves both the limit and diagnostics.
   const index = mapper.activeSlot | 0;
+  if (index === -1 && isTypeParam && ((mapper.mapperKind - 1) >>> 0) < 7) {
+    c.instantiationCount++;
+    c.totalInstantiations++;
+    return getMappedType(type, mapper);
+  }
   if (index !== -1 && alias === undefined) {
     const cache = c.activeMapperCaches[index]!;
     const k = type.id | 0;
@@ -375,32 +324,6 @@ function instantiateTypeWithAliasMiss(
       if (cached !== undefined) return cached;
     }
   } else {
-    // Leaf TypeParameter lookup on any pure top-level mapper cannot recurse or touch any cache.
-    if (isTypeParam) {
-      const mk = mapper.mapperKind | 0;
-      if (((mk - 1) >>> 0) < 7) {
-        c.instantiationCount++;
-        c.totalInstantiations++;
-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        if (mk === TypeMapperKind.Simple) {
-          const sm = mapper as SimpleTypeMapper;
-          return tp === sm.source ? sm.target : tp;
-        }
-        if (mk === TypeMapperKind.Array) {
-          const am = mapper as ArrayTypeMapper;
-          const sources = am.sources;
-          const targets = am.targets;
-          if (sources.length === 2)
-            return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
-        } else if (mk === TypeMapperKind.ThisArgument) {
-          const tm = mapper as ThisArgumentTypeMapper;
-          const sources = tm.sources;
-          if (sources.length === 2)
-            return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
-        }
-        return getMappedTypeSlow(tp, mapper, mk);
-      }
-    }
     depth = c.activeMapperDepth | 0;
     mapper.activeSlot = depth;
     if (depth === c.activeMapperCaches.length) {
@@ -411,6 +334,11 @@ function instantiateTypeWithAliasMiss(
   }
   c.instantiationCount++;
   c.totalInstantiations++;
+  if (index !== -1 && isTypeParam && alias === undefined && ((mapper.mapperKind - 1) >>> 0) < 7) {
+    const result = getMappedType(type, mapper);
+    c.activeMapperCaches[index]!.setCachedType(type.id, result);
+    return result;
+  }
   const instantiationDepth = c.instantiationDepth;
   const instantiationStack = c.instantiationStack;
   if (instantiationDepth < instantiationStack.length) instantiationStack[instantiationDepth] = type;
@@ -858,7 +786,7 @@ function finishObjectTypeInstantiation(
     result = instantiateMappedType(c, target as MappedType, typeParameters, newMapper, newAlias);
   else result = instantiateAnonymousType(c, target, newMapper, newAlias);
   if (singleArg !== undefined) instantiations.set1(singleArg, result);
-  else if (twoArg0 !== undefined) instantiations.set2(twoArg0, twoArg1!, hash, typeArguments, result);
+  else if (twoArg0 !== undefined) instantiations.set2(twoArg0, twoArg1!, result);
   else instantiations.set(hash, typeArguments, newAlias, tag, result);
   if (
     (result.flags & TypeFlags.ObjectFlagsType) !== 0 &&
@@ -919,8 +847,7 @@ function getObjectTypeInstantiationMiss2(
   twoArg0: Type,
   twoArg1: Type,
 ): Type {
-  const hash = typeListHash2(twoArg0.id | 0, twoArg1.id | 0);
-  const typeArguments = c.typeLists.intern2(hash, twoArg0, twoArg1);
+  const typeArguments = [twoArg0, twoArg1];
   return finishObjectTypeInstantiation(
     c,
     type,
@@ -930,7 +857,7 @@ function getObjectTypeInstantiationMiss2(
     mapper,
     undefined,
     0,
-    hash,
+    0,
     typeArguments,
     undefined,
     twoArg0,
@@ -1023,11 +950,10 @@ function getObjectTypeInstantiationSlow(
     }
     const cached = instantiations.get2(twoArg0, twoArg1);
     if (cached !== undefined) return cached;
-    hash = typeListHash2(twoArg0.id | 0, twoArg1.id | 0);
-    typeArguments = c.typeLists.intern2(hash, twoArg0, twoArg1);
+    typeArguments = [twoArg0, twoArg1];
   } else {
     // The type arguments, mapped as `combineTypeMappers(c, type.mapper, mapper)` maps them, into a
-    // list of the checker's that is copied only when the instantiation is new.
+    // reusable scratch list. Only a cache hit gives the list back to the pool.
     const mapped = c.freeTypeLists.pop() ?? [];
     for (const tp of typeParameters) {
       if (typeMapper === undefined) mapped.push(getMappedType(tp, mapper));
@@ -1044,10 +970,7 @@ function getObjectTypeInstantiationSlow(
       return cached;
     }
     // The cache and the instantiation's mapper keep the type arguments.
-    const listHash = newAlias === undefined && tag === 0 ? hash : typeListHash(mapped, undefined, 0);
-    typeArguments = c.typeLists.intern(listHash, mapped, true);
-    mapped.length = 0;
-    c.freeTypeLists.push(mapped);
+    typeArguments = mapped;
   }
   return finishObjectTypeInstantiation(
     c,
@@ -1235,18 +1158,18 @@ export function instantiateTypeAlias(
     const t0 = src[0]!;
     const m0 = instantiateType(c, t0, mapper);
     if (m0 === t0) return alias;
-    typeArguments = c.typeLists.intern1(m0, emptyTypes, true);
+    typeArguments = [m0];
   } else if (len === 2) {
     const t0 = src[0]!;
     const t1 = src[1]!;
     const m0 = instantiateType(c, t0, mapper);
     const m1 = instantiateType(c, t1, mapper);
     if (m0 === t0 && m1 === t1) return alias;
-    typeArguments = c.typeLists.intern2(typeListHash2(m0.id | 0, m1.id | 0), m0, m1);
+    typeArguments = [m0, m1];
   } else {
     const instantiated = instantiateTypes(c, src, mapper);
     if (instantiated === src) return alias;
-    typeArguments = c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
+    typeArguments = instantiated;
   }
   // The alias's type keeps its type arguments.
   return new TypeAlias(alias.symbol, typeArguments);
@@ -1276,10 +1199,10 @@ export function instantiateTypes(c: Checker, types: Type[], mapper: TypeMapper |
     if (mapped !== types[i]!) {
       if (types.length === 1) return [mapped];
       if (types.length === 2) return i === 0 ? [mapped, instantiateType(c, types[1]!, mapper)] : [types[0]!, mapped];
-      const result: Type[] = [];
-      for (let j = 0; j < i; j++) result.push(types[j]!);
-      result.push(mapped);
-      for (let j = i + 1; j < types.length; j++) result.push(instantiateType(c, types[j]!, mapper));
+      const result = new Array<Type>(types.length);
+      for (let j = 0; j < i; j++) result[j] = types[j]!;
+      result[i] = mapped;
+      for (let j = i + 1; j < types.length; j++) result[j] = instantiateType(c, types[j]!, mapper);
       return result;
     }
   }
@@ -1293,10 +1216,10 @@ export function instantiateSymbols(c: Checker, symbols: Symbol[], mapper: TypeMa
     if (mapped !== symbols[i]!) {
       if (len === 1) return [mapped];
       if (len === 2) return i === 0 ? [mapped, instantiateSymbol(c, symbols[1]!, mapper)] : [symbols[0]!, mapped];
-      const result: Symbol[] = [];
-      for (let j = 0; j < i; j++) result.push(symbols[j]!);
-      result.push(mapped);
-      for (let j = i + 1; j < len; j++) result.push(instantiateSymbol(c, symbols[j]!, mapper));
+      const result = new Array<Symbol>(len);
+      for (let j = 0; j < i; j++) result[j] = symbols[j]!;
+      result[i] = mapped;
+      for (let j = i + 1; j < len; j++) result[j] = instantiateSymbol(c, symbols[j]!, mapper);
       return result;
     }
   }
@@ -1305,29 +1228,24 @@ export function instantiateSymbols(c: Checker, symbols: Symbol[], mapper: TypeMa
 
 export function instantiateSignatures(c: Checker, signatures: Signature[], mapper: TypeMapper): Signature[] {
   const len = signatures.length;
-  for (let i = 0; i < len; i++) {
-    const mapped = instantiateSignature(c, signatures[i]!, mapper);
-    if (mapped !== signatures[i]!) {
-      if (len === 1) return [mapped];
-      if (len === 2)
-        return i === 0 ? [mapped, instantiateSignature(c, signatures[1]!, mapper)] : [signatures[0]!, mapped];
-      const result: Signature[] = [];
-      for (let j = 0; j < i; j++) result.push(signatures[j]!);
-      result.push(mapped);
-      for (let j = i + 1; j < len; j++) result.push(instantiateSignature(c, signatures[j]!, mapper));
-      return result;
-    }
-  }
-  return signatures;
+  if (len === 0) return signatures;
+  if (len === 1) return [instantiateSignature(c, signatures[0]!, mapper)];
+  if (len === 2) return [instantiateSignature(c, signatures[0]!, mapper), instantiateSignature(c, signatures[1]!, mapper)];
+  // instantiateSignature always creates a fresh Signature, even without type parameters.
+  const result = new Array<Signature>(len);
+  for (let j = 0; j < len; j++) result[j] = instantiateSignature(c, signatures[j]!, mapper);
+  return result;
 }
 
 export function instantiateIndexInfos(c: Checker, infos: IndexInfo[], mapper: TypeMapper): IndexInfo[] {
   for (let i = 0; i < infos.length; i++) {
     const mapped = instantiateIndexInfo(c, infos[i]!, mapper);
     if (mapped !== infos[i]!) {
-      const result = infos.slice(0, i);
-      result.push(mapped);
-      for (let j = i + 1; j < infos.length; j++) result.push(instantiateIndexInfo(c, infos[j]!, mapper));
+      if (infos.length === 1) return [mapped];
+      const result = new Array<IndexInfo>(infos.length);
+      for (let j = 0; j < i; j++) result[j] = infos[j]!;
+      result[i] = mapped;
+      for (let j = i + 1; j < infos.length; j++) result[j] = instantiateIndexInfo(c, infos[j]!, mapper);
       return result;
     }
   }
@@ -1353,14 +1271,19 @@ export function instantiateSignatureEx(
   let freshTypeParameters: Type[] = emptyTypes;
   if (sig.typeParameters.length !== 0 && !eraseTypeParameters) {
     // Map the type parameters to fresh copies, which keep the mapper for their constraints.
-    freshTypeParameters = [];
-    for (const tp of sig.typeParameters) freshTypeParameters.push(cloneTypeParameter(c, tp));
-    const freshMapper =
-      sig.typeParameters.length === 1
-        ? c.getSimpleTypeMapper(sig.typeParameters[0]!, freshTypeParameters[0]!)
-        : newTypeMapper(sig.typeParameters, freshTypeParameters);
-    mapper = combineTypeMappers(c, freshMapper, mapper);
-    for (const tp of freshTypeParameters) (tp as TypeParameter).mapper = mapper;
+    const source = sig.typeParameters;
+    const n = source.length;
+    if (n === 1) {
+      const fresh = cloneTypeParameter(c, source[0]!);
+      freshTypeParameters = [fresh];
+      mapper = combineTypeMappers(c, c.getSimpleTypeMapper(source[0]!, fresh), mapper);
+      fresh.mapper = mapper;
+    } else {
+      freshTypeParameters = new Array<Type>(n);
+      for (let i = 0; i < n; i++) freshTypeParameters[i] = cloneTypeParameter(c, source[i]!);
+      mapper = combineTypeMappers(c, newTypeMapper(source, freshTypeParameters), mapper);
+      for (let i = 0; i < n; i++) (freshTypeParameters[i] as TypeParameter).mapper = mapper;
+    }
   }
   // The return type and predicate are computed lazily so inferences aren't fixed early.
   const result = c.newSignature(

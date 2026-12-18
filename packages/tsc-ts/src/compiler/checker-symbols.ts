@@ -222,11 +222,9 @@ export class CheckerNameResolver extends NameResolver {
 function checkerSymbolReferenced(c: Checker, symbol: Symbol, meaning: SymbolFlags): void {
   const decl = symbol.declaration;
   if (symbol.id !== 0) {
-    if (decl === undefined) {
-      if ((symbol.flags & SymbolFlags.Transient) !== 0) return;
-    } else if (symbol.declarations === undefined && (decl.flags & NodeFlags.Ambient) !== 0) {
-      return;
-    }
+    // Symbol.declarations is always an array. Reading the getter allocates
+    // a singleton on every reference to a singly declared symbol.
+    if (decl === undefined && (symbol.flags & SymbolFlags.Transient) !== 0) return;
     if (c.fastMode && !c.checkUnused && (decl === undefined || decl.kind !== SyntaxKind.BindingElement)) {
       return;
     }
@@ -2128,17 +2126,19 @@ export function getNamedMembers(c: Checker, members: SymbolTable | undefined, co
 
 function getNamedMembersPlain(c: Checker, members: SymbolTable): Symbol[] {
   let rest: Symbol[] | undefined;
+  let count = 0;
   for (const [id, symbol] of members) {
     if (
       isReservedMemberName(id) ||
       ((symbol.flags & SymbolFlags.Value) === 0 && ((symbol.flags & SymbolFlags.Alias) === 0 || !symbolIsValue(c, symbol)))
     )
       continue;
-    if (rest === undefined) rest = [symbol];
-    else rest.push(symbol);
+    if (rest === undefined) rest = new Array<Symbol>(members.size);
+    rest[count++] = symbol;
   }
   if (rest === undefined) return emptySymbols;
-  if (rest.length > 1) sortSymbols(c, rest);
+  if (count !== rest.length) rest.length = count;
+  if (count > 1) sortSymbols(c, rest);
   return rest;
 }
 
@@ -2223,7 +2223,23 @@ function sortPositions(c: Checker, members: Symbol[], positions: number[]): void
     }
 }
 
-/** Sorts symbols by declaration order; members are usually in that order already. */
+// The sort's permutations are local to the call. Borrow the previous
+// buffers if large enough and keep them out of reach during comparisons.
+class SymbolSortBuffers {
+  readonly files: Int32Array;
+  readonly positions: Int32Array;
+  readonly order: Int32Array;
+  readonly scratch: Int32Array;
+  constructor(n: number) {
+    this.files = new Int32Array(n);
+    this.positions = new Int32Array(n);
+    this.order = new Int32Array(n);
+    this.scratch = new Int32Array(n);
+  }
+}
+let sortBuffers: SymbolSortBuffers | undefined;
+
+/** Sorts symbols by declaration order. Members are usually in that order already. */
 function sortSymbols(c: Checker, symbols: Symbol[]): void {
   const len = symbols.length;
   if (len <= 1) return;
@@ -2266,10 +2282,13 @@ function sortSymbols(c: Checker, symbols: Symbol[]): void {
   }
   // Precompute (fileIndex, pos) once per symbol and run a stable typed mergesort over Int32Array
   // indices so O(N log N) comparisons stay unboxed with zero comparator closure / ts_call overhead.
-  const fileIdx = new Int32Array(len);
-  const declPos = new Int32Array(len);
-  const idx = new Int32Array(len);
-  const tmp = new Int32Array(len);
+  let buffers = sortBuffers;
+  sortBuffers = undefined;
+  if (buffers === undefined || buffers.files.length < len) buffers = new SymbolSortBuffers(Math.max(128, len));
+  const fileIdx = buffers.files;
+  const declPos = buffers.positions;
+  const idx = buffers.order;
+  const tmp = buffers.scratch;
   let lastParent: Node | undefined;
   let lastFile = 0;
   for (let i = 0; i < len; i = (i + 1) | 0) {
@@ -2347,8 +2366,21 @@ function sortSymbols(c: Checker, symbols: Symbol[]): void {
     src = dst;
     dst = swap;
   }
-  const copy = symbols.slice();
-  for (let i = 0; i < len; i = (i + 1) | 0) symbols[i] = copy[src[i]! | 0]!;
+  // Apply each cycle of the permutation once, marking visited slots as fixed.
+  for (let i = 0; i < len; i = (i + 1) | 0) {
+    if (src[i] === i) continue;
+    const saved = symbols[i]!;
+    let j = i;
+    for (;;) {
+      const k = src[j]! | 0;
+      src[j] = j;
+      if (k === i) break;
+      symbols[j] = symbols[k]!;
+      j = k;
+    }
+    symbols[j] = saved;
+  }
+  if (buffers.files.length <= 16384) sortBuffers = buffers;
 }
 
 // ---- Entity names

@@ -323,6 +323,7 @@ export function bindSourceFile(file: SourceFile): void {
   binder.bind(file);
   if (binder.expandoAssignments !== undefined) binder.bindDeferredExpandoAssignments(binder.expandoAssignments);
   file.symbolCount = binder.symbolCount;
+  file.checkWeight = binder.checkWeight;
   file.isBound = true;
 }
 
@@ -423,6 +424,9 @@ class Binder extends NodeVisitor {
   /** Whether the walk has reached the file's CommonJS module indicator. */
   seenCommonJSModuleIndicator: boolean;
   symbolCount: number;
+  // Estimated extra work in units of ordinary syntax nodes. Count it in
+  // the existing walk without allocating per-expression metadata.
+  checkWeight = 0;
   notConstEnumOnlyModules: Set<Symbol> | undefined;
   expandoAssignments: ExpandoAssignment[] | undefined;
   /** For the module instance states of the file's module declarations (`getModuleInstanceState`). */
@@ -983,7 +987,17 @@ class Binder extends NodeVisitor {
           this.errorOnFirstToken((node as LabeledStatement).label, Diagnostics.A_label_is_not_allowed_here, noArgs);
         break;
       }
+      case SyntaxKind.NewExpression:
+        this.checkWeight += 12;
+        break;
+      case SyntaxKind.ConstKeyword:
+      case SyntaxKind.ConditionalType:
+      case SyntaxKind.SatisfiesExpression:
+      case SyntaxKind.TypeQuery:
+        this.checkWeight += 120;
+        break;
       case SyntaxKind.ThisType:
+        this.checkWeight += 120;
         this.seenThisKeyword = true;
         break;
       case SyntaxKind.TypeParameter:
@@ -1047,13 +1061,16 @@ class Binder extends NodeVisitor {
         break;
       case SyntaxKind.TypeLiteral:
       case SyntaxKind.MappedType:
+        if (node.kind === SyntaxKind.MappedType) this.checkWeight += 120;
         this.bindAnonymousDeclaration(node, SymbolFlags.TypeLiteral, InternalSymbolName.Type);
         break;
       case SyntaxKind.ObjectLiteralExpression:
+        this.checkWeight += 24;
         this.bindAnonymousDeclaration(node, SymbolFlags.ObjectLiteral, InternalSymbolName.Object);
         break;
       case SyntaxKind.FunctionExpression:
       case SyntaxKind.ArrowFunction:
+        this.checkWeight += 24;
         this.bindFunctionExpression(node);
         break;
       case SyntaxKind.ClassExpression:
@@ -1064,6 +1081,7 @@ class Binder extends NodeVisitor {
         this.bindBlockScopedDeclaration(node, SymbolFlags.Interface, SymbolFlags.InterfaceExcludes);
         break;
       case SyntaxKind.CallExpression:
+        this.checkWeight += 12;
         switch (getAssignmentDeclarationKind(node)) {
           case JSDeclarationKind.ObjectDefinePropertyValue:
             this.bindExpandoPropertyAssignment(node);
@@ -1115,6 +1133,8 @@ class Binder extends NodeVisitor {
         this.bindSourceFileIfExternalModule(node as SourceFile);
         break;
       case SyntaxKind.JsxAttributes:
+        // JSX checks props once per element, much like the arguments of a call.
+        this.checkWeight += 12;
         this.bindAnonymousDeclaration(node, SymbolFlags.ObjectLiteral, InternalSymbolName.JSXAttributes);
         break;
       case SyntaxKind.JsxAttribute:

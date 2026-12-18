@@ -165,7 +165,7 @@ export class ParallelParse {
   scope: (<T>(work: () => T) => T) | undefined = undefined;
   /** Hands finished parse workers to the checker pool for OS-thread reuse instead of exiting them. */
   recycle: ((workers: Worker[]) => void) | undefined = undefined;
-  /** Transitions a recycled shared parse worker back to private isolate mode before checking. */
+  /** Starts private work, detaching shared parse workers and optionally sizing the young generation. */
   endShared: ((youngMb?: number) => void) | undefined = undefined;
 }
 

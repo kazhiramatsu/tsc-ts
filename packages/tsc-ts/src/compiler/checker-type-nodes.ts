@@ -756,14 +756,24 @@ export function getTypeArgumentsFromNode(c: Checker, node: Node): Type[] {
 }
 
 export function getTypesFromTypeNodes(c: Checker, nodes: NodeList): Type[] {
-  const result: Type[] = [];
-  for (let i = 0, n = nodes.length | 0; i < n; i++) result.push(getTypeFromTypeNode(c, nodes.slots[nodes.start + i]!));
+  const n = nodes.length | 0;
+  if (n === 0) return [];
+  const slots = nodes.slots;
+  const start = nodes.start | 0;
+  if (n === 1) return [getTypeFromTypeNode(c, slots[start]!)];
+  if (n === 2) return [getTypeFromTypeNode(c, slots[start]!), getTypeFromTypeNode(c, slots[start + 1]!)];
+  const result = new Array<Type>(n);
+  for (let i = 0; i < n; i++) result[i] = getTypeFromTypeNode(c, slots[start + i]!);
   return result;
 }
 
 export function getTypeFromClassOrInterfaceReference(c: Checker, node: Node, symbol: Symbol): Type {
   const t = getDeclaredTypeOfClassOrInterface(c, getMergedSymbol(c, symbol));
-  const typeParameters = t.localTypeParameters();
+  // A generic target is its own reference, with exactly the parameters
+  // (except this) as arguments. This read-only use needs no slice.
+  const typeParameters = t.outerTypeParameterCount === 0 && t.resolvedTypeArguments !== undefined
+    ? t.resolvedTypeArguments
+    : t.localTypeParameters();
   if (typeParameters.length === 0) return checkNoTypeArguments(c, node, symbol) ? t : c.errorType;
   const numTypeArguments = typeArgumentNodesOf(node).length;
   const minTypeArgumentCount = getMinTypeArgumentCount(c, typeParameters);
@@ -1151,18 +1161,16 @@ function hasVariadicTupleElement(c: Checker, node: TupleTypeNode): boolean {
 /** Type arguments of a deferred reference from its node. */
 export function getTypeArgumentsOfDeferredReference(c: Checker, node: Node, target: InterfaceType): Type[] {
   switch (node.kind) {
-    case SyntaxKind.TypeReference:
-      return target
-        .outerTypeParameters()
-        .concat(
-          fillMissingTypeArguments(
-            c,
-            getTypeArgumentsFromNode(c, node),
-            target.localTypeParameters(),
-            getMinTypeArgumentCount(c, target.localTypeParameters()),
-            (node.flags & NodeFlags.JavaScriptFile) !== 0,
-          ),
-        );
+    case SyntaxKind.TypeReference: {
+      const args = getTypeArgumentsFromNode(c, node);
+      const local = target.outerTypeParameterCount === 0 && target.resolvedTypeArguments !== undefined
+        ? target.resolvedTypeArguments
+        : target.localTypeParameters();
+      const filled = fillMissingTypeArguments(
+        c, args, local, getMinTypeArgumentCount(c, local), (node.flags & NodeFlags.JavaScriptFile) !== 0,
+      );
+      return target.outerTypeParameterCount === 0 ? filled : target.outerTypeParameters().concat(filled);
+    }
     case SyntaxKind.ArrayType:
       return [getTypeFromTypeNode(c, (node as ArrayTypeNode).elementType)];
     case SyntaxKind.TupleType:

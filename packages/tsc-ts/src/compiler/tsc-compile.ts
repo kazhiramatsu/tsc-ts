@@ -3,7 +3,7 @@
  * diagnostics, listed files, the error summary and statistics like tsgo's `EmitFilesAndReportErrors`.
  */
 import type { SourceFile } from './ast.js';
-import { isFastMode } from './fast-mode.js';
+import { fastCheckerCap, isFastMode } from './fast-mode.js';
 import { mark } from './timeline.js';
 import {
   CheckedProgram,
@@ -417,7 +417,7 @@ export function compileInParallel(
       process.env.TSC_TS_CHECKERS === undefined &&
       maxCheckedChars < 200_000
     ) {
-      const cap = Math.max(4, Math.floor(checkedCount / 40));
+      const cap = fastCheckerCap(checkedCount);
       if (cap < warmTarget) warmTarget = cap;
     }
     parallelCheck.prewarm(warmTarget, totalChars);

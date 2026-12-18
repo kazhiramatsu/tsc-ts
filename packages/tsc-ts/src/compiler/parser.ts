@@ -507,11 +507,13 @@ export class Parser extends ScannerErrorReporter {
   readonly scriptKind: ScriptKind;
   readonly languageVariant: LanguageVariant;
   readonly externalModuleIndicatorOptions: ExternalModuleIndicatorOptions;
-  /** Whether `.d.ts` interface/type-literal member bodies are skipped until demand-parsed (`--fast`). */
+  /** Whether pure .d.ts member lists can be discarded before binding (--fast). */
   readonly lazyDtsMembers: boolean;
   skipJSDocAttach = false;
   private lastObjectMembersDeferred: boolean;
-  private lastObjectMembersSawThis: boolean;
+  // Any parse that needs the original nodes for binding or dependency collection
+  // prevents deferring the enclosing lists. Lookahead may conservatively veto a list.
+  private memberEffects = 0;
 
   diagnostics: Diagnostic[];
   jsDiagnostics: Diagnostic[];
@@ -595,9 +597,12 @@ export class Parser extends ScannerErrorReporter {
     this.scriptKind = scriptKind;
     this.languageVariant = getLanguageVariant(scriptKind);
     this.externalModuleIndicatorOptions = externalModuleIndicatorOptions;
+    // Skipped declaration files are never checked for unused identifiers.
+    // Keep @see and @link on the ordinary on-demand path with the other TS
+    // comments, retaining the flags needed for @deprecated and documentation.
+    this.skipJSDocAttach = lazyDtsMembers && isDeclarationFileName(fileName);
     this.lazyDtsMembers = lazyDtsMembers && isDeferredDtsFileName(fileName);
     this.lastObjectMembersDeferred = false;
-    this.lastObjectMembersSawThis = false;
     this.diagnostics = [];
     this.jsDiagnostics = [];
     this.jsDocDiagnostics = [];
@@ -2292,7 +2297,9 @@ export class Parser extends ScannerErrorReporter {
   }
 
   parseInitializer(): Expression | undefined {
-    return this.parseOptional(SyntaxKind.EqualsToken) ? this.parseAssignmentExpressionOrHigher() : undefined;
+    if (!this.parseOptional(SyntaxKind.EqualsToken)) return undefined;
+    this.memberEffects++;
+    return this.parseAssignmentExpressionOrHigher();
   }
 
   /** `parseInitializer` outside yield, await and disallow-in contexts. */
@@ -2770,18 +2777,14 @@ export class Parser extends ScannerErrorReporter {
     const name = this.parseIdentifier(IdentifierUse.Name);
     const typeParameters = this.parseTypeParameters();
     const heritageClauses = this.parseHeritageClauses(true);
-    const members = this.parseObjectTypeMembers(true);
+    const members = this.parseObjectTypeMembers();
     const deferred = this.lastObjectMembersDeferred;
-    const sawThis = this.lastObjectMembersSawThis;
     const result = this.finishWithJSDoc(
       new InterfaceDeclaration(modifiers, name, typeParameters, heritageClauses, members),
       pos,
       jsdoc,
     );
-    if (deferred) {
-      result.flags |= NodeFlags.DeferredMembers;
-      if (sawThis) result.flags |= NodeFlags.ContainsThis;
-    }
+    if (deferred) result.flags |= NodeFlags.DeferredMembers;
     this.checkJSSyntax(result);
     return result;
   }
@@ -3441,6 +3444,7 @@ export class Parser extends ScannerErrorReporter {
   }
 
   parseInferType(): TypeNode {
+    this.memberEffects++;
     const pos = this.nodePos();
     this.parseExpected(SyntaxKind.InferKeyword);
     return this.finishNode(new InferTypeNode(this.parseTypeParameterOfInferType()), pos);
@@ -3588,6 +3592,7 @@ export class Parser extends ScannerErrorReporter {
   }
 
   parseThisTypeNode(): ThisTypeNode {
+    this.memberEffects++;
     const pos = this.nodePos();
     this.nextToken();
     const result = new ThisTypeNode();
@@ -3807,6 +3812,7 @@ export class Parser extends ScannerErrorReporter {
   }
 
   parseImportType(): TypeNode {
+    this.memberEffects++;
     this.sourceFlags |= NodeFlags.PossiblyContainsDynamicImport;
     const pos = this.nodePos();
     const isTypeOf = this.parseOptional(SyntaxKind.TypeOfKeyword);
@@ -4178,6 +4184,7 @@ export class Parser extends ScannerErrorReporter {
   }
 
   parseComputedPropertyName(): Node {
+    this.memberEffects++;
     const pos = this.nodePos();
     this.parseExpected(SyntaxKind.OpenBracketToken);
     // Any expression is parsed, including comma expressions; the grammar checker reports them.
@@ -4254,212 +4261,36 @@ export class Parser extends ScannerErrorReporter {
 
   parseTypeLiteral(): TypeNode {
     const pos = this.nodePos();
-    const members = this.parseObjectTypeMembers(true, true);
+    const members = this.parseObjectTypeMembers();
     const deferred = this.lastObjectMembersDeferred;
     const result = this.finishNode(new TypeLiteralNode(members), pos);
     if (deferred) result.flags |= NodeFlags.DeferredMembers;
     return result;
   }
 
-  parseObjectTypeMembers(allowDefer = false, rejectThisAndInfer = false): NodeList {
+  parseObjectTypeMembers(): NodeList {
     this.lastObjectMembersDeferred = false;
-    this.lastObjectMembersSawThis = false;
-    if (
-      allowDefer &&
-      this.lazyDtsMembers &&
-      (this.contextFlags & NodeFlags.JSDoc) === 0 &&
-      this.token() === SyntaxKind.OpenBraceToken
-    ) {
-      const skipped = this.trySkipObjectTypeMembers(rejectThisAndInfer);
-      if (skipped !== undefined) return skipped;
-    }
-    if (this.parseExpected(SyntaxKind.OpenBraceToken)) {
+    if (!this.parseExpected(SyntaxKind.OpenBraceToken)) return this.createMissingList();
+    if (!this.lazyDtsMembers || (this.contextFlags & NodeFlags.JSDoc) !== 0) {
       const members = this.parseList(ParsingContext.TypeMembers, ListElement.TypeMember);
       this.parseExpected(SyntaxKind.CloseBraceToken);
       return members;
     }
-    return this.createMissingList();
-  }
-
-  /**
-   * Fast balanced-brace scan over a `.d.ts` interface or type-literal body (`{ ... }`), deferring AST
-   * construction until a checker accesses its members (`--fast`). Falls back to eager parsing on tiny
-   * bodies (< 64 chars), template literals, unclosed strings/comments, `import(` (so `file.imports`
-   * stays exact), or (for `TypeLiteral`) `this`/`infer` (which bind into enclosing containers).
-   */
-  private trySkipObjectTypeMembers(rejectThisAndInfer = false): NodeList | undefined {
-    const chars = this.scanner.chars;
-    const len = this.scanner.end | 0;
-    const openEnd = this.scanner.getTokenEnd() | 0;
-    const table = skipMemberCharKind;
-    let i = openEnd;
-    let depth = 1;
-    let hasContent = false;
-    let sawThis = false;
-    while (i < len) {
-      const ch = chars[i]! | 0;
-      if (ch < 128) {
-        const k = table[ch]! | 0;
-        if (k === 9) {
-          hasContent = true;
-          i = (i + 1) | 0;
-          for (; i < len; i = (i + 1) | 0) {
-            const c2 = chars[i]! | 0;
-            if (c2 < 128 && (table[c2]! | 0) < 7) break;
-          }
-          continue;
-        }
-        if (k === 0) {
-          hasContent = true;
-          i = (i + 1) | 0;
-          for (; i < len; i = (i + 1) | 0) {
-            const c2 = chars[i]! | 0;
-            if (c2 >= 128 || (table[c2]! | 0) > 1) break;
-          }
-          continue;
-        }
-        if (k === 1) {
-          i = (i + 1) | 0;
-          for (; i < len; i = (i + 1) | 0) {
-            const c2 = chars[i]! | 0;
-            if (c2 >= 128 || (table[c2]! | 0) !== 1) break;
-          }
-          continue;
-        }
-        if (k === 3 /* } */) {
-          depth = (depth - 1) | 0;
-          if (depth === 0) {
-            if (!hasContent || ((i - openEnd) | 0) < 64) return undefined;
-            this.lastObjectMembersDeferred = true;
-            this.lastObjectMembersSawThis = sawThis;
-            this.scanner.resetTokenState((i + 1) | 0);
-            this.nextToken();
-            return new NodeList(openEnd, i, emptyListNodes);
-          }
-          i = (i + 1) | 0;
-          continue;
-        }
-        if (k === 2 /* { */) {
-          depth = (depth + 1) | 0;
-          hasContent = true;
-          i = (i + 1) | 0;
-          continue;
-        }
-        if (k === 4 /* " or ' */) {
-          hasContent = true;
-          i = (i + 1) | 0;
-          while (i < len) {
-            const c2 = chars[i]! | 0;
-            if (c2 === ch) {
-              i = (i + 1) | 0;
-              break;
-            }
-            if (c2 === 92 /* \ */) {
-              i = (i + 2) | 0;
-              continue;
-            }
-            if (c2 === 10 || c2 === 13 || c2 === 0x2028 || c2 === 0x2029) return undefined;
-            i = (i + 1) | 0;
-          }
-          if (i >= len) return undefined;
-          continue;
-        }
-        if (k === 5 /* ` */) return undefined;
-        if (k === 6 /* / */) {
-          if (((i + 1) | 0) >= len) return undefined;
-          const next = chars[(i + 1) | 0]! | 0;
-          if (next === 47 /* // */) {
-            i = (i + 2) | 0;
-            for (; i < len; i = (i + 1) | 0) {
-              const c2 = chars[i]! | 0;
-              if (c2 === 10 || c2 === 13 || c2 === 0x2028 || c2 === 0x2029) break;
-            }
-          } else if (next === 42 /* /* */) {
-            const closeIdx = this.sourceText.indexOf('*/', (i + 2) | 0) | 0;
-            if (closeIdx < 0 || ((closeIdx + 1) | 0) >= len) return undefined;
-            i = (closeIdx + 2) | 0;
-          } else {
-            return undefined;
-          }
-          continue;
-        }
-        hasContent = true;
-        if (k === 7 /* t */) {
-          if (
-            (rejectThisAndInfer || !sawThis) &&
-            ((i + 3) | 0) < len &&
-            (chars[(i + 1) | 0]! | 0) === 104 /* h */ &&
-            (chars[(i + 2) | 0]! | 0) === 105 /* i */ &&
-            (chars[(i + 3) | 0]! | 0) === 115 /* s */
-          ) {
-            const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
-            const after = ((i + 4) | 0) >= len ? 0 : chars[(i + 4) | 0]! | 0;
-            if (
-              prev < 128 &&
-              (table[prev]! | 0) < 7 &&
-              after < 128 &&
-              (table[after]! | 0) < 7
-            ) {
-              if (rejectThisAndInfer) return undefined;
-              sawThis = true;
-              i = (i + 4) | 0;
-              continue;
-            }
-          }
-          i = (i + 1) | 0;
-          for (; i < len; i = (i + 1) | 0) {
-            const c2 = chars[i]! | 0;
-            if (c2 < 128 && (table[c2]! | 0) < 7) break;
-          }
-          continue;
-        }
-        // k === 8: 'i' -> check 'infer' or 'import('
-        if (
-          rejectThisAndInfer &&
-          ((i + 4) | 0) < len &&
-          (chars[(i + 1) | 0]! | 0) === 110 /* n */ &&
-          (chars[(i + 2) | 0]! | 0) === 102 /* f */ &&
-          (chars[(i + 3) | 0]! | 0) === 101 /* e */ &&
-          (chars[(i + 4) | 0]! | 0) === 114 /* r */
-        ) {
-          const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
-          const after = ((i + 5) | 0) >= len ? 0 : chars[(i + 5) | 0]! | 0;
-          if (prev < 128 && (table[prev]! | 0) < 7 && after < 128 && (table[after]! | 0) < 7) {
-            return undefined;
-          }
-        }
-        if (
-          ((i + 5) | 0) < len &&
-          (chars[(i + 1) | 0]! | 0) === 109 /* m */ &&
-          (chars[(i + 2) | 0]! | 0) === 112 /* p */ &&
-          (chars[(i + 3) | 0]! | 0) === 111 /* o */ &&
-          (chars[(i + 4) | 0]! | 0) === 114 /* r */ &&
-          (chars[(i + 5) | 0]! | 0) === 116 /* t */
-        ) {
-          const prev = i === openEnd ? 0 : chars[(i - 1) | 0]! | 0;
-          const after = ((i + 6) | 0) >= len ? 0 : chars[(i + 6) | 0]! | 0;
-          if (prev < 128 && (table[prev]! | 0) < 7 && after < 128 && (table[after]! | 0) < 7) {
-            let j = (i + 6) | 0;
-            for (; j < len; j = (j + 1) | 0) {
-              const ws = chars[j]! | 0;
-              if (ws !== 32 && ws !== 9 && ws !== 10 && ws !== 13) break;
-            }
-            if (j < len && (chars[j]! | 0) === 40 /* ( */) return undefined;
-            i = (i + 6) | 0;
-            continue;
-          }
-        }
-        i = (i + 1) | 0;
-        for (; i < len; i = (i + 1) | 0) {
-          const c2 = chars[i]! | 0;
-          if (c2 < 128 && (table[c2]! | 0) < 7) break;
-        }
-      } else {
-        if (ch !== 0xa0) hasContent = true;
-        i = (i + 1) | 0;
-      }
-    }
-    return undefined;
+    // skipLibCheck skips semantic checking only. Even unused declarations must report
+    // syntax errors and contribute dependencies. Parse once with the real grammar,
+    // then discard only a well-formed, self-contained list before binding. The
+    // checker reparses that exact range into private nodes on first use.
+    const effects = this.memberEffects;
+    const start = this.childNodes.length;
+    const members = this.parseList(ParsingContext.TypeMembers, ListElement.TypeMember);
+    const end = this.scanner.getTokenStart();
+    this.lastObjectMembersDeferred =
+      this.parseExpected(SyntaxKind.CloseBraceToken) &&
+      this.diagnostics.length === 0 && this.memberEffects === effects &&
+      members.length !== 0 && end - members.pos >= 64;
+    if (!this.lastObjectMembersDeferred) return members;
+    this.childNodes.length = start;
+    return new NodeList(members.pos, end, emptyListNodes);
   }
 
   parseTupleType(): TypeNode {
@@ -7526,6 +7357,7 @@ export class Parser extends ScannerErrorReporter {
       if ((info & JSDocScannerInfo.HasDeprecated) !== 0) node.flags |= NodeFlags.PossiblyContainsDeprecatedTag;
       if (this.skipJSDocAttach || (info & JSDocScannerInfo.HasSeeOrLink) === 0) return;
     }
+    this.memberEffects++;
     this.jsdoc.attachJSDoc(node);
   }
 }
@@ -7629,31 +7461,6 @@ function isDeferredDtsFileName(fileName: string): boolean {
   if (fileName.includes('/@types/node/') || fileName.includes('/undici-types/')) return false;
   return fileName.includes('/node_modules/');
 }
-
-/** 128-entry ASCII dispatch table for `Parser.trySkipObjectTypeMembers`: 0=punct, 1=ws, 2={, 3=}, 4="/', 5=`, 6=/, 7=t, 8=i, 9=ident. */
-const skipMemberCharKind: Uint8Array = (() => {
-  const t = new Uint8Array(128);
-  t[9] = 1;
-  t[10] = 1;
-  t[11] = 1;
-  t[12] = 1;
-  t[13] = 1;
-  t[32] = 1;
-  for (let c = 48; c <= 57; c++) t[c] = 9;
-  for (let c = 65; c <= 90; c++) t[c] = 9;
-  for (let c = 97; c <= 122; c++) t[c] = 9;
-  t[95] = 9;
-  t[36] = 9;
-  t[123] = 2;
-  t[125] = 3;
-  t[34] = 4;
-  t[39] = 4;
-  t[96] = 5;
-  t[47] = 6;
-  t[116] = 7;
-  t[105] = 8;
-  return t;
-})();
 
 /** Parses the deferred `{ ... }` members of a `.d.ts` `InterfaceDeclaration` on demand from its exact text slice. */
 export function parseDeferredObjectTypeMembers(file: SourceFile, decl: Node): readonly Node[] {

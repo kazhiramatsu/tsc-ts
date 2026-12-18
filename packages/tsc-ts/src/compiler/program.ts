@@ -548,7 +548,8 @@ export class Program {
    */
   resolvedModulesOf(file: SourceFile): ResolvedModule[] {
     const modules: ResolvedModule[] = [];
-    this.processed.resolvedModules.get(file.path)?.forEach((module) => modules.push(module));
+    const resolved = this.processed.resolvedModules.get(file.path);
+    if (resolved !== undefined) for (const entry of resolved.values()) modules.push(entry);
     return modules;
   }
 

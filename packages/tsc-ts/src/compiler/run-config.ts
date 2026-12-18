@@ -14,6 +14,7 @@
  * statistics table (`reportRunConfig`).
  */
 import { availableCpus } from './cgroup.js';
+import { isFastMode } from './fast-mode.js';
 import {
   shapeChanged,
   type RecordChoice,
@@ -533,6 +534,11 @@ function percent(fraction: number): number {
  */
 export function defaultParseThreads(checkers: number): number {
   const cpus = availableCpus();
+  // On smaller Apple silicon machines a parser can use the dispatcher's
+  // idle time between batches. Large machines still reserve a CPU for it.
+  if (isFastMode() && process.platform === 'darwin' && process.arch === 'arm64' && cpus >= 8 && cpus <= 10) {
+    return cpus;
+  }
   return Math.max(1, Math.min(cpus - 1, Math.max(checkers, Math.min(cpus, maxAutoCheckers))));
 }
 

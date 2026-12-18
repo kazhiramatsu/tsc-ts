@@ -84,11 +84,16 @@ export function checkResolvedBlockScopedVariable(c: Checker, resolved: Symbol, e
 /** Reports a class property read in an initializer before it's initialized. */
 export function checkPropertyNotUsedBeforeDeclaration(c: Checker, prop: Symbol, node: Node, right: Node): void {
   const valueDeclaration = prop.valueDeclaration;
-  if (valueDeclaration === undefined || getSourceFileOfNode(node).isDeclarationFile) return;
+  if (valueDeclaration === undefined) return;
+  // A reference outside an initializer can only produce the class diagnostic.
+  // Avoid walking to the file and extracting the text for other properties.
+  const initializer = isInPropertyInitializerOrClassStaticBlock(node, false);
+  if (!initializer && valueDeclaration.kind !== SyntaxKind.ClassDeclaration) return;
+  if (getSourceFileOfNode(node).isDeclarationFile) return;
   const declarationName = getText(right);
   let diagnostic: Diagnostic | undefined = undefined;
   if (
-    isInPropertyInitializerOrClassStaticBlock(node, false) &&
+    initializer &&
     !isOptionalPropertyDeclaration(valueDeclaration) &&
     !(isAccessExpression(node) && isAccessExpression(getExpression(node)!)) &&
     !isBlockScopedNameDeclaredBeforeUse(c, valueDeclaration, right) &&
@@ -155,6 +160,13 @@ export function getEmitStandardClassFields(c: Checker): boolean {
 
 /** Whether a use of a block-scoped declaration is legal: after it, or deferred until it's initialized. */
 export function isBlockScopedNameDeclaredBeforeUse(c: Checker, declaration: Node, usage: Node): boolean {
+  // A later source position cannot be in an earlier variable's initializer.
+  // For-in and for-of also check the expression *after* the declaration.
+  if (
+    declaration.kind === SyntaxKind.VariableDeclaration &&
+    declaration.pos >= 0 && declaration.end < usage.pos &&
+    declaration.parent?.parent?.kind === SyntaxKind.VariableStatement
+  ) return true;
   if (getSourceFileOfNode(declaration) !== getSourceFileOfNode(usage)) return true;
   const declContainer = getEnclosingBlockScopeContainer(declaration);
   // Uses in type contexts are deferred.

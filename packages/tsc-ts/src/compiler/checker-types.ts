@@ -437,15 +437,6 @@ function sameAliasParts(a: TypeAlias | undefined, b: TypeAlias | undefined): boo
  * lists and values of the entries are kept in arrays by number. Aliases, tags and the chains of
  * entries that share a hash get arrays once an entry needs them.
  */
-/** Int32 hash matching `typeListHash([a, b], undefined, 0) | 0` without array or float ops. */
-export function typeListHash2(id0: number, id1: number): number {
-  let h = Math.imul(0x811c9dc5 ^ (id0 | 0), 0x01000193);
-  h = Math.imul(h ^ (id1 | 0), 0x01000193);
-  h ^= h >>> 16;
-  h = Math.imul(h, 0x7feb352d);
-  return (h ^ (h >>> 15) ^ 2) | 0;
-}
-
 export class TypeListCache<V> {
   // Fast path for single-type-argument lookups with no alias or tag (the 80% common case).
   private firstOneArg: Type | undefined;
@@ -541,7 +532,7 @@ export class TypeListCache<V> {
   }
 
   /** Fast insert for a 2-type-argument entry with no alias and tag 0. */
-  set2(a: Type, b: Type, _hash: number, _types: readonly Type[], value: V): void {
+  set2(a: Type, b: Type, value: V): void {
     if (this.firstTwoA === undefined || (this.firstTwoA === a && this.firstTwoB === b)) {
       this.firstTwoA = a;
       this.firstTwoB = b;
@@ -726,7 +717,7 @@ export class TypeListCache<V> {
       return;
     }
     if (len === 2 && alias === undefined && wantTag === 0) {
-      this.set2(types[0]!, types[1]!, hash, types, value);
+      this.set2(types[0]!, types[1]!, value);
       return;
     }
     this.setTable(hash | 0, types, alias, wantTag, value);
@@ -863,180 +854,6 @@ export class TypeListCache<V> {
 }
 
 /**
- * One list for each sequence of types that a checker keeps (`Checker.typeLists`): references and
- * instantiation caches hold the same type arguments in many places, mostly lists of one or two types,
- * and share one list for them. A list must not change once it is in the table.
- */
-export class TypeListTable {
-  // Fast O(1) 2-level dense paged table indexed by Type.id (512 entries/page = 4KiB) for single-type lists.
-  private readonly oneArgPages: ((Type[] | undefined)[] | undefined)[] = [];
-  private oneArgOverflow: Map<Type, Type[]> | undefined = undefined;
-  // Open-addressed Int32Array hash table: pairs of (hash, index + 1) per slot (0 = empty).
-  private slots = new Int32Array(256);
-  private mask = 127;
-  private growAt = 64;
-  private readonly lists: Type[][] = [];
-
-  /** Fast intern for a 1-element list without computing a hash. */
-  intern1(arg: Type, types: Type[], borrowed = false): Type[] {
-    const id = arg.id | 0;
-    if ((id >>> 0) < 1048576) {
-      const pageIdx = id >>> 9;
-      const slot = id & 511;
-      const pages = this.oneArgPages;
-      let page = pages[pageIdx];
-      if (page !== undefined) {
-        const existing = page[slot];
-        if (existing !== undefined) return existing;
-      } else {
-        while (pages.length <= pageIdx) pages.push(undefined);
-        page = new Array<Type[] | undefined>(512);
-        pages[pageIdx] = page;
-      }
-      const owned = borrowed ? [arg] : types;
-      page[slot] = owned;
-      return owned;
-    }
-    let map = this.oneArgOverflow;
-    if (map !== undefined) {
-      const existing = map.get(arg);
-      if (existing !== undefined) return existing;
-    } else {
-      this.oneArgOverflow = map = new Map<Type, Type[]>();
-    }
-    const owned = borrowed ? [arg] : types;
-    map.set(arg, owned);
-    return owned;
-  }
-
-  /** Fast intern for a 2-element list without scratch array allocation on hits. */
-  intern2(hash: number, t0: Type, t1: Type): Type[] {
-    const h = hash | 0;
-    const slots = this.slots;
-    const mask = this.mask;
-    const i = (h ^ (h >>> 15)) & mask;
-    const p = i << 1;
-    const e1 = slots[p + 1]! | 0;
-    if (e1 !== 0 && (slots[p]! | 0) === h) {
-      const existing = this.lists[(e1 - 1) | 0]!;
-      if (existing.length === 2 && existing[0] === t0 && existing[1] === t1) return existing;
-    }
-    return this.intern2Slow(h, t0, t1);
-  }
-
-  private intern2Slow(h: number, t0: Type, t1: Type): Type[] {
-    const slots = this.slots;
-    const mask = this.mask;
-    const lists = this.lists;
-    let i = (h ^ (h >>> 15)) & mask;
-    for (;;) {
-      const p = i << 1;
-      const e1 = slots[p + 1]! | 0;
-      if (e1 === 0) break;
-      if ((slots[p]! | 0) === h) {
-        const existing = lists[(e1 - 1) | 0]!;
-        if (existing.length === 2 && existing[0] === t0 && existing[1] === t1) return existing;
-      }
-      i = (i + 1) & mask;
-    }
-    const owned: Type[] = [t0, t1];
-    const entry = lists.length;
-    lists.push(owned);
-    const p = i << 1;
-    slots[p] = h;
-    slots[p + 1] = (entry + 1) | 0;
-    if (lists.length > this.growAt) this.grow();
-    return owned;
-  }
-
-  /** A borrowed list is scratch space the caller will clear, even when it is empty. */
-  intern(hash: number, types: Type[], borrowed = false): Type[] {
-    const len = types.length;
-    if (len === 0) return borrowed ? emptyTypes : types;
-    if (len === 1) return this.intern1(types[0]!, types, borrowed);
-    const h = hash | 0;
-    const slots = this.slots;
-    const mask = this.mask;
-    const i = (h ^ (h >>> 15)) & mask;
-    const p = i << 1;
-    const e1 = slots[p + 1]! | 0;
-    if (e1 !== 0 && (slots[p]! | 0) === h) {
-      const existing = this.lists[(e1 - 1) | 0]!;
-      if (
-        existing === types ||
-        (len === 2 && existing.length === 2 && existing[0] === types[0] && existing[1] === types[1]) ||
-        (len === 3 &&
-          existing.length === 3 &&
-          existing[0] === types[0] &&
-          existing[1] === types[1] &&
-          existing[2] === types[2])
-      )
-        return existing;
-    }
-    return this.internSlow(h, types, borrowed);
-  }
-
-  private internSlow(h: number, types: Type[], borrowed: boolean): Type[] {
-    const len = types.length;
-    const slots = this.slots;
-    const mask = this.mask;
-    const lists = this.lists;
-    const t0 = len === 2 ? types[0] : undefined;
-    const t1 = len === 2 ? types[1] : undefined;
-    let i = (h ^ (h >>> 15)) & mask;
-    for (;;) {
-      const p = i << 1;
-      const e1 = slots[p + 1]! | 0;
-      if (e1 === 0) break;
-      if ((slots[p]! | 0) === h) {
-        const existing = lists[(e1 - 1) | 0]!;
-        if (
-          existing === types ||
-          (len === 2
-            ? existing.length === 2 && existing[0] === t0 && existing[1] === t1
-            : sameTypeListParts(existing, types))
-        )
-          return existing;
-      }
-      i = (i + 1) & mask;
-    }
-    const owned = !borrowed
-      ? types
-      : len === 2
-        ? [types[0]!, types[1]!]
-        : types.slice();
-    const entry = lists.length;
-    lists.push(owned);
-    const p = i << 1;
-    slots[p] = h;
-    slots[p + 1] = (entry + 1) | 0;
-    if (lists.length > this.growAt) this.grow();
-    return owned;
-  }
-
-  private grow(): void {
-    const oldSlots = this.slots;
-    const oldLen = oldSlots.length;
-    const newCap = oldLen;
-    const slots = new Int32Array(newCap << 1);
-    const mask = (newCap - 1) | 0;
-    for (let j = 0; j < oldLen; j = (j + 2) | 0) {
-      const e1 = oldSlots[j + 1]! | 0;
-      if (e1 === 0) continue;
-      const h = oldSlots[j]! | 0;
-      let i = (h ^ (h >>> 15)) & mask;
-      while ((slots[(i << 1) + 1]! | 0) !== 0) i = (i + 1) & mask;
-      const p = i << 1;
-      slots[p] = h;
-      slots[p + 1] = e1;
-    }
-    this.slots = slots;
-    this.mask = mask;
-    this.growAt = newCap >> 1;
-  }
-}
-
-/**
  * The references to a generic class, interface or tuple type, by the hash of their type arguments
  * (`createTypeReference`). A single-entry cache keeps the reference inline; larger caches use an
  * open-addressed Int32Array hash table over dense `refs`.
@@ -1105,7 +922,7 @@ export class ReferenceCache {
     }
   }
 
-  add2(_hash: number, a: Type, b: Type, reference: TypeReference): void {
+  add2(a: Type, b: Type, reference: TypeReference): void {
     if (this.firstTwoA === undefined) {
       this.firstTwoA = a;
       this.firstTwoB = b;
@@ -1215,7 +1032,7 @@ export class ReferenceCache {
       return;
     }
     if (args.length === 2) {
-      this.add2(hash, args[0]!, args[1]!, reference);
+      this.add2(args[0]!, args[1]!, reference);
       return;
     }
     this.addTable(hash | 0, reference);
@@ -1814,12 +1631,24 @@ export class NamedMemberOrder {
   }
 }
 
+/** The positions of inherited properties in the merged, sorted list (-1 for hidden entries). */
+export class InheritedMemberOrder {
+  constructor(
+    readonly container: Symbol | undefined,
+    readonly names: MemberNames,
+    readonly base: Symbol[],
+    readonly inheritedPositions: Int32Array,
+  ) {}
+}
+
 /**
  * What the pending instantiations of a declared members table share whatever their mapper: the members in
  * table order, which of them are named (the others are skipped), and the members whose resolved type keeps
  * them under any instantiation (`keepsSymbolTypeUnderInstantiation`), found so far.
  */
 export class DeclaredMemberPlan {
+  /** One recent single-base layout. No instantiated values are reused. */
+  inheritedOrder: InheritedMemberOrder | undefined = undefined;
   readonly table: SymbolTable;
   /**
    * Whether instantiations build the table eagerly: tsgo's table wouldn't be keyed by symbol names, or an
@@ -2484,8 +2313,13 @@ export function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type
     }
     if (mk === TypeMapperKind.IndexedArray) {
       const im = mapper as IndexedArrayTypeMapper;
-      const index = im.index;
-      if (index !== undefined && im.indexedLength === im.sources.length) {
+      const n = im.sources.length;
+      if (im.indexedLength === n && n !== 0) {
+        const index = im.index;
+        if (index === undefined) {
+          const idx = k.id - im.sources[0]!.id;
+          return (idx >>> 0) < n && im.sources[idx] === k ? im.targets[idx]! : k;
+        }
         const idx = index.get(k);
         return idx !== undefined ? im.targets[idx]! : k;
       }
@@ -3034,7 +2868,7 @@ const indexedTypeMapperThreshold = 16;
 export class IndexedArrayTypeMapper extends ArrayTypeMapper {
   /** The index of each source's first occurrence. */
   index: Map<Type, number> | undefined = undefined;
-  /** The number of sources `index` was built from. */
+  /** A matching non-zero length with no map means source IDs are consecutive. */
   indexedLength = 0;
 
   constructor(sources: Type[], targets: Type[]) {
@@ -3045,11 +2879,25 @@ export class IndexedArrayTypeMapper extends ArrayTypeMapper {
   map(type: Type): Type {
     const sources = this.sources;
     let index = this.index;
-    if (index === undefined || this.indexedLength !== sources.length) {
-      index = new Map<Type, number>();
-      for (let i = 0; i < sources.length; i++) if (!index.has(sources[i]!)) index.set(sources[i]!, i);
+    const n = sources.length;
+    if (n === 0) return type;
+    if (this.indexedLength !== n) {
+      // Fresh signature parameters and tuple slots are typically allocated in
+      // order. Validate once, keeping the first-occurrence map for other lists.
+      const first = sources[0]!.id;
+      let j = 1;
+      while (j < n && sources[j]!.id === first + j) j++;
+      index = undefined;
+      if (j !== n) {
+        index = new Map<Type, number>();
+        for (let i = 0; i < n; i++) if (!index.has(sources[i]!)) index.set(sources[i]!, i);
+      }
       this.index = index;
-      this.indexedLength = sources.length;
+      this.indexedLength = n;
+    }
+    if (index === undefined) {
+      const idx = type.id - sources[0]!.id;
+      return (idx >>> 0) < n && sources[idx] === type ? this.targets[idx]! : type;
     }
     const i = index.get(type);
     return i !== undefined ? this.targets[i]! : type;

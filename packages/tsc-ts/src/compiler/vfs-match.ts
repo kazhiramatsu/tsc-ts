@@ -62,7 +62,12 @@ const hostPrefetch: ((directories: string[], maxDepth?: number, skipDirs?: strin
 /** A directory the host refuses to read ahead (a name it cannot pass on) is read by the walk, which answers for it. */
 function prefetchDirectories(directories: string[], maxDepth?: number, skipDirs?: string[]): void {
   try {
-    hostPrefetch!(directories, maxDepth, skipDirs);
+    // The host consults skipDirs when discovering children. Paths passed as roots have
+    // already passed the directory matcher, even for "out.dir/**/*" which excludes their
+    // contents. Leave those roots to the normal walk without prefetching their descendants.
+    const roots =
+      skipDirs === undefined ? directories : directories.filter((d) => !skipDirs.includes(d));
+    if (roots.length > 0) hostPrefetch!(roots, maxDepth, skipDirs);
   } catch {
     // Read by the walk.
   }
@@ -74,18 +79,19 @@ function prefetchSkipDirs(absolutePath: string, excludes: readonly string[]): st
   const skips: string[] = [];
   for (let i = 0; i < excludes.length; i++) {
     let raw = normalizePath(excludes[i]!);
+    const subtree = raw.endsWith('/**') || raw.endsWith('/*');
     while (raw.endsWith('/**') || raw.endsWith('/*')) raw = raw.slice(0, raw.lastIndexOf('/'));
     while (raw.length > 1 && raw.endsWith('/')) raw = raw.slice(0, -1);
     if (raw.length === 0) continue;
     if (!hasWildcard(raw)) {
       const lastSlash = raw.lastIndexOf('/');
       const tail = lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw;
-      if (tail.indexOf('.') < 0) skips.push(combinePaths(absolutePath, raw));
+      if (subtree || tail.indexOf('.') < 0) skips.push(combinePaths(absolutePath, raw));
     } else {
       const lastSlash = raw.lastIndexOf('/');
       if (lastSlash >= 0) {
         const tail = raw.slice(lastSlash + 1);
-        if (tail.length > 0 && !hasWildcard(tail) && tail.indexOf('.') < 0) skips.push(tail);
+        if (tail.length > 0 && !hasWildcard(tail) && (subtree || tail.indexOf('.') < 0)) skips.push(tail);
       }
     }
   }

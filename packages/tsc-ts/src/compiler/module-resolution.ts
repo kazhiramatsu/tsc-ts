@@ -16,6 +16,7 @@ import {
   type DiagnosticMessage,
   type MessageWithArgs,
 } from './diagnostics.js';
+import { isFastMode } from './fast-mode.js';
 import {
   ModuleKind,
   ModuleResolutionHost,
@@ -288,6 +289,9 @@ const threadTypeReferenceCaches = new Map<Resolver, Map<string, ResolvedTypeRefe
 const NO_STRINGS: readonly string[] = [];
 
 export class Resolver {
+  // Like the package.json cache this is scoped to one resolver. Keep distinct
+  // directory spellings (including symlinks) and discard it before publication.
+  peerVersions: Map<string, string> | undefined = isFastMode() ? new Map() : undefined;
   readonly packageJsonInfoCache: PackageJsonInfoCache;
   private readonly moduleCache = new Map<string, ResolvedModule>();
   private readonly typeReferenceCache = new Map<string, ResolvedTypeReferenceDirective>();
@@ -331,6 +335,7 @@ export class Resolver {
   prepareForSharing(): void {
     if (this.shared) return;
     this.getPathPatterns();
+    this.peerVersions = undefined;
     this.packageJsonInfoCache.prepareForSharing();
     this.shared = true;
   }
@@ -2054,6 +2059,10 @@ class ResolutionState {
     if (field === undefined || !this.validatePackageJsonField('peerDependencies', field, 'object')) return '';
     const peers = field.value;
     if (peers === undefined || peers.size === 0) return '';
+    // A trace must still visit each peer and explain its resolution.
+    const cache = this.traces === undefined ? this.resolver.peerVersions : undefined;
+    const cached = cache?.get(packageInfo.packageDirectory);
+    if (cached !== undefined) return cached;
     if (this.traces !== undefined) this.trace(Diagnostics.X_package_json_has_a_peerDependencies_field);
     const packageDirectory = this.realPath(packageInfo.packageDirectory);
     const index = packageDirectory.lastIndexOf('/node_modules');
@@ -2072,6 +2081,7 @@ class ResolutionState {
         this.trace(Diagnostics.Failed_to_find_peerDependency_0, name);
       }
     }
+    if (cache !== undefined) cache.set(packageInfo.packageDirectory, result);
     return result;
   }
 

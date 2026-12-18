@@ -19,6 +19,7 @@ import {
   type IntersectionType,
   type MappedType,
   DeclaredMemberPlan,
+  InheritedMemberOrder,
   MemberNames,
   NamedMemberOrder,
   ObjectFlags,
@@ -896,7 +897,15 @@ export class PendingInstantiatedMembers extends PendingMembers {
         return;
       }
     }
-    const members = this.ownTable(this.ownerOf(t));
+    const owner = this.ownerOf(t);
+    if (c.fastMode && (this.baseAndFlags >>> 8) === 1 && (this.baseAndFlags & PendingFlags.Resolving) === 0) {
+      const plan = owner?.declaredMemberPlan;
+      if (plan !== undefined && plan.members === this.sourceMembers && owner!.declaredMembers === plan.table) {
+        this.materializeWithBase(t, owner!, plan);
+        return;
+      }
+    }
+    const members = this.ownTable(owner);
     this.firstInstantiated = undefined;
     this.secondInstantiated = undefined;
     this.posPair = 0;
@@ -914,6 +923,72 @@ export class PendingInstantiatedMembers extends PendingMembers {
     for (let i = 0; i < baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
     t.membersValue = members;
     t.propertiesValue = ownProperties ?? getNamedMembers(c, members, t.symbol);
+  }
+
+  /**
+   * A class instantiated with different arguments often changes symbol types but keeps the
+   * same declarations. Reuse its order only when the base has the same names, declarations
+   * and value declarations (the inputs to sorting). Always instantiate the own symbols in
+   * table order before resolving the base, including when a layout turns out to be stale.
+   */
+  private materializeWithBase(t: StructuredType, owner: InterfaceType, plan: DeclaredMemberPlan): void {
+    const known = plan.inheritedOrder;
+    let base: Symbol[];
+    let members: SymbolTable;
+    if (known !== undefined && known.container === t.symbol) {
+      const names = known.names;
+      const order = names.tableOrder;
+      const values = new Array<Symbol>(order.length);
+      let at = 0;
+      const src = plan.members;
+      for (let i = 0; i < src.length; i++) {
+        if (this.state(i) !== MemberState.Skipped) values[order[at++]!] = this.memberAt(i, src[i]!);
+      }
+      base = this.inheritedProperties(0);
+      const before = known.base;
+      if (base.length === before.length) {
+        let i = 0;
+        for (; i < base.length; i++) {
+          const a = base[i]!;
+          const b = before[i]!;
+          if (a !== b && (a.name !== b.name || a.declaration !== b.declaration ||
+              a.valueDeclaration !== b.valueDeclaration || a.flags !== b.flags)) break;
+          const pos = known.inheritedPositions[i]!;
+          if (pos >= 0) values[pos] = a;
+        }
+        if (i === base.length) {
+          t.propertiesValue = values;
+          t.membersValue = undefined;
+          t.pendingMembers = new PropertyMembers(values, names);
+          return;
+        }
+      }
+      // Restore the own table from the very same symbols on a mismatch.
+      members = new Map<string, Symbol>();
+      for (let i = 0; i < at; i++) {
+        const v = values[order[i]!]!;
+        members.set(v.name, v);
+      }
+    } else {
+      members = this.ownTable(owner);
+      base = this.inheritedProperties(0);
+    }
+    const ownCount = members.size;
+    addInheritedMembers(members, base);
+    t.membersValue = members;
+    const properties = getNamedMembers(this.c, members, t.symbol);
+    t.propertiesValue = properties;
+    if (known !== undefined || properties.length < 4 || properties.length !== members.size) return;
+    for (const p of properties) {
+      if ((p.flags & SymbolFlags.Value) === 0 || (p.flags & SymbolFlags.Alias) !== 0 || members.get(p.name) !== p) return;
+    }
+    const names = memberNamesOf(properties, members);
+    const inherited = new Int32Array(base.length).fill(-1);
+    let at = ownCount;
+    for (let i = 0; i < base.length; i++) {
+      if (at < properties.length && properties[names.tableOrder[at]!] === base[i]) inherited[i] = names.tableOrder[at++]!;
+    }
+    if (at === properties.length) plan.inheritedOrder = new InheritedMemberOrder(t.symbol, names, base, inherited);
   }
 
   /**
@@ -3867,6 +3942,9 @@ export function getTypeWithThisArgument(
     const receiver = thisArgument ?? target.thisType!;
     if (count === 0) return createTypeReference1(c, target, receiver);
     if (count === 1) return createTypeReference2(c, target, typeArguments[0]!, receiver);
+    if (count === 2) return createTypeReference(c, target, [typeArguments[0]!, typeArguments[1]!, receiver]);
+    if (count === 3)
+      return createTypeReference(c, target, [typeArguments[0]!, typeArguments[1]!, typeArguments[2]!, receiver]);
     const withThis = new Array<Type>(count + 1);
     for (let i = 0; i < count; i++) withThis[i] = typeArguments[i]!;
     withThis[count] = receiver;

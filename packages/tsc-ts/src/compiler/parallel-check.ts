@@ -38,7 +38,7 @@
  * thread revives the diagnostics it receives against its own files.
  */
 import { lazyLibrariesAllowed } from './lazy-libraries.js';
-import { isFastMode } from './fast-mode.js';
+import { fastCheckerCap, isFastMode } from './fast-mode.js';
 import {
   boardWords,
   helpWithStatements,
@@ -74,8 +74,12 @@ import { useLazyJSDocTable } from './parser.js';
 import type { CheckedProgram } from './program-checker.js';
 import { type Program, sortAndDeduplicateDiagnostics } from './program.js';
 import type { SourceFile } from './ast.js';
-import { lastSymbolIdValue } from './symbol.js';
-import { shareMergedGlobals } from './checker-symbols.js';
+import { SyntaxKind } from './syntax-kind.js';
+import { isDeclarationStatementKind } from './binder-utilities.js';
+import { maxSharedVarianceId, varianceWords } from './shared-variances.js';
+import { disposeChecker } from './checker.js';
+import { InternalSymbolName, lastSymbolIdValue } from './symbol.js';
+import { getExportsOfModule, shareMergedGlobals } from './checker-symbols.js';
 import { checkUnusedIdentifiers } from './checker-unused.js';
 import { availableCpus, cgroupMemoryLimit } from './cgroup.js';
 import { readFileSync } from 'node:fs';
@@ -297,6 +301,7 @@ export class CheckerResult {
     /** In `--fast` mode: file indices this helper found diagnostics in, and those raw diagnostics. */
     readonly helpedDiagFiles: number[] = [],
     readonly helpedDiagnostics: Diagnostic[][] = [],
+    readonly starConflictFiles: string[] | undefined = undefined,
   ) {}
 }
 
@@ -343,6 +348,7 @@ export type PackedResult = {
   readonly reportingUnits: Int32Array;
   readonly counts: number[];
   readonly limitHits: number;
+  readonly starConflictFiles: string[] | undefined;
   readonly helped: number[];
   readonly helpedReporting: number[];
   readonly helpedDiagFiles: Int32Array;
@@ -453,6 +459,7 @@ export function packResult(result: CheckerResult, program: Program): PackedResul
     reportingUnits: Int32Array.from(result.reportingUnits),
     counts: result.counts,
     limitHits: result.limitHits,
+    starConflictFiles: result.starConflictFiles,
     helped: result.helped,
     helpedReporting: result.helpedReporting,
     helpedDiagFiles: Int32Array.from(result.helpedDiagFiles),
@@ -594,6 +601,7 @@ export function unpackResult(
     packed.helpedReporting,
     Array.from(packed.helpedDiagFiles),
     helpedDiagnostics,
+    packed.starConflictFiles,
   );
 }
 
@@ -904,23 +912,9 @@ function checkStructure(checked: CheckedProgram, order: number[] = checkedFiles(
     const own = libraries[i]!;
     for (const k of edges[i]!) if (isLibrary(k) && own.indexOf(k) < 0) own.push(k);
   }
-  if (isFastMode()) {
-    // Propagate 1 hop of checked-file wrapper imports (e.g. Playwright's mcpBundle.ts -> zod)
-    // so work stealing accounts for indirect library cold-start cost without over-inflating distant files.
-    const direct: number[][] = [];
-    for (let i = 0; i < files.length; i++) direct.push(libraries[i]!.slice());
-    for (const i of order) {
-      const own = libraries[i]!;
-      for (const k of edges[i]!) {
-        if (!checkedFile[k]!) continue;
-        const libs = direct[k]!;
-        for (let j = 0; j < libs.length; j++) {
-          const lib = libs[j]!;
-          if (own.indexOf(lib) < 0) own.push(lib);
-        }
-      }
-    }
-  }
+  // The fixed-range plan depends on these exact edges. Adding the imports
+  // of checked wrappers only in fast mode can change which file reaches a
+  // depth limit, even when the checker count is pinned.
   return new CheckStructure(order, libraries, edges);
 }
 
@@ -1094,9 +1088,20 @@ export const helpedSchedule = -4;
  * The `heavy` header word of the `--fast` locality schedule (ported from `tsc-rs` `shard.rs`):
  * each checker takes its own lane from the front (heavy & high-taker-cost files first, light
  * files in program order) and when empty steals one file at a time from the back of the fullest
- * admitted lane, with at most 1 thief per victim lane and sticky-victim stay at 8..15 checkers.
+ * admitted lane. For 4 to 15 checkers only one helper at a time assists each active owner.
+ * After a limit, keep each affected checker's prefix fixed. A checker that already hit a
+ * limit may never assist another. The schedule lock also protects transfers and recovery.
  */
 export const fastLocalitySchedule = -5;
+
+/**
+ * Like helpedSchedule, word zero is 0 before any transfers and 2 after
+ * protecting the prefixes of the checkers that hit limits. State 1 means
+ * a limit requires recovery. The automatic plan can distinguish a transfer
+ * between unrelated lanes until then. Keep this distinct from 0 so that a
+ * limit reported only at the end of a round still forces a fixed retry.
+ */
+const localityTransferred = 3;
 
 /**
  * Whether a check that may take files in any order (`dynamicCheck`) starts on the fixed ranges with help
@@ -1362,7 +1367,7 @@ const fastLocalityCursors = new Map<number, FastLocalityCursor>();
 /**
  * The next position for checker `index` under `fastLocalitySchedule` (ported from `tsc-rs`
  * `shard.rs::ShardFileQueue::next_fixture`): takes from the front of its own lane, and once empty
- * steals one file at a time from the back of the fullest admitted lane. Between 8 and 15 checkers,
+ * steals one file at a time from the back of the fullest admitted lane. Between 4 and 15 checkers,
  * at most one thief takes from a given victim lane at a time and stays with that lane until empty.
  */
 function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: SchedulePlan | undefined): number {
@@ -1380,6 +1385,42 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
   const count = Atomics.load(schedule, 3);
   const positions = Atomics.load(schedule, 4);
   const ownerBase = plan !== undefined ? plan.layout.resolved : -1;
+  // Once a checker has hit a limit, its history can affect later instantiations.
+  // Keep that checker on its own prefix. A helper that hits a limit retries the
+  // program on the fixed ranges, even if it was checking a different file.
+  const roundState = Atomics.load(schedule, 0);
+  const locked = roundState === 2;
+  const minIdle = plan === undefined ? 0 : schedule[plan.layout.lengths]!;
+  if (minIdle > 0) {
+    // Pinned ranges preserve the ordinary checker's history after any
+    // limit. Before the first transfer, let a few short ranges finish on
+    // large pools. A single early transfer followed by a limit would make
+    // every checker restart, even those that never exchanged files.
+    let idle = 1;
+    if (roundState === 0 && minIdle > 1) {
+      idle = 0;
+      for (let v = 0; v < count && idle < minIdle; v++) {
+        const at = scheduleHeader + 2 * v;
+        if (Atomics.load(schedule, at) >= Atomics.load(schedule, at + 1)) idle++;
+      }
+    }
+    if (locked || idle < minIdle) {
+      Atomics.store(schedule, 1, 0);
+      return -1;
+    }
+  }
+  const laneStates = ownerBase + count;
+  let firstFinisher = false;
+  let limits = 0;
+  if (locked && ownerBase >= 0) {
+    let exhausted = 0;
+    for (let v = 0; v < count; v++) {
+      const at = scheduleHeader + 2 * v;
+      if (Atomics.load(schedule, at) >= Atomics.load(schedule, at + 1)) exhausted++;
+      if (Atomics.load(schedule, laneStates + v) === 2) limits++;
+    }
+    firstFinisher = exhausted < 2;
+  }
   const retireFlags = retirementAt(schedule) + 1;
   const takerLimit = count >= 4 && count < 16 ? 1 : 0;
   const stays = count >= 4 && count < 16;
@@ -1401,7 +1442,24 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
       cursor!.lane = -1;
     }
   };
+  // With an isolated limit, wait for the tail. Moving the next file to
+  // hit a limit would force a second pass. Once multiple lanes have hit
+  // limits the first idle checker can already help one of those lanes.
+  if (locked && (ownerBase < 0 || (firstFinisher && limits < 2) || Atomics.load(schedule, laneStates + index) === 2)) {
+    // This checker may already own a tail it took before the first hit.
+    leave();
+    Atomics.store(schedule, 1, 0);
+    return -1;
+  }
   const admits = (v: number): boolean => {
+    if (locked) {
+      // Leave an isolated limit's whole range alone. During a cluster of
+      // limits take only from affected lanes, to avoid moving the next
+      // affected file. Once a third of the lanes have hit limits, allow
+      // help with the light suffixes of the other lanes too.
+      const limited = Atomics.load(schedule, laneStates + v) === 2;
+      if (limits <= 1 ? limited : !limited && (firstFinisher || limits * 3 < count)) return false;
+    }
     if (takerLimit === 0 || ownerBase < 0) return true;
     if (Atomics.load(schedule, retireFlags + v) !== 0) return true;
     const owner = Atomics.load(schedule, ownerBase + v);
@@ -1410,10 +1468,21 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
   };
   const takeable = (v: number): number => {
     const at = scheduleHeader + 2 * v;
-    const lo = Atomics.load(schedule, at);
+    let lo = Atomics.load(schedule, at);
     const hi = Atomics.load(schedule, at + 1);
     if (lo >= hi) return 0;
     if (plan === undefined) return hi - lo;
+    // A fast starter must not drain a range before its owner sees a
+    // file. That can hide discrepancies between independent checkers.
+    if (positions <= count) return 0;
+    lo = Math.max(lo, plan.length(v + 1));
+    if (lo >= hi) return 0;
+    if (locked && limits > 1) {
+      // A helper that encounters another deep instantiation can force all
+      // checkers to repeat their work. Share only the light suffix.
+      lo = Math.max(lo, plan.group(v));
+      if (lo >= hi) return 0;
+    }
     const w = plan.weightBefore(hi) - plan.weightBefore(lo);
     return w > 0 ? w : 1;
   };
@@ -1445,6 +1514,23 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
       }
     }
   }
+  const at = scheduleHeader + 2 * from;
+  const lo = Atomics.load(schedule, at);
+  const hi = Atomics.load(schedule, at + 1) - 1;
+  // The same lock protects the limit callback and the first claim from
+  // a different lane, including a claim by a helper checking statements.
+  if (!locked && (minIdle > 0 || ownerBase < 0 || roundState === 1)) {
+    // Pinned ranges and split statements retain whole-round recovery.
+    Atomics.store(schedule, 0, 1);
+  } else {
+    if (!locked) Atomics.store(schedule, 0, localityTransferred);
+    Atomics.store(schedule, laneStates + index, 1);
+    // Giving away a light suffix preserves the donor's prefix, including
+    // a transfer just before the first limit. A transfer from the protected
+    // prefix also taints the donor. After two limits takeable excludes it.
+    if (limits < 2 && (plan === undefined || positions < count || hi < plan.group(from)))
+      Atomics.store(schedule, laneStates + from, 1);
+  }
   if (sticky || stays) cursor.last = from;
   if (from !== cursor.lane) {
     leave();
@@ -1453,9 +1539,6 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
       cursor.lane = from;
     }
   }
-  const at = scheduleHeader + 2 * from;
-  const lo = Atomics.load(schedule, at);
-  const hi = Atomics.load(schedule, at + 1) - 1;
   Atomics.store(schedule, at + 1, hi);
   if (hi <= lo) leave();
   Atomics.store(schedule, 1, 0);
@@ -1465,11 +1548,6 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
   return hi;
 }
 
-/**
- * At an instantiation-limit hit on the fixed ranges with help: keeps the ranges fixed from here on if no
- * checker has taken another's files yet, and says whether the round is still the fixed ranges' own (false
- * once one has: that round is checked again).
- */
 /**
  * Before a checker on the fixed ranges with help takes what is another checker's other than through
  * `takeHelpedPosition` (the statements of a huge container): false when the ranges are kept fixed.
@@ -1484,12 +1562,30 @@ function takesOthersFiles(schedule: Int32Array): boolean {
   return state !== 2;
 }
 
-function keepRangesFixed(schedule: Int32Array): boolean {
+/**
+ * At an instantiation limit, preserve the original order of every affected
+ * checker. A limit after helping, or after giving up a file from the
+ * protected prefix, requires a retry.
+ * The ordinary helped schedule freezes the entire pool on the first limit.
+ */
+function keepRangesFixed(schedule: Int32Array, index: number, plan: SchedulePlan | undefined): boolean {
   while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
     // Another checker is taking a file.
   }
   const state = Atomics.load(schedule, 0);
-  if (state === 0) Atomics.store(schedule, 0, 2);
+  if (state !== 1 && plan !== undefined && Atomics.load(schedule, 2) === fastLocalitySchedule) {
+    // Lane states follow the owner words. A lane retains its prefix (0)
+    // until it receives a file or donates from its protected prefix (1).
+    // A lane that hit a limit on its prefix (2) can no longer help.
+    const at = plan.layout.resolved + Atomics.load(schedule, 3) + index;
+    if (Atomics.load(schedule, at) === 1) {
+      Atomics.store(schedule, 0, 1);
+      Atomics.store(schedule, 1, 0);
+      return false;
+    }
+    Atomics.store(schedule, at, 2);
+  }
+  if (state === 0 || state === localityTransferred) Atomics.store(schedule, 0, 2);
   Atomics.store(schedule, 1, 0);
   return state !== 1;
 }
@@ -1696,7 +1792,10 @@ export class CheckPlan {
     readonly libraries: number[][],
     readonly libraryCosts: number[],
     readonly references: number,
-    /** For each position, the number of files of the group starting there (0 elsewhere). */
+    /**
+     * The number of files of the group starting at each position (0 elsewhere).
+     * For the locality schedule, the first stealable position per lane after multiple limits.
+     */
     readonly groups: number[] = [],
     /**
      * The statement ranges of declaration files that several checkers check (`rangeUnits`): for each,
@@ -1709,16 +1808,37 @@ export class CheckPlan {
      * checker takes from it: the positions of each checker's files, in program order.
      */
     readonly staticOrder: boolean = false,
+    /** First transferable position per checker on a small locality schedule. */
+    readonly firstTransfer: readonly number[] | undefined = undefined,
   ) {}
 }
 
 /** The shared schedule of `plan` for `count` checkers. */
-export function scheduleOf(plan: CheckPlan, count: number): SharedArrayBuffer {
+export function scheduleOf(plan: CheckPlan, count: number, varianceLimit = 0, pinnedRanges = false): SharedArrayBuffer {
   if (plan.heavy === fastLocalitySchedule) {
     const positions = plan.order.length;
-    const buffer = newSchedule(count, positions, 0, 0, count);
+    // One owner and one state per lane, then the optional variance table
+    // and its limit word immediately before the final blockEmit flag.
+    const buffer = newSchedule(count, positions, 0, 0, 2 * count + varianceWords(varianceLimit));
     const schedule = new Int32Array(buffer);
+    schedule[schedule.length - 2] = varianceLimit;
     const layout = new PlanLayout(schedule);
+    // This schedule uses starts for the prefix sums, leaving lengths
+    // free. Its first word, immutable after publication, is zero for the
+    // automatic plan. For pinned ranges it is the minimum number of idle
+    // lanes before a transfer. Keep help immediate on small programs.
+    if (pinnedRanges) schedule[layout.lengths] = count >= 8 && positions >= count * 24 ? 1 + Math.floor(count / 4) : 1;
+    // Reserve the first file of each nonempty range for its owner.
+    if (positions > count) {
+      for (let c = 0; c < count; c++) {
+        schedule[layout.lengths + 1 + c] = plan.firstTransfer?.[c] ?? plan.ranges[2 * c]! + 1;
+      }
+    }
+    // In a locality plan the group lengths are unused. Keep the per-lane
+    // offsets there so each worker gets a private copy with SchedulePlan.
+    if (positions >= count) {
+      for (let c = 0; c < plan.groups.length; c++) schedule[layout.groups + c] = plan.groups[c]!;
+    }
     const wb = plan.lengths;
     for (let p = 0; p <= positions; p++) schedule[layout.starts + p] = wb[p]!;
     for (let c = 0; c < count; c++) schedule[layout.resolved + c] = -1;
@@ -1933,8 +2053,8 @@ function unitCost(checked: CheckedProgram, costs: CheckCosts, units: readonly nu
 
 /** The text length of the statements of range `u` of `units` of `file`. */
 function unitLength(file: SourceFile, units: readonly number[], u: number): number {
-  const statements = file.statements.nodes;
-  return statements[units[3 * u + 2]! - 1]!.end - statements[units[3 * u + 1]!]!.pos;
+  const statements = file.statements;
+  return statements.at(units[3 * u + 2]! - 1).end - statements.at(units[3 * u + 1]!).pos;
 }
 
 /**
@@ -2122,10 +2242,15 @@ function takersCosts(
   targets: readonly (readonly number[])[],
   files: readonly SourceFile[],
   lanes: number,
+  coldCost: number,
 ): Float64Array {
   const nFiles = files.length;
   const costs = new Float64Array(nFiles);
   if (lanes < 2 || lanes > 64 || targets.length !== nFiles) return costs;
+  // Rarely shared declaration dependencies have a cold, relatively expensive
+  // first lookup. Schedule the files relying on those dependencies early,
+  // while the lane still owns its entire range.
+  const uses = new Int32Array(nFiles);
   const holdersLo = new Uint32Array(nFiles);
   const holdersHi = new Uint32Array(nFiles);
   for (let k = 0; k < checkedOrder.length; k++) {
@@ -2137,6 +2262,7 @@ function takersCosts(
       const tList = targets[file]!;
       for (let j = 0; j < tList.length; j++) {
         const t = tList[j]!;
+        uses[t]!++;
         holdersLo[t] = holdersLo[t]! | bit;
       }
     } else {
@@ -2145,6 +2271,7 @@ function takersCosts(
       const tList = targets[file]!;
       for (let j = 0; j < tList.length; j++) {
         const t = tList[j]!;
+        uses[t]!++;
         holdersHi[t] = holdersHi[t]! | bit;
       }
     }
@@ -2154,16 +2281,109 @@ function takersCosts(
     const file = checkedOrder[k]!;
     const tList = targets[file]!;
     let sum = 0;
+    let cold = 0;
     for (let j = 0; j < tList.length; j++) {
       const t = tList[j]!;
-      if (t === file || files[t]!.isDeclarationFile) continue;
+      if (t === file) continue;
+      if (files[t]!.isDeclarationFile) {
+        if (uses[t]! < lanes) cold++;
+        continue;
+      }
       const heldBy = popcount32(holdersLo[t]!) + popcount32(holdersHi[t]!);
       const without = lanes - heldBy;
       sum += Math.floor((files[t]!.nodeCount * without) / others);
     }
-    costs[file] = sum;
+    costs[file] = cold === 0 ? sum : sum + coldCost * cold / tList.length;
   }
   return costs;
+}
+
+/**
+ * Reserve a piece of a large generated declaration module for its owner, then queue the rest on
+ * the least loaded checkers before they start on their small files. As in tsrs's plan_splits, a
+ * module taking even 40% of a lane's estimated load can dominate the whole round. Splitting small
+ * modules or the default library instead duplicates the cost of resolving their declarations.
+ *
+ * A negative position encodes one entry in units (see CheckPlan). Only split top-level declarations.
+ * An executable statement in an ambient context reports once per block, in visitation order.
+ */
+function placeDeclarationRanges(
+  checked: CheckedProgram,
+  members: number[][],
+  weights: Float64Array,
+  share: number,
+  units: number[],
+  unitWeights: number[],
+): void {
+  if (process.env.TSC_TS_RANGES === '0') return;
+  const files = checked.program.getSourceFiles();
+  const owners: number[] = [];
+  const queue: number[] = [];
+  const lanes: number[] = [];
+  const loads: number[] = [];
+  for (let c = 0; c < members.length; c++) {
+    const list = members[c]!;
+    if (list.length > 0) lanes.push(c);
+    let load = 0;
+    nextFile: for (let k = 0; k < list.length; k++) {
+      const i = list[k]!;
+      const w = weights[i]!;
+      if (w > share / 200) load += w;
+      if (w < share * 0.4) continue;
+      const file = files[i]!;
+      if (
+        !file.isDeclarationFile ||
+        file.end < 500_000 ||
+        file.externalModuleIndicator === undefined ||
+        checked.program.isSourceFileDefaultLibrary(file.path)
+      )
+        continue;
+      const statements = file.statements;
+      const n = Math.min(members.length, statements.length, Math.ceil((w * 8) / share));
+      if (n < 2) continue;
+      for (let j = 0; j < statements.length; j++) {
+        const kind = statements.at(j).kind;
+        if (kind !== SyntaxKind.VariableStatement && !isDeclarationStatementKind(kind)) continue nextFile;
+      }
+      // Cut at the closest statement boundary. A single very long declaration can span
+      // several targets. Skip those targets rather than handing out tiny trailing pieces.
+      let start = 0;
+      let end = 0;
+      for (let r = 1; r <= n; r++) {
+        if (r === n) end = statements.length;
+        else {
+          const target = (file.end * r) / n;
+          while (end < statements.length && statements.at(end).end < target) end++;
+          if (end < statements.length) {
+            const node = statements.at(end);
+            if (node.end - target <= target - node.pos) end++;
+          }
+        }
+        if (end === start || (start === 0 && end === statements.length)) continue;
+        const u = unitWeights.length;
+        units.push(i, start, end);
+        const weight = (w * unitLength(file, units, u)) / file.end;
+        unitWeights.push(weight);
+        owners.push(c);
+        if (start === 0) {
+          list[k] = -1 - u;
+          load += weight - w;
+        } else queue.push(u);
+        start = end;
+      }
+    }
+    loads.push(load);
+  }
+  queue.sort((a, b) => unitWeights[b]! - unitWeights[a]!);
+  for (const u of queue) {
+    const owner = owners[u]!;
+    let dest = -1;
+    for (const c of lanes) {
+      if (c !== owner && (dest < 0 || loads[c]! < loads[dest]!)) dest = c;
+    }
+    loads[dest] = loads[dest]! + unitWeights[u]!;
+    members[dest]!.push(-1 - u);
+  }
 }
 
 /**
@@ -2177,6 +2397,8 @@ function planLocalityStaticSchedule(
   checked: CheckedProgram,
   count: number,
   checkedOrder: readonly number[],
+  steal: boolean,
+  pinnedRanges: boolean,
 ): CheckPlan {
   const ranges: number[] = [];
   if (count <= 1 || checkedOrder.length === 0) {
@@ -2185,6 +2407,25 @@ function planLocalityStaticSchedule(
     return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
   }
   const files = checked.program.getSourceFiles();
+  if (pinnedRanges) {
+    // At a requested width use the ordinary fixed ranges and file order.
+    // Retain fine-grained tail stealing and shared variances, but freeze
+    // these ranges together on an early limit, like the ordinary planner.
+    const fixed = planStaticSchedule(checked, count, checkedOrder);
+    if (!steal) return fixed;
+    const prefix = [0];
+    let total = 0;
+    for (const i of fixed.order) {
+      const file = files[i]!;
+      total += Math.max(1, file.nodeCount + file.checkWeight);
+      prefix.push(total);
+    }
+    if (total > 1_000_000_000) {
+      const scale = 1_000_000_000 / total;
+      for (let k = 1; k < prefix.length; k++) prefix[k] = Math.round(prefix[k]! * scale);
+    }
+    return new CheckPlan(fixed.order, fastLocalitySchedule, fixed.ranges, prefix, [], [], 0, [], [], false);
+  }
   const association = localityCheckerAssociation(checked.program, count, checkedOrder);
   const weights = association.weights;
   const members: number[][] = [];
@@ -2226,15 +2467,45 @@ function planLocalityStaticSchedule(
       association.checkers[i] = remap[association.checkers[i]!]!;
     }
   }
-  const tCosts = takersCosts(association.checkers, checkedOrder, association.targets, files, count);
   let totalW = 0;
   let active = 0;
+  let syntaxWeight = 0;
+  let syntaxFiles = 0;
   for (let c = 0; c < count; c++) {
     const list = members[c]!;
     if (list.length > 0) active++;
-    for (let k = 0; k < list.length; k++) totalW += weights[list[k]!]!;
+    for (const i of list) {
+      totalW += weights[i]!;
+      if (steal && files[i]!.checkWeight > 0) {
+        syntaxWeight += weights[i]!;
+        syntaxFiles++;
+      }
+    }
   }
+  const tCosts = takersCosts(association.checkers, checkedOrder, association.targets, files, count, totalW / (3 * count));
   const heavyAbove = totalW / (Math.max(active, 1) * 200);
+  const protectedEnds: number[] = [];
+  const units: number[] = [];
+  const unitWeights: number[] = [];
+  if (
+    steal &&
+    active > 1 &&
+    checked.program.options.skipLibCheck !== true &&
+    checked.program.options.noEmit === true &&
+    !checkersReportDeclarations(checked) &&
+    !checked.globalsInFileDiagnostics &&
+    shareThreads !== true &&
+    recycleFiles === 0
+  ) {
+    placeDeclarationRanges(checked, members, weights, totalW / active, units, unitWeights);
+  }
+  // After repeated limits, keep files over half the mean placement
+  // weight with their owners. Compute the mean over files with weighted
+  // syntax so that re-export stubs do not drive the cutoff down.
+  const limitWeight = syntaxFiles > 0 ? syntaxWeight / (2 * syntaxFiles) : totalW / (2 * checkedOrder.length);
+  const firstTransfer: number[] | undefined =
+    checkedOrder.length < 250 && count > 4 && association.targets.length === files.length && units.length === 0
+      ? [] : undefined;
   const order: number[] = [];
   for (let c = 0; c < count; c++) {
     const list = members[c]!;
@@ -2244,11 +2515,15 @@ function planLocalityStaticSchedule(
       const light: number[] = [];
       for (let k = 0; k < list.length; k++) {
         const idx = list[k]!;
-        if (weights[idx]! + tCosts[idx]! > heavyAbove) heavy.push(idx);
+        if (idx < 0 || weights[idx]! + tCosts[idx]! > heavyAbove) heavy.push(idx);
         else light.push(idx);
       }
       if (heavy.length > 1) {
-        heavy.sort((a, b) => weights[b]! + tCosts[b]! - (weights[a]! + tCosts[a]!) || a - b);
+        if (units.length === 0) heavy.sort((a, b) => weights[b]! + tCosts[b]! - (weights[a]! + tCosts[a]!) || a - b);
+        else {
+          const cost = (i: number): number => (i < 0 ? unitWeights[-1 - i]! : weights[i]! + tCosts[i]!);
+          heavy.sort((a, b) => cost(b) - cost(a) || a - b);
+        }
       }
       if (light.length > 1) light.sort((a, b) => a - b);
       for (let k = 0; k < heavy.length; k++) order.push(heavy[k]!);
@@ -2256,17 +2531,59 @@ function planLocalityStaticSchedule(
     } else {
       for (let k = 0; k < list.length; k++) order.push(list[k]!);
     }
+    if (firstTransfer !== undefined) {
+      // A short wrapper may trigger the full cost of its dependency on a
+      // fresh checker. Leave the first file in place and keep these wrappers
+      // on its checker. Move the rest to the back without changing their order.
+      let next = Math.min(start + 1, order.length);
+      const tail: number[] = [];
+      for (let p = next; p < order.length; p++) {
+        const i = order[p]!;
+        const file = files[i]!;
+        let keep = false;
+        if (file.checkWeight > 0) {
+          const imports = association.targets[i]!;
+          for (let j = 0; j < imports.length; j++) {
+            const target = imports[j]!;
+            const dep = files[target]!;
+            if (dep.nodeCount > file.nodeCount * 10 || (dep.checkWeight === 0 && association.targets[target]!.length > 0)) {
+              keep = true;
+              break;
+            }
+          }
+        }
+        if (keep) order[next++] = i;
+        else tail.push(i);
+      }
+      firstTransfer.push(next);
+      for (let p = 0; p < tail.length; p++) order[next++] = tail[p]!;
+    }
     ranges.push(start, order.length);
+    if (steal) {
+      let end = order.length;
+      for (; end > start; end--) {
+        const i = order[end - 1]!;
+        if (i < 0) break;
+        const file = files[i]!;
+        if (file.nodeCount + file.checkWeight > limitWeight) break;
+        // A small, syntactically dense wrapper can also hit a limit
+        // if loading its cold dependencies costs more than the file.
+        if (file.checkWeight > 2 * file.nodeCount && tCosts[i]! > weights[i]!) break;
+      }
+      protectedEnds.push(end);
+    }
   }
+  if (!steal) return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
   // Prefix scheduling weights scaled to fit signed Int32 (`SchedulePlan.weightBefore`).
   const scale = totalW > 1_000_000_000 ? 1_000_000_000 / totalW : 1;
   const weightsBefore: number[] = [0];
   let acc = 0;
   for (let p = 0; p < order.length; p++) {
-    acc += weights[order[p]!]! * scale;
+    const i = order[p]!;
+    acc += (i < 0 ? unitWeights[-1 - i]! : weights[i]!) * scale;
     weightsBefore.push(Math.round(acc) | 0);
   }
-  return new CheckPlan(order, fastLocalitySchedule, ranges, weightsBefore, [], [], 0, [], [], false);
+  return new CheckPlan(order, fastLocalitySchedule, ranges, weightsBefore, [], [], 0, protectedEnds, units, false, firstTransfer);
 }
 
 /** Fixes each checked file's checker and its place in program order before any checker starts. */
@@ -2464,7 +2781,7 @@ export function traceSingleChecker(checked: CheckedProgram): void {
     c.identityRelation.size();
   const cpu = process.threadCpuUsage();
   process.stderr.write(
-    `checkers: single types ${c.typeCount} inst ${c.totalInstantiations} user ${Math.round(cpu.user / 1000)} sys ${Math.round(cpu.system / 1000)} rss ${residentMB().join('/')}MB symlinks ${c.symbolLinkTable.values.size} nodelinks ${c.nodeLinkTable.values.size} sigs ${c.signatureCount} rel ${relations}\n`,
+    `checkers: single types ${c.typeCount} inst ${c.totalInstantiations} user ${Math.round(cpu.user / 1000)} sys ${Math.round(cpu.system / 1000)} rss ${residentMB().join('/')}MB symlinks ${c.symbolLinkTable.size} nodelinks ${c.nodeLinkTable.size} sigs ${c.signatureCount} rel ${relations}\n`,
   );
 }
 
@@ -2647,6 +2964,7 @@ function prephaseRootFiles(checked: CheckedProgram, plan: CheckPlan, count: numb
   // Unchecked external declaration modules are the candidates; one pass over the files, then one over imports.
   const checkedFile = new Uint8Array(n);
   for (const i of plan.order) if (i >= 0) checkedFile[i] = 1;
+  for (let u = 0; u < plan.units.length; u += 3) checkedFile[plan.units[u]!] = 1;
   const candidate = new Uint8Array(n);
   let candidateChars = 0;
   for (let i = 0; i < n; i++)
@@ -2778,23 +3096,29 @@ export function checkFromQueue(
   // A checker in a static schedule never hands its files to another: whether a file's checker had
   // resolved a type before it reached the file is part of the file's diagnostics.
   const staticOrder = Atomics.load(counter, 2) === staticSchedule;
-  const helped = Atomics.load(counter, 2) === helpedSchedule;
+  const helped = Atomics.load(counter, 2) === helpedSchedule || Atomics.load(counter, 2) === fastLocalitySchedule;
   const fast = isFastMode();
+  if (Atomics.load(counter, 2) === fastLocalitySchedule) {
+    const limit = Atomics.load(counter, counter.length - 2);
+    if (limit > 0) {
+      checked.checker.sharedVariances = counter;
+      checked.checker.sharedVarianceLimit = limit;
+    }
+  }
   const retirement = staticOrder ? 0 : retirementMemory(index);
   // A round of the shared queue is checked again on the fixed ranges once a checker made an
   // instantiation-limit hit (`startParallelCheck`): the main thread hears of the first hit when it is made,
   // not with this thread's result. Not where this thread writes files: the main thread lets such a round end.
-  // In `--fast` mode, instantiation limits never freeze stealing or trigger a fixed-range recheck.
-  if (!fast && endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
+  // A limit hit changes subsequent instantiations even when its diagnostic is suppressed.
+  if (endsAtLimit && hostTakesHelp() && !onMainThread && !staticOrder && checking && writer === undefined) {
     const post = parallelCheck.limitHit;
     if (post !== undefined) {
       const checker = checked.checker;
       checker.onInstantiationLimit = () => {
         checker.onInstantiationLimit = undefined;
         mark('instantiation limit');
-        // On the fixed ranges with help, a hit before any checker took another's files leaves the round
-        // what the fixed ranges check: nothing to tell.
-        if (helped && keepRangesFixed(counter)) return;
+        // A limit on a still-fixed lane needs no retry.
+        if (helped && keepRangesFixed(counter, index, plan)) return;
         post();
       };
     }
@@ -3002,8 +3326,8 @@ export function checkFromQueue(
       cpu.user / 1000,
       cpu.system / 1000,
       residentMB()[0]!,
-      checker.symbolLinkTable.values.size,
-      checker.nodeLinkTable.values.size,
+      checker.symbolLinkTable.size,
+      checker.nodeLinkTable.size,
       checker.signatureCount,
       relations,
     ];
@@ -3027,6 +3351,7 @@ export function checkFromQueue(
     sharedStatements === undefined ? [] : sharedStatements.reporting,
     helpedDiagFiles,
     helpedDiagnostics,
+    checked.checker.starConflictFiles === undefined ? undefined : Array.from(checked.checker.starConflictFiles),
   );
 }
 
@@ -3228,8 +3553,9 @@ function checkSignals(
     const stamp = (r + 1) | 0;
     const pEnd = plan.ranges[2 * r + 1]!;
     for (let p = plan.ranges[2 * r]!; p < pEnd; p++) {
-      const i = plan.order[p]!;
-      own += length[i]!;
+      const position = plan.order[p]!;
+      const i = position >= 0 ? position : plan.units[3 * (-1 - position)]!;
+      own += position >= 0 ? length[i]! : unitLength(files[i]!, plan.units, -1 - position);
       const libs = structure.libraries[i]!;
       for (let j = 0; j < libs.length; j++) {
         const k = libs[j]!;
@@ -3388,19 +3714,21 @@ export function startParallelCheck(
   const structureOf = (): CheckStructure => (structure ??= checkStructure(checked, checkedOrder));
   const fast = isFastMode();
   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
-  // In `--fast` mode: use directory-subtree locality + helped ranges (`planLocalityStaticSchedule`)
-  // across all projects so heavy files start first within each checker's warm directory cluster
-  // while preserving 5/5 diagnostic parity (avoiding cold-checker TS5115 drift on zod).
+  // A restarted round uses precisely the same initial assignment and file order
+  // as the first round, with help disabled. The chosen count carries over too.
   const localityEnv = process.env.TSC_TS_FAST_LOCALITY;
   const useFastLocality =
-    fast && checking && !fixedRanges && localityEnv !== '0' && (localityEnv === '1' || checkedOrder.length >= 100);
+    fast && checking && localityEnv !== '0' && (localityEnv === '1' || checkedOrder.length >= 100);
+  const pinnedRanges =
+    useFastLocality && localityEnv !== '1' &&
+    (program.options.checkers !== undefined || process.env.TSC_TS_CHECKERS !== undefined);
   let costs: CheckCosts | undefined = undefined;
   const costOf = (): CheckCosts =>
     (costs ??= costOrder(checked, structureOf(), useFastLocality ? 0 : maxLibraryClosureEntries));
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality
-      ? planLocalityStaticSchedule(checked, checkers, checkedOrder)
+      ? planLocalityStaticSchedule(checked, checkers, checkedOrder, dynamicCheck, pinnedRanges)
       : planStaticSchedule(
           checked,
           checkers,
@@ -3414,9 +3742,8 @@ export function startParallelCheck(
     checking && (!dynamicCheck || useFastLocality) ? planFixed(checkers) : planSchedule(checked, checkers, costOf(), false);
   let plan: CheckPlan;
   if (useFastLocality) {
-    // Port of `tsc-rs` `CheckerBudget::fast` (`FAST_FILES_PER_CHECKER = 40`, min 4): decide checker
-    // count BEFORE planning once, bypassing `checkSignals` / `libraryBoundCount` / `costOrder` /
-    // `helpedPlan` overhead while respecting memory admission limits.
+    // Apply the automatic file budget once before planning, as in
+    // tsc-rs. Both plans respect memory admission limits.
     if (!fixedRanges) {
       if (
         count > tsgoCheckers &&
@@ -3429,7 +3756,7 @@ export function startParallelCheck(
           if (len > maxChars) maxChars = len;
         }
         if (maxChars < 200_000) {
-          const byFiles = Math.max(tsgoCheckers, Math.floor(checkedOrder.length / 40));
+          const byFiles = fastCheckerCap(checkedOrder.length);
           if (byFiles < count) count = byFiles;
         }
       }
@@ -3447,7 +3774,7 @@ export function startParallelCheck(
       }
       if (config !== undefined) config.checkers = count;
     }
-    plan = planLocalityStaticSchedule(checked, count, checkedOrder);
+    plan = planFixed(count);
     if (!fixedRanges && config !== undefined && (config.records || config.measure)) {
       config.signals = checkSignals(checked, plan, structureOf, count, config);
     }
@@ -3466,7 +3793,7 @@ export function startParallelCheck(
         count = fewer;
         plan = planFor(count);
       }
-      // Port of `tsc-rs` `FAST_FILES_PER_CHECKER = 40` (min 4) for `--fast` fallback paths.
+      // Apply the same file budget on the fallback path.
       if (
         fast &&
         checking &&
@@ -3480,7 +3807,7 @@ export function startParallelCheck(
           if (len > maxChars) maxChars = len;
         }
         if (maxChars < 200_000) {
-          const byFiles = Math.max(tsgoCheckers, Math.floor(checkedOrder.length / 40));
+          const byFiles = fastCheckerCap(checkedOrder.length);
           if (byFiles < count) {
             count = byFiles;
             plan = planFor(count);
@@ -3524,12 +3851,19 @@ export function startParallelCheck(
   const units = plan.units;
   // The fixed ranges with help: the static plan with the costs a checker reads to take another's files.
   if (helped && plan.staticOrder && count > 1 && checkedOrder.length > 0) plan = helpedPlan(checked, plan, costOf());
-  const helpedRound = plan.heavy === helpedSchedule;
-  const counter = scheduleOf(plan, count);
+  const helpedRound = plan.heavy === helpedSchedule || plan.heavy === fastLocalitySchedule;
+  // Only binder symbols in the published graph have the same meaning for
+  // every checker. Exclude per-checker symbols and cap the table at 4 MiB.
+  const varianceLimit = shared && dynamicCheck && plan.heavy === fastLocalitySchedule &&
+      program.options.noEmit === true && process.env.TSC_TS_SHARED_VARIANCES !== '0'
+    ? Math.min(lastSymbolIdValue(), maxSharedVarianceId)
+    : 0;
+  const counter = scheduleOf(plan, count, varianceLimit, pinnedRanges);
   const scheduleWords = new Int32Array(counter);
   // TSC_TS_CHECK_HELPED=taken, for tests: the round starts as if a checker had taken another's files, so a
   // hit ends it and the program is checked again on the fixed ranges, as when the hit comes late.
-  if (helpedRound && process.env.TSC_TS_CHECK_HELPED === 'taken') Atomics.store(scheduleWords, 0, 1);
+  // Splitting a declaration already changes its owner's instantiation history.
+  if (helpedRound && (units.length > 0 || process.env.TSC_TS_CHECK_HELPED === 'taken')) Atomics.store(scheduleWords, 0, 1);
   if (trace) {
     let top = '';
     for (let k = 0; k < Math.min(5, order.length); k++)
@@ -3573,6 +3907,7 @@ export function startParallelCheck(
   let ownDone = false;
   /** Whether any checker of this round made an instantiation-limit hit, reported or suppressed. */
   let limitHit = false;
+  let starConflicts: Set<string> | undefined;
   /** Whether a checker thread of this round failed: what it had taken and not checked is checked on this thread. */
   let threadFailed = false;
   /** The sharing window's timer, where the threads share results; cleared when they are done. */
@@ -3588,9 +3923,9 @@ export function startParallelCheck(
       return;
     }
     if (checking) {
+      const hitsBefore = checked.limitHitsOnNewCheckers;
       joinRanges(checked, units, perUnit, perFile);
       if (statementBoards !== undefined) {
-        const hitsBefore = checked.limitHitsOnNewCheckers;
         joinSharedStatements(
           checked,
           statementBoards,
@@ -3600,9 +3935,9 @@ export function startParallelCheck(
           perFileHelped,
           threadFailed,
         );
-        // A file checked again whole had a checker of its own, whose hits are the round's as any checker's.
-        if (checked.limitHitsOnNewCheckers > hitsBefore) limitHit = true;
       }
+      // A file checked again whole had a checker of its own, whose hits are the round's as any checker's.
+      if (checked.limitHitsOnNewCheckers > hitsBefore) limitHit = true;
       // A thread that failed may have taken files it never checked, and with TSC_TS_SHARE every checker left may
       // have taken results for declarations of a file handed on: check them here.
       let left = 0;
@@ -3617,20 +3952,25 @@ export function startParallelCheck(
       // ranges make a file's checker a function of the program, so when this round made a limit hit — reported
       // or suppressed by a directive or a skipped file — check the program again on them and report that round;
       // a program without a hit keeps the shared queue's output.
-      // On the fixed ranges with help, a round in which no checker took another's files after or before
-      // the hit (`helpedSchedule`) is the fixed ranges' check itself.
+      // The helped schedule preserves every range after an early hit.
+      // Locality scheduling preserves the prefix that reached each limit.
+      // A checker that took other work and then hit a limit forces recovery.
       // Not where a thread failed: its files were checked by this thread's checker, not by the range's.
-      const fixedSoFar = helpedRound && !threadFailed && Atomics.load(scheduleWords, 0) !== 1;
+      const finalState = helpedRound ? Atomics.load(scheduleWords, 0) : 1;
+      const affectedRangesFixed = helpedRound && !threadFailed && (finalState === 0 || finalState === 2);
       if (helpedRound && trace)
         process.stderr.write(
-          `checkers: fixed ranges with help: ${['no checker took another\'s files', 'checkers took others\' files', 'kept fixed at an instantiation limit'][Atomics.load(scheduleWords, 0)]}\n`,
+          `checkers: fixed ranges with help: ${['no checker took another\'s files', 'checkers took others\' files', 'kept fixed at an instantiation limit', 'local transfers'][finalState]}\n`,
         );
-      if (!fast && dynamicCheck && !fixedSoFar && (limitHit || hasInstantiationLimitDiagnostic(perFile))) {
+      const varianceConflict = varianceLimit > 0 && Atomics.load(scheduleWords, scheduleWords.length - 2) < 0;
+      if (varianceConflict || (dynamicCheck && !affectedRangesFixed && (limitHit || hasInstantiationLimitDiagnostic(perFile)))) {
         checked.threadTypeCount = typesAtStart;
         checked.threadInstantiations = instantiationsAtStart;
         checked.threadSymbolCount = symbolsAtStart;
         checked.parallelGlobalDiagnostics.length = globalsAtStart;
-        if (trace) process.stderr.write('checkers: an instantiation limit hit: checking on the fixed ranges\n');
+        if (trace) process.stderr.write(varianceConflict
+          ? 'checkers: inconsistent variances: checking on the fixed ranges\n'
+          : 'checkers: an instantiation limit hit: checking on the fixed ranges\n');
         // The check time is both rounds': the fixed ranges' checking pays for the queue's.
         startParallelCheck(
           checked,
@@ -3645,6 +3985,32 @@ export function startParallelCheck(
           true,
         );
         return;
+      }
+      // An export-star walk visits a module only once. Starting in an
+      // importer can suppress a name or change which declaration is first.
+      // Its TS2308 can also belong to a file handled by a different worker.
+      // Reproduce source order for the export walks and check just the files
+      // with conflicts. Apply comment directives to the corrected diagnostics.
+      if (threadFailed && checked.checker.starConflictFiles !== undefined) {
+        starConflicts ??= new Set<string>();
+        for (const name of checked.checker.starConflictFiles) starConflicts.add(name);
+      }
+      if (starConflicts !== undefined) {
+        const replay = checked.createChecker();
+        let recount = 0;
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i]!;
+          if (perFile[i] === undefined || checked.skipTypeChecking(f)) continue;
+          if (starConflicts.has(f.fileName)) {
+            perFile[i] = checked.unfilteredDiagnosticsFromChecks(f, replay.getDiagnostics(f));
+            recount++;
+          } else if (f.symbol?.exports?.has(InternalSymbolName.ExportStar)) {
+            getExportsOfModule(replay, f.symbol);
+          }
+        }
+        checked.addCheckerCounts([replay.typeCount, replay.totalInstantiations, replay.symbolCount]);
+        disposeChecker(replay);
+        if (trace) process.stderr.write('checkers: ambiguous reexports ' + recount + '\n');
       }
       checked.checkedInParallel = perFile;
     }
@@ -3673,6 +4039,10 @@ export function startParallelCheck(
   const record = (result: CheckerResult): void => {
     checked.addCheckerCounts(result.counts);
     if (result.limitHits > 0) limitHit = true;
+    if (result.starConflictFiles !== undefined) {
+      starConflicts ??= new Set<string>();
+      for (const name of result.starConflictFiles) starConflicts.add(name);
+    }
     if (declarationsTo !== undefined) {
       for (let k = 0; k < result.declarations.length; k++) declarationsTo[result.files[k]!] = result.declarations[k]!;
       if (trace)
@@ -3788,7 +4158,8 @@ export function startParallelCheck(
   // A pinned sharing run shares (and the pre-phase, where it arms, builds the same object); the static
   // rule's choice is a recommendation and does not start sharing on either schedule.
   const sharing =
-    (prephase || (sharesResults && pinnedSharing)) && shared && !mainChecks && count > 1 && count <= maxSharingCheckers
+    units.length === 0 && (prephase || (sharesResults && pinnedSharing)) && shared && !mainChecks &&
+    count > 1 && count <= maxSharingCheckers
       ? threadSharingOf(
           count,
           order,
@@ -4195,6 +4566,7 @@ class Revival {
       copy.helpedReporting,
       copy.helpedDiagFiles,
       copy.helpedDiagnostics.map((diagnostics) => diagnostics.map((d) => this.diagnostic(d))),
+      copy.starConflictFiles,
     );
   }
 

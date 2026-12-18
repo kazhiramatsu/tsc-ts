@@ -103,7 +103,7 @@ const localityRefinementPasses = 3;
 /**
  * Locality-aware FENNEL assignment (`--fast` mode, ported from `tsc-rs` `shard.rs`):
  * 1. Groups checked files by their shallowest directory subtree whose checked weight is at most
- *    `1/4` of an average checker load.
+ *    `1/2` of an average checker load.
  * 2. Places groups by descending weight with FENNEL (`penaltyMultiplier = 1`) plus a module-worth
  *    affinity term (`sqrt(nodeCount)`) over each group's files and direct imports (including `.d.ts`).
  * 3. Runs up to 3 refinement passes moving groups lightest-first under the load cap to minimize
@@ -124,17 +124,20 @@ export function localityCheckerAssociation(
     return { count: 1, checkers, weights: new Float64Array(nFiles), targets: emptyTargets };
   }
 
+  // With few workers the lower duplication cost of grouping by source
+  // size is more important than the finer estimate for balancing many lanes.
+  const wide = count > 4;
   const sourceWeights = new Float64Array(nFiles);
   const importCounts = new Int32Array(nFiles);
-  const isChecked = new Uint8Array(nFiles);
   let totalSourceWeight = 0;
   let totalImports = 0;
   for (let k = 0; k < checkedOrder.length; k++) {
     const i = checkedOrder[k]!;
     const file = files[i]!;
-    isChecked[i] = 1;
     const base = Math.max(file.nodeCount + Math.floor(file.end / textWeightDivisor), 1);
-    const sw = base * sourceFileWeightMultiplier;
+    // Calls, contextual literals and generic type operations often cost much
+    // more than their raw node count suggests. Collect the counts while binding.
+    const sw = (base + (wide ? file.checkWeight : 0)) * sourceFileWeightMultiplier;
     sourceWeights[i] = sw;
     importCounts[i] = file.imports.length;
     totalSourceWeight += sw;
@@ -145,7 +148,9 @@ export function localityCheckerAssociation(
   let totalWeight = 0;
   for (let k = 0; k < checkedOrder.length; k++) {
     const i = checkedOrder[k]!;
-    const w = sourceWeights[i]! + importCounts[i]! * importWeight;
+    // Imports share much of their resolution work within a lane. Give them
+    // a quarter of the aggregate syntax weight so they do not dominate it.
+    const w = sourceWeights[i]! + importCounts[i]! * importWeight * 0.25;
     fileWeights[i] = w;
     totalWeight += w;
   }
@@ -156,33 +161,44 @@ export function localityCheckerAssociation(
     return pa < pb ? -1 : pa > pb ? 1 : a - b;
   });
 
-  const threshold = Math.floor(totalWeight / (count * 4));
-  const subtreeWeights = new Map<string, number>();
-  for (let k = 0; k < order.length; k++) {
-    const i = order[k]!;
-    const path = files[i]!.path;
-    const w = fileWeights[i]!;
-    for (let pos = path.indexOf('/'); pos >= 0; pos = path.indexOf('/', pos + 1)) {
-      const dir = path.slice(0, pos);
-      subtreeWeights.set(dir, (subtreeWeights.get(dir) ?? 0) + w);
+  const threshold = Math.floor(totalWeight / (count * 2));
+  // Files sharing a directory prefix form a contiguous run in path order.
+  // Close the inner directories first so an eligible parent starting at
+  // the same position wins. Only materialize one prefix per directory.
+  const runEnds = new Int32Array(order.length);
+  const runKeys = new Array<string | undefined>(order.length);
+  const prefixes: string[] = [];
+  const starts: number[] = [];
+  const before: number[] = [];
+  let weight = 0;
+  for (let k = 0; k <= order.length; k++) {
+    const path = k === order.length ? '' : files[order[k]!]!.path;
+    while (prefixes.length !== 0 && !path.startsWith(prefixes[prefixes.length - 1]!)) {
+      const prefix = prefixes.pop()!;
+      const start = starts.pop()!;
+      if (weight - before.pop()! <= threshold) {
+        runEnds[start] = k;
+        runKeys[start] = prefix.slice(0, -1);
+      }
     }
+    if (k === order.length) break;
+    const common = prefixes.length === 0 ? 0 : prefixes[prefixes.length - 1]!.length;
+    for (let pos = path.indexOf('/', common); pos >= 0; pos = path.indexOf('/', pos + 1)) {
+      prefixes.push(path.slice(0, pos + 1));
+      starts.push(k);
+      before.push(weight);
+    }
+    weight += fileWeights[order[k]!]!;
   }
 
   const groupIds = new Map<string, number>();
   const groupOfFile = new Int32Array(nFiles).fill(-1);
   const groupWeights: number[] = [];
   const groupSizes: number[] = [];
-  for (let k = 0; k < order.length; k++) {
-    const i = order[k]!;
-    const path = files[i]!.path;
-    let key = path;
-    for (let pos = path.indexOf('/'); pos >= 0; pos = path.indexOf('/', pos + 1)) {
-      const dir = path.slice(0, pos);
-      if (subtreeWeights.get(dir)! <= threshold) {
-        key = dir;
-        break;
-      }
-    }
+  for (let k = 0; k < order.length; ) {
+    // Preserve ties between an individual file and a directory of the same name.
+    const end = runEnds[k]! || k + 1;
+    const key = runKeys[k] ?? files[order[k]!]!.path;
     let g = groupIds.get(key);
     if (g === undefined) {
       g = groupWeights.length;
@@ -190,13 +206,20 @@ export function localityCheckerAssociation(
       groupWeights.push(0);
       groupSizes.push(0);
     }
-    groupOfFile[i] = g;
-    groupWeights[g] = groupWeights[g]! + fileWeights[i]!;
-    groupSizes[g] = groupSizes[g]! + 1;
+    for (; k < end; k++) {
+      const i = order[k]!;
+      groupOfFile[i] = g;
+      groupWeights[g] = groupWeights[g]! + fileWeights[i]!;
+      groupSizes[g] = groupSizes[g]! + 1;
+    }
   }
 
+  // Parallel checkers already share this file-to-index map.
+  const sharedIndex = program.mergedGlobals?.fileIndex;
   const allIndices = new Map<string, number>();
-  for (let i = 0; i < nFiles; i++) allIndices.set(files[i]!.path, i);
+  if (sharedIndex === undefined) {
+    for (let i = 0; i < nFiles; i++) allIndices.set(files[i]!.path, i);
+  }
 
   const numGroups = groupWeights.length;
   const groupAdj: number[][] = [];
@@ -205,6 +228,10 @@ export function localityCheckerAssociation(
     groupAdj.push([]);
     groupModules.push([]);
   }
+  // A resolved name always selects the same file in this program, even
+  // when a project reference redirects it. Normalize each one only once.
+  const byName = new Map<string, number>();
+  const lastImporter = new Int32Array(nFiles);
   const targets: number[][] = [];
   for (let i = 0; i < nFiles; i++) targets.push([]);
   for (let k = 0; k < order.length; k++) {
@@ -214,19 +241,26 @@ export function localityCheckerAssociation(
     gMods.push(i);
     const tList = targets[i]!;
     for (const resolved of program.resolvedModulesOf(files[i]!)) {
-      if (resolved.resolvedFileName === '') continue;
-      const imported = program.getSourceFileForResolvedModule(resolved.resolvedFileName);
-      if (imported === undefined) continue;
-      const j = allIndices.get(imported.path);
-      if (j === undefined || j === i) continue;
-      if (tList.indexOf(j) < 0) tList.push(j);
+      const name = resolved.resolvedFileName;
+      if (name === '') continue;
+      let j = byName.get(name);
+      if (j === undefined) {
+        const imported = program.getSourceFileForResolvedModule(name);
+        if (imported === undefined) continue;
+        j = sharedIndex !== undefined ? sharedIndex.get(imported) : allIndices.get(imported.path);
+        if (j === undefined) continue;
+        byName.set(name, j);
+      }
+      if (j === i) continue;
+      if (lastImporter[j] !== i + 1) {
+        lastImporter[j] = i + 1;
+        tList.push(j);
+      }
       gMods.push(j);
-      if (isChecked[j] !== 0) {
-        const gj = groupOfFile[j]!;
-        if (gj >= 0 && gj !== gi) {
-          groupAdj[gi]!.push(gj);
-          groupAdj[gj]!.push(gi);
-        }
+      const gj = groupOfFile[j]!;
+      if (gj >= 0 && gj !== gi) {
+        groupAdj[gi]!.push(gj);
+        groupAdj[gj]!.push(gi);
       }
     }
   }
@@ -247,7 +281,7 @@ export function localityCheckerAssociation(
 
   const placed = placeLocalityGroups(groupWeights, groupAdj, groupModules, worth, count);
 
-  const syntaxShare = Math.floor(totalSourceWeight / count);
+  const syntaxShare = Math.floor(totalSourceWeight / (wide ? count * 2 : count));
   const oversized: number[] = [];
   for (let k = 0; k < order.length; k++) {
     const i = order[k]!;
@@ -288,7 +322,7 @@ function placeLocalityGroups(
     edges += adjacent[g]!.length;
   }
   const average = Math.floor((total + count - 1) / count);
-  const cap = Math.max(heaviest, average + Math.floor(average / 100));
+  const cap = Math.max(heaviest, average + Math.floor(average / (count > 4 ? 20 : 100)));
   const alpha = total > 0 ? (Math.floor(edges / 2) * Math.sqrt(count)) / (total * Math.sqrt(total)) : 0;
 
   const groupWorth = new Float64Array(nGroups);

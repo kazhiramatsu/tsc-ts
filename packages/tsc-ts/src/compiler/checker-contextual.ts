@@ -73,7 +73,9 @@ import {
   getIndexInfosOfStructuredType,
   getPropertiesOfType,
   getPropertyOfType,
+  getReducedApparentType,
   getReducedType,
+  getSignaturesOfStructuredType,
   getSignaturesOfType,
 } from './checker-members.js';
 import { getTypeFromTypeNode } from './checker-type-nodes.js';
@@ -1599,9 +1601,33 @@ export function getContextualSignature(c: Checker, node: Node): Signature | unde
   return result;
 }
 
+/**
+ * A common constituent of an intersection of handlers has several generic overloads.
+ * Two applicable signatures with different type parameter counts survive appendSignatures
+ * (identity preserves the count, parameter count and effective rest parameter). They can
+ * never combine into one contextual signature, even under noImplicitAny. Look only at
+ * ordinary signatures so this test never forces a rest tuple's element types.
+ */
+function hasConflictingOverloads(c: Checker, t: Type, node: Node): boolean {
+  const first = typesOf(t)[0]!;
+  if (first.flags !== TypeFlags.Object || (first.objectFlags & ObjectFlags.Reference) === 0) return false;
+  const signatures = getSignaturesOfType(c, first, SignatureKind.Call);
+  if (signatures.length < 2) return false;
+  let count = -1;
+  for (const sig of signatures) {
+    if (sig.hasRestParameter() || isAritySmaller(c, sig, node)) continue;
+    if (count < 0) count = sig.typeParameters.length;
+    else if (count !== sig.typeParameters.length) return true;
+  }
+  return false;
+}
+
 /** The single call signature of `t` with at least as many parameters as `node`. */
 export function getContextualCallSignature(c: Checker, t: Type, node: Node): Signature | undefined {
-  const signatures = getSignaturesOfType(c, t, SignatureKind.Call);
+  const reduced = getReducedApparentType(c, t);
+  if (c.fastMode && (reduced.flags & TypeFlags.Intersection) !== 0 && hasConflictingOverloads(c, reduced, node))
+    return undefined;
+  const signatures = getSignaturesOfStructuredType(c, reduced, SignatureKind.Call);
   const len = signatures.length;
   if (len === 0) return undefined;
   if (len === 1) {
