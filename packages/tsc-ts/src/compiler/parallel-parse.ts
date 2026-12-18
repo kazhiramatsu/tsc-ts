@@ -155,6 +155,13 @@ export class ParallelParse {
    * reaches it once it runs. Undefined where `spawn` starts each thread itself.
    */
   together: ((workers: readonly Worker[]) => void) | undefined = undefined;
+  /**
+   * Runs the work of a parse thread on one file (read, parse, bind, the grammar checks) where the host
+   * keeps what such work allocates without tracing it, and hands it over without walking it (garnet's
+   * arenas): the file is published when the work returns. Undefined where a thread's allocations are the
+   * collector's as always (TSC_TS_ARENA=0 for that under any host).
+   */
+  scope: (<T>(work: () => T) => T) | undefined = undefined;
 }
 
 export const parallelParse = new ParallelParse();

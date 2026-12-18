@@ -4,8 +4,9 @@
  * returns their bound source files, published, with the files they add.
  */
 import { publish } from '@scriptc/threads';
-import { type ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
+import { ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
 import { bindSourceFile } from './binder.js';
+import { forgetRangeScannerFile } from './binder-utilities.js';
 import { checkGrammarSourceFileInParseThread } from './checker-grammar.js';
 import { useThreadTextCaches } from './diagnostics.js';
 import { CompilerHost, FileLoader } from './file-loader.js';
@@ -20,8 +21,9 @@ import {
   PackageJsonLookups,
   PreparedBatch,
   PreparedFile,
+  parallelParse,
 } from './parallel-parse.js';
-import { parseSourceFile } from './parser.js';
+import { forgetLazyJSDocFile, parseSourceFile } from './parser.js';
 import { mark, markAt, timeline } from './timeline.js';
 import type { ParsedCommandLine } from './tsconfig.js';
 
@@ -51,37 +53,22 @@ class PreparingHost extends CompilerHost {
     path: string,
     externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
   ): SourceFile | undefined {
-    const t0 = timeline ? performance.now() : 0;
-    const text = this.fs.readFile(fileName);
-    if (text === undefined) return undefined;
-    const t1 = timeline ? performance.now() : 0;
-    const file = parseSourceFile(
-      fileName,
-      text,
-      new ParseOptions(path, ScriptKind.Unknown, externalModuleIndicatorOptions),
-    );
-    const t2 = timeline ? performance.now() : 0;
-    bindSourceFile(file);
-    // The checker does not check the declaration files `skipLibCheck` names, so it does not walk their
-    // grammar either. The walk reads the metadata the loader computed for the file, which is the one the
-    // checking thread reads it with, so it looks up no package.json the load has not looked up.
-    const metadata = this.loadingSourceFileMetadata;
-    if (this.grammarChecks && metadata !== undefined && !(this.options.skipLibCheck === true && file.isDeclarationFile))
-      checkGrammarSourceFileInParseThread(file, this.options, metadata);
-    // Published now, while its nodes are in cache: the chunk's publish (`ParseThread.load`) then skips
-    // them, where walking the whole chunk's files at once reads each node from memory again.
-    publish(file);
-    if (timeline) {
-      const t3 = performance.now();
-      this.readMs += t1 - t0;
-      this.parseMs += t2 - t1;
-      this.bindMs += t3 - t2;
-      if (t3 - t0 >= 10)
-        markAt(
-          t0,
-          `file read ${(t1 - t0).toFixed(1)} parse ${(t2 - t1).toFixed(1)} bind ${(t3 - t2).toFixed(1)} ${text.length} ${fileName}`,
-        );
-    }
+    // The file's text, tree and symbols are made in one scope of the host's, where it has one
+    // (`ParallelParse.scope`): they all outlive the thread, and nothing of them is written later.
+    const scope = parallelParse.scope;
+    const file =
+      scope === undefined
+        ? this.parsed(fileName, path, externalModuleIndicatorOptions, false)
+        : scope(() => {
+            const made = this.parsed(fileName, path, externalModuleIndicatorOptions, true);
+            // What the work makes for itself on first use and keeps between files (the scanner that finds a
+            // diagnostic's range, the parser of lazily read JSDoc) is the scope's too, and nothing of a
+            // scope is written once it has ended: the next file makes its own.
+            forgetRangeScannerFile();
+            forgetLazyJSDocFile();
+            return made;
+          });
+    if (file === undefined) return undefined;
     const version = this.computesVersions ? computeHash(file.text) : '';
     this.prepared.push(
       new PreparedFile(
@@ -93,6 +80,55 @@ class PreparingHost extends CompilerHost {
         version,
       ),
     );
+    return file;
+  }
+
+  /** The file read, parsed, bound and checked for its grammar; `scoped` in a scope that publishes it. */
+  private parsed(
+    fileName: string,
+    path: string,
+    externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
+    scoped: boolean,
+  ): SourceFile | undefined {
+    const t0 = timeline ? performance.now() : 0;
+    const text = this.fs.readFile(fileName);
+    if (text === undefined) return undefined;
+    const t1 = timeline ? performance.now() : 0;
+    const file = parseSourceFile(
+      fileName,
+      text,
+      // In a scope the file keeps options made with it, not the loader's object, which is not the scope's.
+      new ParseOptions(
+        path,
+        ScriptKind.Unknown,
+        scoped
+          ? new ExternalModuleIndicatorOptions(externalModuleIndicatorOptions.jsx, externalModuleIndicatorOptions.force)
+          : externalModuleIndicatorOptions,
+      ),
+    );
+    const t2 = timeline ? performance.now() : 0;
+    bindSourceFile(file);
+    // The checker does not check the declaration files `skipLibCheck` names, so it does not walk their
+    // grammar either. The walk reads the metadata the loader computed for the file, which is the one the
+    // checking thread reads it with, so it looks up no package.json the load has not looked up.
+    const metadata = this.loadingSourceFileMetadata;
+    if (this.grammarChecks && metadata !== undefined && !(this.options.skipLibCheck === true && file.isDeclarationFile))
+      checkGrammarSourceFileInParseThread(file, this.options, metadata);
+    // Published now, while its nodes are in cache: the chunk's publish (`ParseThread.load`) then skips
+    // them, where walking the whole chunk's files at once reads each node from memory again. A scope
+    // publishes what was made in it when it ends, without a walk.
+    if (!scoped) publish(file);
+    if (timeline) {
+      const t3 = performance.now();
+      this.readMs += t1 - t0;
+      this.parseMs += t2 - t1;
+      this.bindMs += t3 - t2;
+      if (t3 - t0 >= 10)
+        markAt(
+          t0,
+          `file read ${(t1 - t0).toFixed(1)} parse ${(t2 - t1).toFixed(1)} bind ${(t3 - t2).toFixed(1)} ${text.length} ${fileName}`,
+        );
+    }
     return file;
   }
 }

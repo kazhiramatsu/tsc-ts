@@ -22,13 +22,15 @@ export type ApiServer = (args: string[], defaultLibraryPath: string) => number;
 
 /**
  * Runs the command line in `args`; `spawnThread` starts a worker that runs this executable's entry again,
- * or with `together` makes one that `together` starts with others (`startThreads`).
+ * or with `together` makes one that `together` starts with others; `scope` is where a parse thread works on a
+ * file (`startThreads`).
  */
 // oxfmt-ignore
 export function runEntry( // scriptc-allow SC6107 the callback comes from the Node worker runtime
   spawnThread: (data: ThreadData, together?: boolean) => Worker,
   apiServer: ApiServer | undefined,
   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
+  scope: (<T>(work: () => T) => T) | undefined = undefined,
 ): void {
 
   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
@@ -61,7 +63,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
   const serves = apiServer !== undefined && args[0] === '--api';
   // The API serves each file's tree and symbols: it parses every library.
   if (serves) setLazyLibrariesAllowed(false);
-  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together);
+  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope);
   const status = doctor
     ? runDoctor(args.slice(1))
     : serves

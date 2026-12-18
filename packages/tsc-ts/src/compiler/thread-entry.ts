@@ -103,12 +103,14 @@ export function startThreads(
   drivers: ThreadDrivers,
   args: readonly string[],
   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
+  scope: (<T>(work: () => T) => T) | undefined = undefined,
 ): void {
   parallelCheck.writer = drivers.outputWriter();
   // Where the threads of one kind can be started together (`together`), the parse threads and the
   // checker threads are made unstarted and started by the session that made them all.
   parallelCheck.together = together;
   parallelParse.together = together;
+  if (process.env.TSC_TS_ARENA !== '0') parallelParse.scope = scope;
   const unstarted = together !== undefined;
   parallelCheck.spawn = (
     program,
