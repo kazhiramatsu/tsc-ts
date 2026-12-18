@@ -36,8 +36,16 @@ export const enum FlowFlags {
   Condition = TrueCondition | FalseCondition,
 }
 
+/**
+ * Per-process monotonic hash number for flow nodes, used to index a checker's exact flow memo
+ * (`FlowMemoEntry`). Stored in its own int32 field, which fits in the existing 4-byte tail padding
+ * of a compact FlowNode cell without changing `flags`.
+ */
+let lastFlowNodeNumber = 0;
+
 export class FlowNode implements ProgramLifetime {
   flags: FlowFlags;
+  readonly memoHash: number;
   /** The assignment, condition, call or function this node is about. */
   node: Node | undefined;
   /** What runs before this node, for all but labels. */
@@ -46,7 +54,9 @@ export class FlowNode implements ProgramLifetime {
   antecedents: FlowNode[] | undefined;
 
   constructor(flags: FlowFlags, node: Node | undefined, antecedent: FlowNode | undefined) {
+    lastFlowNodeNumber = (lastFlowNodeNumber + 1) | 0;
     this.flags = flags;
+    this.memoHash = lastFlowNodeNumber;
     this.node = node;
     this.antecedent = antecedent;
     this.antecedents = undefined;

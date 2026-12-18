@@ -2245,7 +2245,10 @@ export function findResolutionCycleStartIndex(
 ): number {
   for (let i = c.resolutionDepth - 1; i >= c.resolutionStart; i--) {
     if (resolutionHasProperty(c, c.resolutionTargets[i]!, c.resolutionPropertyNames[i]!)) return -1;
-    if (c.resolutionTargets[i]! === target && c.resolutionPropertyNames[i]! === propertyName) return i;
+    if (c.resolutionTargets[i]! === target && c.resolutionPropertyNames[i]! === propertyName) {
+      c.flowTransients++;
+      return i;
+    }
   }
   return -1;
 }

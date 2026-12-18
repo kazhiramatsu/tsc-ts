@@ -281,6 +281,7 @@ export function checkExpressionEx(c: Checker, node: Node, checkMode: CheckMode):
   const saveCurrentNode = c.currentNode;
   c.currentNode = node;
   c.instantiationCount = 0;
+  c.flowInstResets++;
   const t = instantiateTypeWithSingleGenericCallSignature(
     c,
     node,
@@ -289,7 +290,10 @@ export function checkExpressionEx(c: Checker, node: Node, checkMode: CheckMode):
   );
   if (isConstEnumObjectTypeLocal(t)) checkConstEnumAccess(c, node, t);
   c.currentNode = saveCurrentNode;
-  if (recordable) c.exprCheckRecord.set(node.id, checkMode, t);
+  if (recordable) {
+    c.exprCheckRecord.set(node.id, checkMode, t);
+    c.flowOneShotWrites++;
+  }
   return t;
 }
 
@@ -344,11 +348,14 @@ export function checkExpressionCached(c: Checker, node: Node): Type {
     // have transient types: loops being analyzed start over.
     const saveFlowLoopStack = c.flowLoopStack;
     const saveFlowTypeCache = c.flowTypeCache;
+    const saveFlowCacheCount = c.flowCacheCount;
     if (saveFlowLoopStack.length !== 0) c.flowLoopStack = [];
     c.flowTypeCache = undefined;
     type = checkExpression(c, node);
     c.resolvedTypes.set(node.id, type);
+    c.flowOneShotWrites++;
     c.flowTypeCache = saveFlowTypeCache;
+    c.flowCacheCount = saveFlowCacheCount;
     c.flowLoopStack = saveFlowLoopStack;
   }
   return type;
@@ -359,12 +366,24 @@ export function getTypeOfExpression(c: Checker, node: Node): Type {
   const quickType = getQuickTypeOfExpression(c, node);
   if (quickType !== undefined) return quickType;
   const cachedType = c.flowTypeCache?.get(node);
-  if (cachedType !== undefined) return cachedType;
+  if (cachedType !== undefined) {
+    c.flowTransients++;
+    return cachedType;
+  }
   const startInvocationCount = c.flowInvocationCount;
   const t = checkExpressionEx(c, node, CheckMode.TypeOnly);
   if (c.flowInvocationCount !== startInvocationCount) {
     if (c.flowTypeCache === undefined) c.flowTypeCache = new Map<Node, Type>();
     c.flowTypeCache.set(node, t);
+    const idx = c.flowCacheCount;
+    if (idx < c.flowCacheNodes.length) {
+      c.flowCacheNodes[idx] = node;
+      c.flowCacheTypes[idx] = t;
+    } else {
+      c.flowCacheNodes.push(node);
+      c.flowCacheTypes.push(t);
+    }
+    c.flowCacheCount = idx + 1;
   }
   return t;
 }

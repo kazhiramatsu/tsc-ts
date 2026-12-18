@@ -1685,10 +1685,9 @@ export function getContextualJsxElementAttributesType(
     const index = findContextualNode(c, node.parent!, contextFlags === ContextFlags.None);
     if (index >= 0) return c.inferenceCaches.contextualTypes[index];
   }
-  const signature =
-    c.resolvedSignatures.get(node.id) === c.resolvingSignature
-      ? c.resolvingSignature
-      : getResolvedJsxSignature(c, node);
+  const resolving = c.resolvedSignatures.get(node.id) === c.resolvingSignature;
+  if (resolving) c.flowTransients++;
+  const signature = resolving ? c.resolvingSignature : getResolvedJsxSignature(c, node);
   return getEffectiveFirstArgumentForJsxSignature(c, signature, node);
 }
 

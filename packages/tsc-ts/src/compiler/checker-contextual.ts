@@ -347,11 +347,13 @@ export function pushInferenceContext(c: Checker, node: Node, context: InferenceC
     caches.inferenceContexts.push(context);
   }
   caches.inferenceDepth = depth + 1;
+  if (context !== undefined) caches.activeInferenceCount++;
 }
 
 export function popInferenceContext(c: Checker): void {
   const caches = c.inferenceCaches;
   const depth = caches.inferenceDepth - 1;
+  if (caches.inferenceContexts[depth] !== undefined) caches.activeInferenceCount--;
   // The context is released when popped; the node slot stays until it is reused.
   caches.inferenceContexts[depth] = undefined;
   caches.inferenceDepth = depth;

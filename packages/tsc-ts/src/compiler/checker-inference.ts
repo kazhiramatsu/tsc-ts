@@ -2888,6 +2888,8 @@ export class InferenceCaches {
   readonly inferenceNodes: Node[] = [];
   readonly inferenceContexts: (InferenceContext | undefined)[] = [];
   inferenceDepth = 0;
+  /** Number of non-undefined inference contexts currently in `inferenceContexts[0..inferenceDepth-1]`. */
+  activeInferenceCount = 0;
   readonly optionalCallSignatures = new Map<Signature, Map<string, Signature>>();
   readonly discriminatedContextualTypes = new Map<string, Type>();
   /** `discriminatedContextualTypes` by node and type id packed into one number, when they fit. */

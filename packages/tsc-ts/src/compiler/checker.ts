@@ -130,7 +130,13 @@ import {
 import { TypeNodeVisitor, checkSourceFile, produceDeferredDiagnostics } from './checker-source-file.js';
 import { checkObjectLiteralDeprecations } from './checker-deprecation.js';
 import { InferenceCaches } from './checker-inference.js';
-import { AssignmentMarker, type FlowLoopInfo, type FlowState, type FlowWalk } from './checker-narrowing.js';
+import {
+  AssignmentMarker,
+  type FlowLoopInfo,
+  type FlowMemoEntry,
+  type FlowState,
+  type FlowWalk,
+} from './checker-narrowing.js';
 import type { FlowNode, FlowReduceLabel } from './flow.js';
 import { JsxState } from './checker-jsx.js';
 import type { IterationTypes } from './checker-iteration.js';
@@ -770,7 +776,31 @@ export class Checker implements TypeChecking {
   readonly sharedFlowNodes: FlowNode[] = [];
   readonly sharedFlowTypes: Type[] = [];
   readonly sharedFlowIncomplete: boolean[] = [];
+  /** Whether the frame that cached each shared flow node was pure (safe for enclosing flow-memo frames). */
+  readonly sharedFlowPure: boolean[] = [];
   sharedFlowCount = 0;
+  /** Counts incomplete or negative-height `sharedFlow` pushes, for O(1) purity checks. */
+  sharedFlowDirtyCount = 0;
+  /** Exact per-checker flow memo (`FlowMemoEntry`, checker-narrowing.ts): empty until first use. */
+  readonly flowMemo: FlowMemoEntry[] = [];
+  /** Generation of the in-place `sharedFlow*` and `memoCache*` slabs referenced by `flowMemo`. */
+  flowMemoGen = 1;
+  /**
+   * Counts transient state reads during flow analysis: resolving/deferred signatures,
+   * resolution cycles, `flowTypeCache` reads, and non-kept shared flow hits.
+   */
+  flowTransients = 0;
+  /** Counts one-shot cache writes during flow analysis (rejects keeping the frame without blocking the walk). */
+  flowOneShotWrites = 0;
+  /** Counts `checkExpressionEx` resets of `instantiationCount = 0`, replayed on flow-memo hits. */
+  flowInstResets = 0;
+  /** Writes to `flowTypeCache` during the current flow walk, and the slab kept for flow-memo hits. */
+  readonly flowCacheNodes: Node[] = [];
+  readonly flowCacheTypes: Type[] = [];
+  flowCacheCount = 0;
+  readonly memoCacheNodes: Node[] = [];
+  readonly memoCacheTypes: Type[] = [];
+  memoCacheCount = 0;
   /**
    * For each walk in progress, by its depth (`flowStateDepth`), once it has cached
    * `sharedFlowIndexThreshold` shared nodes: the index of each node's first entry in the cache above.
@@ -1330,6 +1360,17 @@ export function disposeChecker(c: Checker): void {
   c.patternAmbientModuleAugmentationTargets.clear();
   c.moduleImportAttributesTypes.clear();
   c.sharedFlowTypes.length = 0;
+  c.sharedFlowNodes.length = 0;
+  c.sharedFlowIncomplete.length = 0;
+  c.sharedFlowPure.length = 0;
+  c.sharedFlowCount = 0;
+  c.flowMemo.length = 0;
+  c.flowCacheNodes.length = 0;
+  c.flowCacheTypes.length = 0;
+  c.flowCacheCount = 0;
+  c.memoCacheNodes.length = 0;
+  c.memoCacheTypes.length = 0;
+  c.memoCacheCount = 0;
   c.relationComparers = [];
   c.inferenceCaches.unstartedInferences.clear();
 }

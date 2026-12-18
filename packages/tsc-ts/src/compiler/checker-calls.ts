@@ -323,6 +323,7 @@ export function checkTaggedTemplateExpression(c: Checker, node: Node, checkMode:
 export function getResolvedSignature(c: Checker, node: Node, checkMode: CheckMode): Signature {
   const cached = c.resolvedSignatures.get(node.id);
   if (cached !== undefined && cached !== c.resolvingSignature) return cached;
+  if (cached !== undefined) c.flowTransients++;
   const saveResolutionStart = c.resolutionStart;
   // Reset the resolution stack so inverted requests retry with the resolving marker in place.
   if (cached === undefined) c.resolutionStart = c.resolutionDepth;
@@ -335,15 +336,18 @@ export function getResolvedSignature(c: Checker, node: Node, checkMode: CheckMod
     if (c.resolvedSignatures.get(node.id) !== c.resolvingSignature) result = c.resolvedSignatures.get(node.id)!;
     // Results computed during loop analysis may rest on transient flow types.
     c.resolvedSignatures.set(node.id, c.flowLoopStack.length === 0 ? result : cached);
-  }
+    if (cached === undefined) c.flowOneShotWrites++;
+  } else c.flowTransients++;
   return result;
 }
 
 /** The signature argument contextual types come from while `call` is checked. */
 export function resolveCallSignatureForContext(c: Checker, call: Node): Signature {
-  return c.resolvedSignatures.get(call.id) === c.resolvingSignature
-    ? c.resolvingSignature
-    : getResolvedSignature(c, call, CheckMode.Normal);
+  if (c.resolvedSignatures.get(call.id) === c.resolvingSignature) {
+    c.flowTransients++;
+    return c.resolvingSignature;
+  }
+  return getResolvedSignature(c, call, CheckMode.Normal);
 }
 
 function resolveSignature(c: Checker, node: Node, checkMode: CheckMode): Signature {
