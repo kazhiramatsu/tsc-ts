@@ -1091,6 +1091,14 @@ export const staticSchedule = -3;
 export const helpedSchedule = -4;
 
 /**
+ * The `heavy` header word of the `--fast` locality schedule (ported from `tsc-rs` `shard.rs`):
+ * each checker takes its own lane from the front (heavy & high-taker-cost files first, light
+ * files in program order) and when empty steals one file at a time from the back of the fullest
+ * admitted lane, with at most 1 thief per victim lane and sticky-victim stay at 8..15 checkers.
+ */
+export const fastLocalitySchedule = -5;
+
+/**
  * Whether a check that may take files in any order (`dynamicCheck`) starts on the fixed ranges with help
  * instead of the shared queue (TSC_TS_CHECK_HELPED=0 for the queue). What the two report is the same;
  * the difference is a program with an instantiation limit: the queue's round is thrown away at the hit
@@ -1108,10 +1116,10 @@ function hostTakesHelp(): boolean {
   return parallelCheck.together !== undefined;
 }
 
-export function newSchedule(count: number, positions = 0, libraries = 0, references = 0): SharedArrayBuffer {
+export function newSchedule(count: number, positions = 0, libraries = 0, references = 0, extra = 0): SharedArrayBuffer {
   const words = (libraries + 31) >> 5;
   const plan = positions === 0 ? 0 : 3 * positions + 1 + references + libraries + count * words;
-  const buffer = new SharedArrayBuffer(4 * (scheduleHeader + 3 * count + 1 + plan + 1));
+  const buffer = new SharedArrayBuffer(4 * (scheduleHeader + 3 * count + 1 + plan + extra + 1));
   const schedule = new Int32Array(buffer);
   schedule[3] = count;
   if (positions > 0) {
@@ -1166,6 +1174,11 @@ export class SchedulePlan {
 
   /** The start of the libraries of `position` in the references (`referenceStart(position + 1)` is its end). */
   referenceStart(position: number): number {
+    return this.data[this.layout.starts - this.layout.lengths + position]!;
+  }
+
+  /** Prefix scheduling weight of positions `[0..position)` in `fastLocalitySchedule`. */
+  weightBefore(position: number): number {
     return this.data[this.layout.starts - this.layout.lengths + position]!;
   }
 
@@ -1251,6 +1264,7 @@ export function takePosition(
   const heavy = Atomics.load(schedule, 2);
   if (heavy === staticSchedule) return takeOwnPosition(schedule, index);
   if (heavy === helpedSchedule) return takeHelpedPosition(schedule, index, plan);
+  if (heavy === fastLocalitySchedule) return takeFastLocalityPosition(schedule, index, plan);
   if (heavy < 0) {
     const k = Atomics.add(schedule, 0, 1);
     return k < length ? k : -1;
@@ -1334,6 +1348,135 @@ function takeHelpedPosition(schedule: Int32Array, index: number, plan: ScheduleP
   markResolved(schedule, plan, index, lo);
   Atomics.store(schedule, 1, 0);
   return lo;
+}
+
+interface FastLocalityCursor {
+  buf: SharedArrayBuffer | undefined;
+  lane: number;
+  last: number;
+}
+
+/** Per-checker stealing cursor for `fastLocalitySchedule` (mirrors `tsc-rs` `TakeCursor`). */
+const fastLocalityCursors = new Map<number, FastLocalityCursor>();
+
+/**
+ * The next position for checker `index` under `fastLocalitySchedule` (ported from `tsc-rs`
+ * `shard.rs::ShardFileQueue::next_fixture`): takes from the front of its own lane, and once empty
+ * steals one file at a time from the back of the fullest admitted lane. Between 8 and 15 checkers,
+ * at most one thief takes from a given victim lane at a time and stays with that lane until empty.
+ */
+function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: SchedulePlan | undefined): number {
+  while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
+    // Another checker is taking a file.
+  }
+  const own = scheduleHeader + 2 * index;
+  const ownLo = Atomics.load(schedule, own);
+  const ownHi = Atomics.load(schedule, own + 1);
+  if (ownLo < ownHi) {
+    Atomics.store(schedule, own, ownLo + 1);
+    Atomics.store(schedule, 1, 0);
+    return ownLo;
+  }
+  const count = Atomics.load(schedule, 3);
+  const positions = Atomics.load(schedule, 4);
+  const ownerBase = plan !== undefined ? plan.layout.resolved : -1;
+  const retireFlags = retirementAt(schedule) + 1;
+  const takerLimit = count >= 8 && count < 16 ? 1 : 0;
+  const stays = count >= 8 && count < 16;
+  const sticky = count >= 16 || (count >= 8 && positions >= 24_000);
+  let cursor = fastLocalityCursors.get(index);
+  if (cursor === undefined) {
+    cursor = { buf: schedule.buffer as SharedArrayBuffer, lane: -1, last: -1 };
+    fastLocalityCursors.set(index, cursor);
+  } else if (cursor.buf !== schedule.buffer) {
+    cursor.buf = schedule.buffer as SharedArrayBuffer;
+    cursor.lane = -1;
+    cursor.last = -1;
+  }
+  const leave = (): void => {
+    if (cursor!.lane >= 0 && takerLimit > 0 && ownerBase >= 0) {
+      if (Atomics.load(schedule, ownerBase + cursor!.lane) === index) {
+        Atomics.store(schedule, ownerBase + cursor!.lane, -1);
+      }
+      cursor!.lane = -1;
+    }
+  };
+  const admits = (v: number): boolean => {
+    if (takerLimit === 0 || ownerBase < 0) return true;
+    if (Atomics.load(schedule, retireFlags + v) !== 0) return true;
+    const owner = Atomics.load(schedule, ownerBase + v);
+    if (owner === -1 || owner === index) return true;
+    return Atomics.load(schedule, retireFlags + owner) !== 0;
+  };
+  const takeable = (v: number): number => {
+    const at = scheduleHeader + 2 * v;
+    const lo = Atomics.load(schedule, at);
+    const hi = Atomics.load(schedule, at + 1);
+    if (lo >= hi) return 0;
+    if (plan === undefined) return hi - lo;
+    const w = plan.weightBefore(hi) - plan.weightBefore(lo);
+    return w > 0 ? w : 1;
+  };
+  let bestLane = -1;
+  let bestLeft = 0;
+  for (let v = 0; v < count; v++) {
+    if (v === index || !admits(v)) continue;
+    const left = takeable(v);
+    if (left > bestLeft) {
+      bestLeft = left;
+      bestLane = v;
+    }
+  }
+  let overflowSteal = false;
+  if (bestLane < 0) {
+    // Tail-drain fallback: every remaining non-empty lane already has its primary thief.
+    // Rather than retiring idle while straggler lanes finish, help drain the fullest lane
+    // from the back without displacing its primary thief's `takerOwner` slot.
+    for (let v = 0; v < count; v++) {
+      if (v === index) continue;
+      const left = takeable(v);
+      if (left > bestLeft) {
+        bestLeft = left;
+        bestLane = v;
+      }
+    }
+    if (bestLane < 0) {
+      leave();
+      Atomics.store(schedule, 1, 0);
+      return -1;
+    }
+    overflowSteal = true;
+  }
+  let from = bestLane;
+  if (!overflowSteal && (sticky || stays) && cursor.last >= 0 && cursor.last !== index) {
+    const last = cursor.last;
+    if (admits(last)) {
+      const lastLeft = takeable(last);
+      if ((sticky && lastLeft * 2 >= bestLeft) || (stays && lastLeft > 0)) {
+        from = last;
+      }
+    }
+  }
+  if (!overflowSteal && (sticky || stays)) cursor.last = from;
+  if (overflowSteal) {
+    leave();
+  } else if (from !== cursor.lane) {
+    leave();
+    if (takerLimit > 0 && ownerBase >= 0 && Atomics.load(schedule, retireFlags + from) === 0) {
+      Atomics.store(schedule, ownerBase + from, index);
+      cursor.lane = from;
+    }
+  }
+  const at = scheduleHeader + 2 * from;
+  const lo = Atomics.load(schedule, at);
+  const hi = Atomics.load(schedule, at + 1) - 1;
+  Atomics.store(schedule, at + 1, hi);
+  if (hi <= lo) leave();
+  Atomics.store(schedule, 1, 0);
+  if (traceSteals) {
+    process.stderr.write(`checkers: fast-steal ${index} from ${from} pos ${hi} (${hi - lo} left)\n`);
+  }
+  return hi;
 }
 
 /**
@@ -1585,6 +1728,18 @@ export class CheckPlan {
 
 /** The shared schedule of `plan` for `count` checkers. */
 export function scheduleOf(plan: CheckPlan, count: number): SharedArrayBuffer {
+  if (plan.heavy === fastLocalitySchedule) {
+    const positions = plan.order.length;
+    const buffer = newSchedule(count, positions, 0, 0, count);
+    const schedule = new Int32Array(buffer);
+    const layout = new PlanLayout(schedule);
+    const wb = plan.lengths;
+    for (let p = 0; p <= positions; p++) schedule[layout.starts + p] = wb[p]!;
+    for (let c = 0; c < count; c++) schedule[layout.resolved + c] = -1;
+    Atomics.store(schedule, 2, fastLocalitySchedule);
+    for (let k = 0; k < plan.ranges.length; k++) Atomics.store(schedule, scheduleHeader + k, plan.ranges[k]!);
+    return buffer;
+  }
   const buffer = newSchedule(count, plan.lengths.length, plan.libraryCosts.length, plan.references);
   const schedule = new Int32Array(buffer);
   if (plan.lengths.length > 0)
@@ -1768,7 +1923,7 @@ export function rangeUnits(
       mode === 'all' ? count : Math.min(rangesPerChecker * count, Math.ceil((rangesPerShare * cost[i]!) / share)),
     );
     if (n < 2) continue;
-    const text = file.text.length;
+    const text = file.end;
     let start = 0;
     for (let r = 1; r <= n && start < statements.length; r++) {
       let end = statements.length;
@@ -1787,7 +1942,7 @@ export function rangeUnits(
 /** The estimated cost of range `u` of `units`, its file's share by text. */
 function unitCost(checked: CheckedProgram, costs: CheckCosts, units: readonly number[], u: number): number {
   const file = checked.program.getSourceFiles()[units[3 * u]!]!;
-  return (costs.cost[units[3 * u]!]! * unitLength(file, units, u)) / Math.max(1, file.text.length);
+  return (costs.cost[units[3 * u]!]! * unitLength(file, units, u)) / Math.max(1, file.end);
 }
 
 /** The text length of the statements of range `u` of `units` of `file`. */
@@ -1964,16 +2119,78 @@ function planDirectStaticSchedule(checked: CheckedProgram, count: number, checke
   return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
 }
 
+function popcount32(x: number): number {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24) | 0;
+}
+
 /**
- * Locality-grouped static schedule (`--fast` mode): assigns directory subtrees to checkers with
- * `localityCheckerAssociation` and orders each checker's range costliest-first so heavy files start
- * immediately and cheap files sit at the tail for work stealing.
+ * Port of `tsc-rs` `shard.rs::takers_costs`: what each checked file would cost a checker of another
+ * lane that steals it, beyond its own placement weight — the node counts of the direct non-declaration
+ * source files it imports, weighted by the share of other lanes that do not already hold them.
+ */
+function takersCosts(
+  laneOf: Int32Array,
+  checkedOrder: readonly number[],
+  targets: readonly (readonly number[])[],
+  files: readonly SourceFile[],
+  lanes: number,
+): Float64Array {
+  const nFiles = files.length;
+  const costs = new Float64Array(nFiles);
+  if (lanes < 2 || lanes > 64 || targets.length !== nFiles) return costs;
+  const holdersLo = new Uint32Array(nFiles);
+  const holdersHi = new Uint32Array(nFiles);
+  for (let k = 0; k < checkedOrder.length; k++) {
+    const file = checkedOrder[k]!;
+    const lane = laneOf[file]!;
+    if (lane < 32) {
+      const bit = 1 << lane;
+      holdersLo[file] = holdersLo[file]! | bit;
+      const tList = targets[file]!;
+      for (let j = 0; j < tList.length; j++) {
+        const t = tList[j]!;
+        holdersLo[t] = holdersLo[t]! | bit;
+      }
+    } else {
+      const bit = 1 << (lane - 32);
+      holdersHi[file] = holdersHi[file]! | bit;
+      const tList = targets[file]!;
+      for (let j = 0; j < tList.length; j++) {
+        const t = tList[j]!;
+        holdersHi[t] = holdersHi[t]! | bit;
+      }
+    }
+  }
+  const others = lanes - 1;
+  for (let k = 0; k < checkedOrder.length; k++) {
+    const file = checkedOrder[k]!;
+    const tList = targets[file]!;
+    let sum = 0;
+    for (let j = 0; j < tList.length; j++) {
+      const t = tList[j]!;
+      if (t === file || files[t]!.isDeclarationFile) continue;
+      const heldBy = popcount32(holdersLo[t]!) + popcount32(holdersHi[t]!);
+      const without = lanes - heldBy;
+      sum += Math.floor((files[t]!.nodeCount * without) / others);
+    }
+    costs[file] = sum;
+  }
+  return costs;
+}
+
+/**
+ * Locality-grouped `--fast` schedule (ported from `tsc-rs` `shard.rs`): assigns directory subtrees
+ * with module-worth FENNEL + 3 refinement passes + oversized isolation (`localityCheckerAssociation`),
+ * then orders each lane heavy-and-high-taker-cost-first (`orderKey = weight + takersCost > share / 200`)
+ * followed by light files in program order so the back of each lane is one cheap contiguous region
+ * for 1-file-at-a-time back stealing (`takeFastLocalityPosition`).
  */
 function planLocalityStaticSchedule(
   checked: CheckedProgram,
   count: number,
   checkedOrder: readonly number[],
-  costs: CheckCosts | undefined,
 ): CheckPlan {
   const ranges: number[] = [];
   if (count <= 1 || checkedOrder.length === 0) {
@@ -1981,44 +2198,18 @@ function planLocalityStaticSchedule(
     for (let c = 0; c < count; c++) ranges.push(0, order.length);
     return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
   }
+  const files = checked.program.getSourceFiles();
   const association = localityCheckerAssociation(checked.program, count, checkedOrder);
+  const weights = association.weights;
   const members: number[][] = [];
   for (let c = 0; c < count; c++) members.push([]);
   for (let k = 0; k < checkedOrder.length; k++) {
     const i = checkedOrder[k]!;
     members[association.checkers[i]!]!.push(i);
   }
-  const len = textLengths(checked.program);
-  const smallProject = checkedOrder.length < 250;
-  const fileCost = costs !== undefined ? costs.cost : len;
-  const fileImp = costs !== undefined ? costs.imports : undefined;
-  const weight: number[] = [];
-  for (let i = 0; i < len.length; i++) weight.push(0);
-  let totalW = 0;
-  let totalLen = 0;
-  for (let k = 0; k < checkedOrder.length; k++) {
-    const idx = checkedOrder[k]!;
-    let w = fileCost[idx]!;
-    const fl = len[idx]!;
-    if (smallProject && fileImp !== undefined) {
-      const imps = fileImp[idx];
-      if (imps !== undefined) {
-        for (let j = 0; j < imps.length; j++) w += 0.5 * len[imps[j]!]!;
-      }
-    }
-    weight[idx] = w;
-    totalW += w;
-    totalLen += fl;
-  }
-  // Move truly heavy and tail-risk files (>= 1.15x avg on large projects, >= 2.0x on small projects)
-  // ahead of program order within each warm directory bucket so dense test/type files start at t=0
-  // rather than creating straggler tails, while keeping warm locality on normal files.
-  const heavyFactor = smallProject ? 2.0 : 1.15;
-  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * heavyFactor) / checkedOrder.length);
-  const heavyLenThreshold = (totalLen * heavyFactor) / checkedOrder.length;
-  // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
-  // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
-  if (smallProject) {
+  // On small projects, place the heaviest lane on c0 (main thread / P-core) before computing
+  // taker costs so the critical file starts immediately.
+  if (checkedOrder.length < 250) {
     const bucketOrder: number[] = [];
     const bucketMax: number[] = [];
     const bucketSum: number[] = [];
@@ -2028,7 +2219,7 @@ function planLocalityStaticSchedule(
       let sm = 0;
       const list = members[c]!;
       for (let k = 0; k < list.length; k++) {
-        const v = weight[list[k]!]!;
+        const v = weights[list[k]!]!;
         if (v > mx) mx = v;
         sm += v;
       }
@@ -2036,10 +2227,28 @@ function planLocalityStaticSchedule(
       bucketSum.push(sm);
     }
     bucketOrder.sort((a, b) => bucketMax[b]! - bucketMax[a]! || bucketSum[b]! - bucketSum[a]! || a - b);
+    const remap = new Int32Array(count);
     const sortedMembers: number[][] = [];
-    for (let c = 0; c < count; c++) sortedMembers.push(members[bucketOrder[c]!]!);
+    for (let c = 0; c < count; c++) {
+      const old = bucketOrder[c]!;
+      remap[old] = c;
+      sortedMembers.push(members[old]!);
+    }
     for (let c = 0; c < count; c++) members[c] = sortedMembers[c]!;
+    for (let k = 0; k < checkedOrder.length; k++) {
+      const i = checkedOrder[k]!;
+      association.checkers[i] = remap[association.checkers[i]!]!;
+    }
   }
+  const tCosts = takersCosts(association.checkers, checkedOrder, association.targets, files, count);
+  let totalW = 0;
+  let active = 0;
+  for (let c = 0; c < count; c++) {
+    const list = members[c]!;
+    if (list.length > 0) active++;
+    for (let k = 0; k < list.length; k++) totalW += weights[list[k]!]!;
+  }
+  const heavyAbove = totalW / (Math.max(active, 1) * 200);
   const order: number[] = [];
   for (let c = 0; c < count; c++) {
     const list = members[c]!;
@@ -2049,10 +2258,12 @@ function planLocalityStaticSchedule(
       const light: number[] = [];
       for (let k = 0; k < list.length; k++) {
         const idx = list[k]!;
-        if (weight[idx]! > heavyThreshold || len[idx]! > heavyLenThreshold) heavy.push(idx);
+        if (weights[idx]! + tCosts[idx]! > heavyAbove) heavy.push(idx);
         else light.push(idx);
       }
-      if (heavy.length > 1) heavy.sort((a, b) => weight[b]! - weight[a]! || a - b);
+      if (heavy.length > 1) {
+        heavy.sort((a, b) => weights[b]! + tCosts[b]! - (weights[a]! + tCosts[a]!) || a - b);
+      }
       if (light.length > 1) light.sort((a, b) => a - b);
       for (let k = 0; k < heavy.length; k++) order.push(heavy[k]!);
       for (let k = 0; k < light.length; k++) order.push(light[k]!);
@@ -2061,7 +2272,15 @@ function planLocalityStaticSchedule(
     }
     ranges.push(start, order.length);
   }
-  return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
+  // Prefix scheduling weights scaled to fit signed Int32 (`SchedulePlan.weightBefore`).
+  const scale = totalW > 1_000_000_000 ? 1_000_000_000 / totalW : 1;
+  const weightsBefore: number[] = [0];
+  let acc = 0;
+  for (let p = 0; p < order.length; p++) {
+    acc += weights[order[p]!]! * scale;
+    weightsBefore.push(Math.round(acc) | 0);
+  }
+  return new CheckPlan(order, fastLocalitySchedule, ranges, weightsBefore, [], [], 0, [], [], false);
 }
 
 /** Fixes each checked file's checker and its place in program order before any checker starts. */
@@ -3195,12 +3414,7 @@ export function startParallelCheck(
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality
-      ? planLocalityStaticSchedule(
-          checked,
-          checkers,
-          checkedOrder,
-          checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
-        )
+      ? planLocalityStaticSchedule(checked, checkers, checkedOrder)
       : planStaticSchedule(
           checked,
           checkers,
@@ -3212,69 +3426,108 @@ export function startParallelCheck(
   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
   const planFor = (checkers: number): CheckPlan =>
     checking && (!dynamicCheck || useFastLocality) ? planFixed(checkers) : planSchedule(checked, checkers, costOf(), false);
-  let plan = planFor(count);
-  // A fixed-range round keeps this run's count: the numbers and the sharing it holds are the run's, and
-  // re-deciding them for the round could make its output differ from a run on the fixed ranges.
-  if (!fixedRanges) {
-    const signals = checkSignals(checked, plan, structureOf, count, config);
-    if (config !== undefined) config.signals = signals;
-    const fewer =
-      config === undefined
-        ? libraryBoundCount(signals.count, signals.library, signals.own)
-        : decideCheck(config, signals, checkDecisionOf(config, signals, program, shared));
-    if (fewer < count) {
-      count = fewer;
-      plan = planFor(count);
-    }
-    // Port of tsrs `default_checker_count` (`checked / 32`, min 4) for `--fast`: avoid N-way type
-    // duplication on small projects without huge shared-statement files (e.g. hono: 187 files -> 5
-    // checkers), while preserving full parallelism on projects with huge shared files (e.g. compiler).
-    if (
-      fast &&
-      checking &&
-      count > tsgoCheckers &&
-      program.options.checkers === undefined &&
-      process.env.TSC_TS_CHECKERS === undefined
-    ) {
-      let maxChars = 0;
-      for (let k = 0; k < checkedOrder.length; k++) {
-        const len = files[checkedOrder[k]!]!.text.length;
-        if (len > maxChars) maxChars = len;
-      }
-      if (maxChars < 200_000) {
-        const byFiles = Math.max(tsgoCheckers, Math.ceil(checkedOrder.length / 32));
-        if (byFiles < count) {
-          count = byFiles;
-          plan = planFor(count);
+  let plan: CheckPlan;
+  if (useFastLocality) {
+    // Port of `tsc-rs` `CheckerBudget::fast` (`FAST_FILES_PER_CHECKER = 40`, min 4): decide checker
+    // count BEFORE planning once, bypassing `checkSignals` / `libraryBoundCount` / `costOrder` /
+    // `helpedPlan` overhead while respecting memory admission limits.
+    if (!fixedRanges) {
+      if (
+        count > tsgoCheckers &&
+        program.options.checkers === undefined &&
+        process.env.TSC_TS_CHECKERS === undefined
+      ) {
+        let maxChars = 0;
+        for (let k = 0; k < checkedOrder.length; k++) {
+          const len = files[checkedOrder[k]!]!.end;
+          if (len > maxChars) maxChars = len;
+        }
+        if (maxChars < 200_000) {
+          const byFiles = Math.max(tsgoCheckers, Math.floor(checkedOrder.length / 40));
+          if (byFiles < count) count = byFiles;
         }
       }
-    }
-    // A pinned count is a maximum: admit only the checkers whose estimated peak fits the memory limit, never
-    // fewer than tsgo's four. This runs after `decideCheck` so the library-bound cut, sharing and learning read
-    // the signals of the count the plan was made for, not of the admitted one; the plan is made again for the
-    // admitted count, so each file's checker (and the diagnostics that depend on it) stays fixed.
-    if (count > tsgoCheckers) {
-      const fit = memoryCheckers(program);
-      const admitted = admittedCheckers(count, fit);
-      if (admitted < count) {
-        const wanted = count;
-        count = admitted;
-        plan = planFor(count);
-        const admittedSignals = checkSignals(checked, plan, structureOf, count, config);
-        if (config !== undefined) {
-          config.checkers = count;
-          config.signals = admittedSignals;
-          config.checkersSource = Source.Measured;
-          config.checkersReasons.push(`memory fits ${count} of ${wanted}`);
-          // A static sharing choice was measured at the larger count; below the count sharing was measured at,
-          // it does not keep it.
-          if (config.share && config.shareSource === Source.Static && count < minSharingCheckers) {
-            config.share = false;
-            config.shareSource = Source.Default;
-            config.shareReasons.length = 0;
+      if (count > tsgoCheckers) {
+        const fit = memoryCheckers(program);
+        const admitted = admittedCheckers(count, fit);
+        if (admitted < count) {
+          const wanted = count;
+          count = admitted;
+          if (config !== undefined) {
+            config.checkersSource = Source.Measured;
+            config.checkersReasons.push(`memory fits ${count} of ${wanted}`);
           }
-          // The record keeps what this run actually used.
-          if (config.chosen !== undefined && config.chosen.checkers === wanted) config.chosen.checkers = count;
+        }
+      }
+      if (config !== undefined) config.checkers = count;
+    }
+    plan = planLocalityStaticSchedule(checked, count, checkedOrder);
+    if (!fixedRanges && config !== undefined && (config.records || config.measure)) {
+      config.signals = checkSignals(checked, plan, structureOf, count, config);
+    }
+  } else {
+    plan = planFor(count);
+    // A fixed-range round keeps this run's count: the numbers and the sharing it holds are the run's, and
+    // re-deciding them for the round could make its output differ from a run on the fixed ranges.
+    if (!fixedRanges) {
+      const signals = checkSignals(checked, plan, structureOf, count, config);
+      if (config !== undefined) config.signals = signals;
+      const fewer =
+        config === undefined
+          ? libraryBoundCount(signals.count, signals.library, signals.own)
+          : decideCheck(config, signals, checkDecisionOf(config, signals, program, shared));
+      if (fewer < count) {
+        count = fewer;
+        plan = planFor(count);
+      }
+      // Port of `tsc-rs` `FAST_FILES_PER_CHECKER = 40` (min 4) for `--fast` fallback paths.
+      if (
+        fast &&
+        checking &&
+        count > tsgoCheckers &&
+        program.options.checkers === undefined &&
+        process.env.TSC_TS_CHECKERS === undefined
+      ) {
+        let maxChars = 0;
+        for (let k = 0; k < checkedOrder.length; k++) {
+          const len = files[checkedOrder[k]!]!.end;
+          if (len > maxChars) maxChars = len;
+        }
+        if (maxChars < 200_000) {
+          const byFiles = Math.max(tsgoCheckers, Math.floor(checkedOrder.length / 40));
+          if (byFiles < count) {
+            count = byFiles;
+            plan = planFor(count);
+          }
+        }
+      }
+      // A pinned count is a maximum: admit only the checkers whose estimated peak fits the memory limit, never
+      // fewer than tsgo's four. This runs after `decideCheck` so the library-bound cut, sharing and learning read
+      // the signals of the count the plan was made for, not of the admitted one; the plan is made again for the
+      // admitted count, so each file's checker (and the diagnostics that depend on it) stays fixed.
+      if (count > tsgoCheckers) {
+        const fit = memoryCheckers(program);
+        const admitted = admittedCheckers(count, fit);
+        if (admitted < count) {
+          const wanted = count;
+          count = admitted;
+          plan = planFor(count);
+          const admittedSignals = checkSignals(checked, plan, structureOf, count, config);
+          if (config !== undefined) {
+            config.checkers = count;
+            config.signals = admittedSignals;
+            config.checkersSource = Source.Measured;
+            config.checkersReasons.push(`memory fits ${count} of ${wanted}`);
+            // A static sharing choice was measured at the larger count; below the count sharing was measured at,
+            // it does not keep it.
+            if (config.share && config.shareSource === Source.Static && count < minSharingCheckers) {
+              config.share = false;
+              config.shareSource = Source.Default;
+              config.shareReasons.length = 0;
+            }
+            // The record keeps what this run actually used.
+            if (config.chosen !== undefined && config.chosen.checkers === wanted) config.chosen.checkers = count;
+          }
         }
       }
     }

@@ -1346,53 +1346,10 @@ export function getUnionTypeEx(
   const len = types.length | 0;
   if (len === 0) return c.neverType;
   if (len === 1) return types[0]!;
-  // Direct-mapped front cache (`tsrs` `unioncache.rs`): answers repeated short unions (2..7 key
-  // words including optional alias symbol + type arguments) without Map/TypeListCache probing,
-  // string key building, or `types.slice()`. Exactness guard ensures no difference in type counts,
-  // instantiation counts, impure reductions, or error reporting.
+  // Direct-mapped front cache (ported from tsrs `unioncache.rs`): answers repeated union requests
+  // with `origin === undefined` and `totalWords <= 7` in a single Int32Array probe without Map/TypeListCache
+  // hashing or string key building. Exactness guard ensures identical counters and diagnostics.
   if (origin === undefined) {
-    if (len === 2 && alias === undefined) {
-      const id0 = types[0]!.id | 0;
-      const id1 = types[1]!.id | 0;
-      const meta = (1 | (unionReduction << 1) | (2 << 3)) | 0;
-      let h = Math.imul(meta ^ id0, 0x9e3779b1 | 0) ^ Math.imul(id1, 0x85ebca6b | 0);
-      const slot = (h ^ (h >>> 16)) & UnionFrontMask;
-      const base = slot << 3;
-      let fkeys = c.unionFrontKeys;
-      let fvals = c.unionFrontVals;
-      if (
-        fkeys !== undefined &&
-        fkeys[base] === meta &&
-        fkeys[base + 1] === id0 &&
-        fkeys[base + 2] === id1
-      ) {
-        return fvals![slot]!;
-      }
-      const saveTypes = c.typeCount;
-      const saveInst = c.instantiationCount;
-      const saveTotalInst = c.totalInstantiations;
-      const saveImpure = c.unionImpureCount;
-      const result = getUnionTypeExMiss(c, types, unionReduction, undefined);
-      if (
-        result !== c.errorType &&
-        (c.typeCount === saveTypes || (c.typeCount === saveTypes + 1 && result.id === c.typeCount)) &&
-        c.instantiationCount === saveInst &&
-        c.totalInstantiations === saveTotalInst &&
-        c.unionImpureCount === saveImpure
-      ) {
-        if (fkeys === undefined) {
-          fkeys = new Int32Array(UnionFrontSlots * UnionFrontStride);
-          fvals = new Array<Type | undefined>(UnionFrontSlots);
-          c.unionFrontKeys = fkeys;
-          c.unionFrontVals = fvals;
-        }
-        fkeys[base] = meta;
-        fkeys[base + 1] = id0;
-        fkeys[base + 2] = id1;
-        fvals![slot] = result;
-      }
-      return result;
-    }
     const aliasArgs = alias !== undefined ? alias.typeArguments : undefined;
     const totalWords = (len + (alias !== undefined ? 1 + aliasArgs!.length : 0)) | 0;
     if (totalWords <= 7) {
@@ -3163,8 +3120,10 @@ export function createDeferredTypeReference(
   if (alias === undefined) {
     // A reference written as a type alias's whole type goes by the alias.
     alias = getAliasForTypeNode(c, node);
-    if (alias !== undefined && mapper !== undefined)
-      alias = new TypeAlias(alias.symbol, instantiateTypes(c, alias.typeArguments, mapper));
+    if (alias !== undefined && mapper !== undefined) {
+      const args = instantiateTypes(c, alias.typeArguments, mapper);
+      if (args !== alias.typeArguments) alias = new TypeAlias(alias.symbol, args);
+    }
   }
   const type = newObjectType(c, ObjectFlags.Reference, target.symbol) as TypeReference;
   type.alias = alias;

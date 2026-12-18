@@ -533,7 +533,13 @@ export class Checker implements TypeChecking {
   mergedSymbols: Map<number, Symbol>;
   /** Direct lookups share the program's pages until the first local merge. */
   mergedSymbolIndex: LinkTable<Symbol>;
+  /** Bounded 16 KiB bitset filter for `mergedSymbolIndex`; collisions resolve via exact id lookup. */
+  readonly mergedSymbolBits: Uint32Array;
   maxMergedSymbolId = 0;
+  /** 4096-slot front cache of persistent non-deprecated symbol ids (tsc-rs `not_deprecated_front`). */
+  readonly notDeprecatedFront = new Int32Array(4096);
+  /** 4096-slot front cache of persistent public non-abstract symbol ids (tsc-rs `not_private_front`). */
+  readonly notPrivateFront = new Int32Array(4096);
   /** Globals merged from the default libraries, shared with other checkers. */
   libGlobals: LibGlobals | undefined;
   /** The program's globals and module augmentations as another checker merged them, shared with it. */
@@ -1005,16 +1011,24 @@ export class Checker implements TypeChecking {
       for (let i = 0; i < this.files.length; i++) index.set(this.files[i]!, i);
       this.fileIndex = index;
     }
+    const bits = new Uint32Array(4096);
     if (merged !== undefined) {
       this.mergedSymbolIndex = merged.symbolIndex;
+      const ids = merged.mergedSymbolIds;
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i]!;
+        bits[(id >>> 5) & 4095] = bits[(id >>> 5) & 4095]! | (1 << (id & 31));
+      }
       this.maxMergedSymbolId = merged.maxMergedSymbolId;
     } else {
       this.mergedSymbolIndex = new LinkTable<Symbol>();
       for (const [id, target] of this.mergedSymbols) {
         this.mergedSymbolIndex.set(id, target);
+        bits[(id >>> 5) & 4095] = bits[(id >>> 5) & 4095]! | (1 << (id & 31));
         if (id > this.maxMergedSymbolId) this.maxMergedSymbolId = id;
       }
     }
+    this.mergedSymbolBits = bits;
     this.globalThisSymbol = this.newSymbol(SymbolFlags.Module, 'globalThis');
     this.globalThisSymbol.checkFlags = CheckFlags.Readonly;
     this.globalThisSymbol.exports = this.globals;

@@ -597,6 +597,7 @@ function instantiateTypeWorker(c: Checker, type: Type, mapper: TypeMapper, alias
     const pooled = newTypes !== types;
     if (!pooled && alias?.symbol === type.alias?.symbol) return type;
     const newAlias = alias ?? instantiateTypeAlias(c, type.alias, mapper);
+    if (c.fastMode && !pooled && newAlias === type.alias) return type;
     const res =
       (source.flags & TypeFlags.Intersection) !== 0
         ? getIntersectionTypeEx(c, newTypes, IntersectionFlags.None, newAlias)
@@ -1256,22 +1257,24 @@ export function instantiateTypeAlias(
   if (alias === undefined) return undefined;
   const src = alias.typeArguments;
   const len = src.length;
+  if (len === 0) return alias;
   let typeArguments: Type[];
   if (len === 1) {
     const t0 = src[0]!;
     const m0 = instantiateType(c, t0, mapper);
-    typeArguments = m0 === t0 ? src : c.typeLists.intern1(m0, emptyTypes, true);
+    if (m0 === t0) return alias;
+    typeArguments = c.typeLists.intern1(m0, emptyTypes, true);
   } else if (len === 2) {
     const t0 = src[0]!;
     const t1 = src[1]!;
     const m0 = instantiateType(c, t0, mapper);
     const m1 = instantiateType(c, t1, mapper);
-    typeArguments =
-      m0 === t0 && m1 === t1 ? src : c.typeLists.intern2(typeListHash2(m0.id | 0, m1.id | 0), m0, m1);
+    if (m0 === t0 && m1 === t1) return alias;
+    typeArguments = c.typeLists.intern2(typeListHash2(m0.id | 0, m1.id | 0), m0, m1);
   } else {
     const instantiated = instantiateTypes(c, src, mapper);
-    typeArguments =
-      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
+    if (instantiated === src) return alias;
+    typeArguments = c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
   }
   // The alias's type keeps its type arguments.
   return new TypeAlias(alias.symbol, typeArguments);

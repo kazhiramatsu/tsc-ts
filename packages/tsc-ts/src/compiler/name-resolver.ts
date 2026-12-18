@@ -75,6 +75,8 @@ export class NameResolver {
   protected fastUnmergedLookup: boolean;
   /** Upper bound of merged symbol ids; symbols with id === 0 or id > maxMergedSymbolId are unmerged. */
   maxMergedSymbolId: number;
+  /** Bounded 16 KiB bitset filter for merged symbols (shared with `Checker.mergedSymbolBits`). */
+  mergedSymbolBits: Uint32Array | undefined;
   /** When true, `resolve` defers `symbolReferenced`/`onSuccessfullyResolvedSymbol` to direct calls in `resolveName`. */
   protected deferResolvedHook: boolean;
   /** Bit 0: `symbolReferenced` pending; Bit 1: `onSuccessfullyResolvedSymbol` pending. */
@@ -91,6 +93,7 @@ export class NameResolver {
     this.interceptsMisses = false;
     this.fastUnmergedLookup = false;
     this.maxMergedSymbolId = 0x7fffffff | 0;
+    this.mergedSymbolBits = undefined;
     this.deferResolvedHook = false;
     this.resolvedPendingFlags = 0 | 0;
     this.resolvedLastLocation = undefined;
@@ -189,6 +192,7 @@ export class NameResolver {
     // For did-you-mean suggestions, which start at the original location.
     const originalLocation = location;
     const interceptsMisses = this.interceptsMisses;
+    const mergedBits = this.mergedSymbolBits;
     const trackDeferred = nameNotFoundMessage !== undefined && (meaning & SymbolFlags.Value) === SymbolFlags.Value;
     const stops = resolveStopsAt;
     let current = location;
@@ -239,7 +243,12 @@ export class NameResolver {
             const raw = locals.get(name);
             if (raw === undefined) {
               result = undefined;
-            } else if (this.fastUnmergedLookup && (raw.id === 0 || raw.id > this.maxMergedSymbolId)) {
+            } else if (
+              this.fastUnmergedLookup &&
+              (raw.id === 0 ||
+                raw.id > this.maxMergedSymbolId ||
+                (mergedBits !== undefined && (mergedBits[(raw.id >>> 5) & 4095]! & (1 << (raw.id & 31))) === 0))
+            ) {
               if ((meaning & SymbolFlags.All) === 0) {
                 result = undefined;
               } else if ((raw.flags & meaning) !== 0) {
@@ -490,7 +499,12 @@ export class NameResolver {
         const rawGlobal = this.globals.get(name);
         if (rawGlobal === undefined) {
           result = undefined;
-        } else if (this.fastUnmergedLookup && (rawGlobal.id === 0 || rawGlobal.id > this.maxMergedSymbolId)) {
+        } else if (
+          this.fastUnmergedLookup &&
+          (rawGlobal.id === 0 ||
+            rawGlobal.id > this.maxMergedSymbolId ||
+            (mergedBits !== undefined && (mergedBits[(rawGlobal.id >>> 5) & 4095]! & (1 << (rawGlobal.id & 31))) === 0))
+        ) {
           if ((globalMeaning & SymbolFlags.All) === 0) {
             result = undefined;
           } else if ((rawGlobal.flags & globalMeaning) !== 0) {

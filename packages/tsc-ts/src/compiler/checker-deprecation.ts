@@ -65,16 +65,28 @@ function getJSDocDeprecatedTag(node: Node): Node | undefined {
  * members when all are.
  */
 export function isDeprecatedSymbol(c: Checker, symbol: Symbol): boolean {
+  const sid = symbol.id | 0;
+  const persistent = sid > 0 && (symbol.flags & SymbolFlags.Transient) === 0;
+  let slot = 0;
+  if (persistent) {
+    slot = (Math.imul(sid, 0x9e3779b1 | 0) >>> 20) & 4095;
+    if (c.notDeprecatedFront[slot] === sid) return false;
+  }
   const count = declarationCount(symbol);
   const parentSymbol = getParentOfSymbol(c, symbol);
+  let deprecated: boolean;
   if (parentSymbol !== undefined && count > 1)
-    return (parentSymbol.flags & SymbolFlags.Interface) !== 0
+    deprecated = (parentSymbol.flags & SymbolFlags.Interface) !== 0
       ? someDeprecatedDeclaration(symbol)
       : everyDeprecatedDeclaration(symbol);
-  return (
-    (symbol.valueDeclaration !== undefined && isDeprecatedDeclaration(symbol.valueDeclaration)) ||
-    (count !== 0 && everyDeprecatedDeclaration(symbol))
-  );
+  else
+    deprecated =
+      (symbol.valueDeclaration !== undefined && isDeprecatedDeclaration(symbol.valueDeclaration)) ||
+      (count !== 0 && everyDeprecatedDeclaration(symbol));
+  if (!deprecated && persistent && count <= 1) {
+    c.notDeprecatedFront[slot] = sid;
+  }
+  return deprecated;
 }
 
 function someDeprecatedDeclaration(symbol: Symbol): boolean {

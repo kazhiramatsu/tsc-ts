@@ -42,6 +42,13 @@ export interface CheckerAssociation {
   readonly checkers: Int32Array;
 }
 
+export interface LocalityAssociation extends CheckerAssociation {
+  /** Normalized placement weights per file (`0` for unchecked files). */
+  readonly weights: Float64Array;
+  /** Direct resolved import target file indices per checked file (empty for unchecked files). */
+  readonly targets: readonly (readonly number[])[];
+}
+
 interface AssociationPolicy {
   /** Place source files before declarations, by descending weight, and put weight on neither. */
   readonly prioritizeSourceFiles: boolean;
@@ -87,42 +94,58 @@ export function checkerAssociation(program: Program, requested: number): Checker
   return { count, checkers };
 }
 
+/** Strength of the shared-module worth term relative to direct import edges in locality FENNEL. */
+const localityModuleAffinity = 1.0;
+
+/** Refinement passes moving groups lightest-first to cut duplicated module worth across checkers. */
+const localityRefinementPasses = 3;
+
 /**
- * Locality-aware FENNEL assignment (`--fast` mode): groups checked files by their shallowest
- * directory subtree whose checked weight is at most `1/4` of an average checker load, then places
- * those directory-subtree groups by descending weight with FENNEL (`penaltyMultiplier = 1`) over
- * inter-group import edges. Keeps feature folders and packages on one checker to minimize
- * duplicated type resolution across checkers.
+ * Locality-aware FENNEL assignment (`--fast` mode, ported from `tsc-rs` `shard.rs`):
+ * 1. Groups checked files by their shallowest directory subtree whose checked weight is at most
+ *    `1/4` of an average checker load.
+ * 2. Places groups by descending weight with FENNEL (`penaltyMultiplier = 1`) plus a module-worth
+ *    affinity term (`sqrt(nodeCount)`) over each group's files and direct imports (including `.d.ts`).
+ * 3. Runs up to 3 refinement passes moving groups lightest-first under the load cap to minimize
+ *    duplicated module worth across checkers.
+ * 4. Isolates oversized single-file groups (`sourceWeight > syntaxShare`) off neighbor critical paths.
  */
 export function localityCheckerAssociation(
   program: Program,
   requested: number,
   checkedOrder: readonly number[],
-): CheckerAssociation {
+): LocalityAssociation {
   const files = program.getSourceFiles();
+  const nFiles = files.length;
   const count = Math.max(Math.min(requested, checkedOrder.length, maxCheckers), 1);
-  const checkers = new Int32Array(files.length);
-  if (count <= 1 || checkedOrder.length === 0) return { count: 1, checkers };
+  const checkers = new Int32Array(nFiles);
+  const emptyTargets: number[][] = [];
+  if (count <= 1 || checkedOrder.length === 0) {
+    return { count: 1, checkers, weights: new Float64Array(nFiles), targets: emptyTargets };
+  }
 
-  const baseWeights = new Float64Array(files.length);
-  const importCounts = new Int32Array(files.length);
-  let totalBaseWeight = 0;
+  const sourceWeights = new Float64Array(nFiles);
+  const importCounts = new Int32Array(nFiles);
+  const isChecked = new Uint8Array(nFiles);
+  let totalSourceWeight = 0;
   let totalImports = 0;
   for (let k = 0; k < checkedOrder.length; k++) {
     const i = checkedOrder[k]!;
     const file = files[i]!;
-    const w = Math.max(file.nodeCount + Math.floor(utf8Length(file.text) / textWeightDivisor), 1);
-    baseWeights[i] = w;
+    isChecked[i] = 1;
+    const base = Math.max(file.nodeCount + Math.floor(file.end / textWeightDivisor), 1);
+    const sw = base * sourceFileWeightMultiplier;
+    sourceWeights[i] = sw;
     importCounts[i] = file.imports.length;
-    totalBaseWeight += w;
+    totalSourceWeight += sw;
     totalImports += file.imports.length;
   }
-  const importWeight = totalImports > 0 ? Math.max(Math.floor(totalBaseWeight / totalImports), 1) : 0;
-  const fileWeights = new Float64Array(files.length);
+  const importWeight = totalImports > 0 ? Math.max(Math.floor(totalSourceWeight / totalImports), 1) : 0;
+  const fileWeights = new Float64Array(nFiles);
   let totalWeight = 0;
   for (let k = 0; k < checkedOrder.length; k++) {
     const i = checkedOrder[k]!;
-    const w = baseWeights[i]! + importCounts[i]! * importWeight;
+    const w = sourceWeights[i]! + importCounts[i]! * importWeight;
     fileWeights[i] = w;
     totalWeight += w;
   }
@@ -146,13 +169,12 @@ export function localityCheckerAssociation(
   }
 
   const groupIds = new Map<string, number>();
-  const groupOfFile = new Int32Array(files.length).fill(-1);
+  const groupOfFile = new Int32Array(nFiles).fill(-1);
   const groupWeights: number[] = [];
-  const checkedIndices = new Map<string, number>();
+  const groupSizes: number[] = [];
   for (let k = 0; k < order.length; k++) {
     const i = order[k]!;
     const path = files[i]!.path;
-    checkedIndices.set(path, i);
     let key = path;
     for (let pos = path.indexOf('/'); pos >= 0; pos = path.indexOf('/', pos + 1)) {
       const dir = path.slice(0, pos);
@@ -166,39 +188,299 @@ export function localityCheckerAssociation(
       g = groupWeights.length;
       groupIds.set(key, g);
       groupWeights.push(0);
+      groupSizes.push(0);
     }
     groupOfFile[i] = g;
     groupWeights[g] = groupWeights[g]! + fileWeights[i]!;
+    groupSizes[g] = groupSizes[g]! + 1;
   }
 
+  const allIndices = new Map<string, number>();
+  for (let i = 0; i < nFiles; i++) allIndices.set(files[i]!.path, i);
+
+  const numGroups = groupWeights.length;
   const groupAdj: number[][] = [];
-  for (let g = 0; g < groupWeights.length; g++) groupAdj.push([]);
+  const groupModules: number[][] = [];
+  for (let g = 0; g < numGroups; g++) {
+    groupAdj.push([]);
+    groupModules.push([]);
+  }
+  const targets: number[][] = [];
+  for (let i = 0; i < nFiles; i++) targets.push([]);
   for (let k = 0; k < order.length; k++) {
     const i = order[k]!;
     const gi = groupOfFile[i]!;
+    const gMods = groupModules[gi]!;
+    gMods.push(i);
+    const tList = targets[i]!;
     for (const resolved of program.resolvedModulesOf(files[i]!)) {
       if (resolved.resolvedFileName === '') continue;
       const imported = program.getSourceFileForResolvedModule(resolved.resolvedFileName);
       if (imported === undefined) continue;
-      const j = checkedIndices.get(imported.path);
+      const j = allIndices.get(imported.path);
       if (j === undefined || j === i) continue;
-      const gj = groupOfFile[j]!;
-      if (gj >= 0 && gj !== gi) {
-        groupAdj[gi]!.push(gj);
-        groupAdj[gj]!.push(gi);
+      if (tList.indexOf(j) < 0) tList.push(j);
+      gMods.push(j);
+      if (isChecked[j] !== 0) {
+        const gj = groupOfFile[j]!;
+        if (gj >= 0 && gj !== gi) {
+          groupAdj[gi]!.push(gj);
+          groupAdj[gj]!.push(gi);
+        }
       }
     }
   }
+  for (let g = 0; g < numGroups; g++) {
+    const mods = groupModules[g]!;
+    if (mods.length > 1) {
+      mods.sort((a, b) => a - b);
+      let w = 1;
+      for (let r = 1; r < mods.length; r++) {
+        if (mods[r] !== mods[w - 1]) mods[w++] = mods[r]!;
+      }
+      mods.length = w;
+    }
+  }
 
-  const groupOrder: number[] = [];
-  for (let g = 0; g < groupWeights.length; g++) groupOrder.push(g);
-  groupOrder.sort((a, b) => groupWeights[b]! - groupWeights[a]! || a - b);
-  const groupAssoc = associateInOrder(groupWeights, groupAdj, groupOrder, count, 1);
+  const worth = new Float64Array(nFiles);
+  for (let i = 0; i < nFiles; i++) worth[i] = Math.sqrt(Math.max(files[i]!.nodeCount, 1));
+
+  const placed = placeLocalityGroups(groupWeights, groupAdj, groupModules, worth, count);
+
+  const syntaxShare = Math.floor(totalSourceWeight / count);
+  const oversized: number[] = [];
   for (let k = 0; k < order.length; k++) {
     const i = order[k]!;
-    checkers[i] = groupAssoc[groupOfFile[i]!]!;
+    const g = groupOfFile[i]!;
+    if (g >= 0 && groupSizes[g] === 1 && sourceWeights[i]! > syntaxShare) {
+      oversized.push(g);
+    }
   }
-  return { count, checkers };
+  if (oversized.length > 0) isolateOversizedGroups(groupWeights, oversized, count, placed);
+
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k]!;
+    checkers[i] = placed[groupOfFile[i]!]!;
+  }
+  return { count, checkers, weights: fileWeights, targets };
+}
+
+/**
+ * Places locality groups via FENNEL with shared-module worth affinity, then refines by moving
+ * groups lightest-first to minimize duplicated module worth across checkers.
+ */
+function placeLocalityGroups(
+  weights: readonly number[],
+  adjacent: readonly (readonly number[])[],
+  modules: readonly (readonly number[])[],
+  worth: Float64Array,
+  count: number,
+): Int32Array {
+  const nGroups = weights.length;
+  const nFiles = worth.length;
+  let total = 0;
+  let heaviest = 0;
+  let edges = 0;
+  for (let g = 0; g < nGroups; g++) {
+    const w = weights[g]!;
+    total += w;
+    if (w > heaviest) heaviest = w;
+    edges += adjacent[g]!.length;
+  }
+  const average = Math.floor((total + count - 1) / count);
+  const cap = Math.max(heaviest, average + Math.floor(average / 100));
+  const alpha = total > 0 ? (Math.floor(edges / 2) * Math.sqrt(count)) / (total * Math.sqrt(total)) : 0;
+
+  const groupWorth = new Float64Array(nGroups);
+  for (let g = 0; g < nGroups; g++) {
+    const mods = modules[g]!;
+    let sum = 0;
+    for (let k = 0; k < mods.length; k++) sum += worth[mods[k]!]!;
+    groupWorth[g] = sum;
+  }
+
+  const words = (count + 31) >>> 5;
+  const counts = new Int32Array(nFiles * count);
+  const held = new Uint32Array(nFiles * words);
+  const once = new Uint32Array(nFiles * words);
+  const fits = new Uint32Array(words);
+  const placed = new Int32Array(nGroups).fill(-1);
+  const loads = new Float64Array(count);
+  const neighbors = new Int32Array(count);
+  const sums = new Float64Array(count);
+
+  const changeHolding = (mod: number, checker: number, delta: number): void => {
+    const idx = mod * count + checker;
+    const next = (counts[idx]! + delta) | 0;
+    counts[idx] = next;
+    const wIdx = mod * words + (checker >>> 5);
+    const bit = 1 << (checker & 31);
+    if (next !== 0) held[wIdx] = held[wIdx]! | bit;
+    else held[wIdx] = held[wIdx]! & ~bit;
+    if (next === 1) once[wIdx] = once[wIdx]! | bit;
+    else once[wIdx] = once[wIdx]! & ~bit;
+  };
+
+  const addWorth = (mod: number, missing: boolean, w: number): void => {
+    const base = mod * words;
+    for (let wi = 0; wi < words; wi++) {
+      let mask = ((missing ? ~held[base + wi]! : held[base + wi]!) & fits[wi]!) | 0;
+      const shift = wi << 5;
+      while (mask !== 0) {
+        const c = shift + (31 - Math.clz32(mask & -mask));
+        sums[c] = sums[c]! + w;
+        mask &= mask - 1;
+      }
+    }
+  };
+
+  const order: number[] = [];
+  for (let g = 0; g < nGroups; g++) order.push(g);
+  order.sort((a, b) => weights[b]! - weights[a]! || a - b);
+
+  for (let oi = 0; oi < nGroups; oi++) {
+    const g = order[oi]!;
+    const gw = weights[g]!;
+    const adj = adjacent[g]!;
+    neighbors.fill(0);
+    for (let k = 0; k < adj.length; k++) {
+      const c = placed[adj[k]!]!;
+      if (c >= 0) neighbors[c] = neighbors[c]! + 1;
+    }
+    const gwWorth = groupWorth[g]!;
+    const scale = gwWorth > 0 ? (localityModuleAffinity * (adj.length + 1)) / gwWorth : 0;
+    fits.fill(0);
+    for (let c = 0; c < count; c++) {
+      if (loads[c]! + gw <= cap) fits[c >>> 5] = fits[c >>> 5]! | (1 << (c & 31));
+    }
+    sums.fill(0);
+    const mods = modules[g]!;
+    if (scale > 0) {
+      for (let k = 0; k < mods.length; k++) {
+        const m = mods[k]!;
+        addWorth(m, false, worth[m]!);
+      }
+    }
+    let best = -1;
+    let bestScore = -Infinity;
+    for (let c = 0; c < count; c++) {
+      const load = loads[c]!;
+      if (load + gw > cap) continue;
+      const newLoad = load + gw;
+      const penalty = alpha * (newLoad * Math.sqrt(newLoad) - load * Math.sqrt(load));
+      const score = neighbors[c]! + scale * sums[c]! - penalty;
+      if (score > bestScore || (score === bestScore && (best < 0 || load < loads[best]!))) {
+        best = c;
+        bestScore = score;
+      }
+    }
+    if (best < 0) {
+      best = 0;
+      for (let c = 1; c < count; c++) if (loads[c]! < loads[best]!) best = c;
+    }
+    placed[g] = best;
+    loads[best] = loads[best]! + gw;
+    for (let k = 0; k < mods.length; k++) changeHolding(mods[k]!, best, 1);
+  }
+
+  const sequence: number[] = [];
+  for (let g = 0; g < nGroups; g++) sequence.push(g);
+  sequence.sort((a, b) => weights[a]! - weights[b]! || a - b);
+  for (let pass = 0; pass < localityRefinementPasses; pass++) {
+    let moved = false;
+    for (let si = 0; si < nGroups; si++) {
+      const g = sequence[si]!;
+      const gw = weights[g]!;
+      const from = placed[g]!;
+      fits.fill(0);
+      let anyFit = false;
+      for (let to = 0; to < count; to++) {
+        if (to !== from && loads[to]! + gw <= cap) {
+          fits[to >>> 5] = fits[to >>> 5]! | (1 << (to & 31));
+          anyFit = true;
+        }
+      }
+      if (!anyFit) continue;
+      const mods = modules[g]!;
+      const fromWordOff = from >>> 5;
+      const fromBit = 1 << (from & 31);
+      let released = 0;
+      sums.fill(0);
+      for (let k = 0; k < mods.length; k++) {
+        const m = mods[k]!;
+        const w = worth[m]!;
+        if ((once[m * words + fromWordOff]! & fromBit) !== 0) released += w;
+        addWorth(m, true, w);
+      }
+      let best = -1;
+      let bestGain = 1e-9;
+      for (let to = 0; to < count; to++) {
+        if (to === from || loads[to]! + gw > cap) continue;
+        const gain = released - sums[to]!;
+        if (gain > bestGain) {
+          best = to;
+          bestGain = gain;
+        }
+      }
+      if (best < 0) continue;
+      for (let k = 0; k < mods.length; k++) {
+        const m = mods[k]!;
+        changeHolding(m, from, -1);
+        changeHolding(m, best, 1);
+      }
+      loads[from] = loads[from]! - gw;
+      loads[best] = loads[best]! + gw;
+      placed[g] = best;
+      moved = true;
+    }
+    if (!moved) break;
+  }
+
+  return placed;
+}
+
+/** Keeps each oversized single-file group on its own checker and moves its neighbors off its critical path. */
+function isolateOversizedGroups(
+  weights: readonly number[],
+  oversized: readonly number[],
+  count: number,
+  placed: Int32Array,
+): void {
+  const reserved = new Uint8Array(count);
+  const stays = new Uint8Array(weights.length);
+  for (let k = 0; k < oversized.length; k++) {
+    const g = oversized[k]!;
+    reserved[placed[g]!] = 1;
+    stays[g] = 1;
+  }
+  let hasUnreserved = false;
+  for (let c = 0; c < count; c++) {
+    if (reserved[c] === 0) {
+      hasUnreserved = true;
+      break;
+    }
+  }
+  if (!hasUnreserved) return;
+  const loads = new Float64Array(count);
+  const movables: number[] = [];
+  for (let g = 0; g < weights.length; g++) {
+    const c = placed[g]!;
+    loads[c] = loads[c]! + weights[g]!;
+    if (reserved[c] !== 0 && stays[g] === 0) movables.push(g);
+  }
+  movables.sort((a, b) => weights[b]! - weights[a]! || a - b);
+  for (let k = 0; k < movables.length; k++) {
+    const g = movables[k]!;
+    const from = placed[g]!;
+    let to = -1;
+    for (let c = 0; c < count; c++) {
+      if (reserved[c] === 0 && (to < 0 || loads[c]! < loads[to]!)) to = c;
+    }
+    if (to < 0) break;
+    loads[from] = loads[from]! - weights[g]!;
+    loads[to] = loads[to]! + weights[g]!;
+    placed[g] = to;
+  }
 }
 
 /**

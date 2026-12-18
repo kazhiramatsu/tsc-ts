@@ -126,6 +126,7 @@ export class CheckerNameResolver extends NameResolver {
     this.requireSymbol = checker.requireSymbol;
     this.fastUnmergedLookup = true;
     this.maxMergedSymbolId = checker.maxMergedSymbolId | 0;
+    this.mergedSymbolBits = checker.mergedSymbolBits;
     this.deferResolvedHook = true;
   }
 
@@ -262,7 +263,9 @@ function checkerOnSuccessfullyResolvedSymbol(
       ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
         (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
     ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
-      (result.id !== 0 && result.id <= c.maxMergedSymbolId))
+      (result.id !== 0 &&
+        result.id <= c.maxMergedSymbolId &&
+        (c.mergedSymbolBits[(result.id >>> 5) & 4095]! & (1 << (result.id & 31))) !== 0))
   )
     checkResolvedBlockScopedVariable(c, result, location);
   // A module can't reference the value of a UMD global (`export as namespace`).
@@ -984,6 +987,7 @@ export class MergedGlobals {
   /** Stable for this program, including the exact order of its libraries. */
   readonly fileIndex: ReadonlyMap<SourceFile, number>;
   readonly symbolIndex: LinkTable<Symbol>;
+  readonly mergedSymbolIds: readonly number[];
   readonly maxMergedSymbolId: number;
   readonly globals: SymbolTable;
   readonly mergedSymbols: Map<number, Symbol>;
@@ -1015,7 +1019,12 @@ export class MergedGlobals {
     this.patternAmbientModuleAugmentations = new Map(c.patternAmbientModuleAugmentations);
     this.patternAmbientModuleAugmentationTargets = new Map(c.patternAmbientModuleAugmentationTargets);
     // Shared symbols are never written, so they need their ids now.
-    for (const target of this.mergedSymbols.values()) getSymbolId(target);
+    const mergedIds: number[] = [];
+    for (const [id, target] of this.mergedSymbols) {
+      getSymbolId(target);
+      mergedIds.push(id);
+    }
+    this.mergedSymbolIds = mergedIds;
     // The checker can add related information to its diagnostics later.
     for (let idx = 0; idx < c.mergeDiagnostics.length; idx++) {
       const list = c.mergeDiagnostics[idx]!;
@@ -1163,6 +1172,7 @@ function setMergedSymbol(c: Checker, id: number, target: Symbol): void {
     c.maxMergedSymbolId = id;
     if (c.resolver !== undefined) c.resolver.maxMergedSymbolId = id | 0;
   }
+  c.mergedSymbolBits[(id >>> 5) & 4095] = c.mergedSymbolBits[(id >>> 5) & 4095]! | (1 << (id & 31));
   // The publishing checker shares the index too, even when it borrowed
   // the map from the default libraries. Its changes still go in the log.
   if (c.mergedGlobals !== undefined && c.mergedSymbolIndex === c.mergedGlobals.symbolIndex) {
@@ -1567,8 +1577,10 @@ function recordMergedSymbol(c: Checker, target: Symbol, source: Symbol): void {
 }
 
 export function getMergedSymbol(c: Checker, symbol: Symbol): Symbol {
-  const id = symbol.id;
-  return id === 0 || id > c.maxMergedSymbolId ? symbol : c.mergedSymbolIndex.get(id) ?? symbol;
+  const id = symbol.id | 0;
+  if (id === 0 || id > c.maxMergedSymbolId) return symbol;
+  if ((c.mergedSymbolBits[(id >>> 5) & 4095]! & (1 << (id & 31))) === 0) return symbol;
+  return c.mergedSymbolIndex.get(id) ?? symbol;
 }
 
 export function getParentOfSymbol(c: Checker, symbol: Symbol): Symbol | undefined {

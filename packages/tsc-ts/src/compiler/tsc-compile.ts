@@ -402,7 +402,7 @@ export function compileInParallel(
     let maxCheckedChars = 0;
     const skipLib = program.options.skipLibCheck === true;
     for (const file of program.getSourceFiles()) {
-      const len = file.text.length;
+      const len = file.end;
       totalChars += len;
       if (!skipLib || !file.isDeclarationFile) {
         checkedCount++;
@@ -417,7 +417,7 @@ export function compileInParallel(
       process.env.TSC_TS_CHECKERS === undefined &&
       maxCheckedChars < 200_000
     ) {
-      const cap = Math.max(4, Math.ceil(checkedCount / 32));
+      const cap = Math.max(4, Math.floor(checkedCount / 40));
       if (cap < warmTarget) warmTarget = cap;
     }
     parallelCheck.prewarm(warmTarget, totalChars);

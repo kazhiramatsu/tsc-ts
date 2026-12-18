@@ -454,6 +454,16 @@ export function checkPropertyAccessibility(
   containingType: Type,
   prop: Symbol,
 ): boolean {
+  if (!isSuper) {
+    const pid = prop.id | 0;
+    if (
+      pid > 0 &&
+      (prop.flags & (SymbolFlags.Transient | SymbolFlags.Accessor)) === 0 &&
+      (prop.checkFlags & CheckFlags.Synthetic) === 0 &&
+      c.notPrivateFront[(Math.imul(pid, 0x9e3779b1 | 0) >>> 20) & 4095] === pid
+    )
+      return true;
+  }
   let errorNode: Node | undefined;
   if (node.kind === SyntaxKind.PropertyAccessExpression) errorNode = (node as PropertyAccessExpression).name;
   else if (node.kind === SyntaxKind.QualifiedName) errorNode = (node as QualifiedName).right;
@@ -492,7 +502,22 @@ function checkPropertyAccessibilityAtLocation(
   prop: Symbol,
   errorNode: Node | undefined,
 ): boolean {
+  const pid = prop.id | 0;
+  const canCache =
+    !isSuper &&
+    pid > 0 &&
+    (prop.flags & (SymbolFlags.Transient | SymbolFlags.Accessor)) === 0 &&
+    (prop.checkFlags & CheckFlags.Synthetic) === 0;
+  let cacheSlot = 0;
+  if (canCache) {
+    cacheSlot = (Math.imul(pid, 0x9e3779b1 | 0) >>> 20) & 4095;
+    if (c.notPrivateFront[cacheSlot] === pid) return true;
+  }
   const flags = getDeclarationModifierFlagsFromSymbol(c, prop, writing);
+  if (canCache && (flags & (ModifierFlags.Abstract | ModifierFlags.NonPublicAccessibilityModifier)) === 0) {
+    c.notPrivateFront[cacheSlot] = pid;
+    return true;
+  }
   if (isSuper) {
     // Abstract methods can't be reached through `super`.
     if ((flags & ModifierFlags.Abstract) !== 0) {

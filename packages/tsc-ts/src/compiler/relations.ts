@@ -708,6 +708,9 @@ function isTypeRelatedToGeneral(c: Checker, source: Type, target: Type, relation
       isSimpleTypeRelatedTo(c, source, target, relation, undefined)
     )
       return true;
+    // Object -> Primitive stops before normalization in `isRelatedToEx` (`isRelatedToExObjPrim`)
+    // and only repeats the simple checks above without consulting or populating the cache.
+    if (source.flags === TypeFlags.Object && (target.flags & TypeFlags.Primitive) !== 0) return false;
     // A primitive against a union: the relater (in typeRelatedToSomeType) finds it related when the
     // union contains it, and decides a union of primitives without setting up a relater. Unions of
     // four or more primitives that membership doesn't decide take the full check, which caches them.
@@ -809,6 +812,10 @@ const simpleStructuredFlags =
   TypeFlags.Conditional |
   TypeFlags.Substitution;
 
+const simplePlainSourceFlags = simpleStructuredFlags | TypeFlags.Unknown | TypeFlags.Void | TypeFlags.NonPrimitive;
+const simpleSpecialTargetFlags = TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive;
+const simpleSpecialSourceFlags = TypeFlags.Any | TypeFlags.Never | TypeFlags.Nullable;
+
 const simpleNumberEnumMemberFlags = TypeFlags.NumberLiteral | TypeFlags.EnumLiteral;
 const simpleStringEnumMemberFlags = TypeFlags.StringLiteral | TypeFlags.EnumLiteral;
 
@@ -821,15 +828,19 @@ export function isSimpleTypeRelatedTo(
 ): boolean {
   const s = source.flags;
   const t = target.flags;
-  // Pure structured/instantiable sources (no Any/Never/primitives/Null/Undefined/EnumLiteral)
-  // can only be simple-related to Any, Unknown, NonPrimitive (for Object), or an unknown-like Union.
+  // A plain structured/unknown/void/non-primitive source can only match Any, Unknown, NonPrimitive,
+  // or an unknown-like Union; in reverse, a structured target needs Any/Never/Nullable or the same
+  // unknown-like Union rule (ported from tsc-rs engine.rs).
+  if (
+    ((s & ~simplePlainSourceFlags) | (t & simpleSpecialTargetFlags)) === 0 ||
+    ((t & ~simpleStructuredFlags) | (s & simpleSpecialSourceFlags)) === 0
+  ) {
+    if ((t & TypeFlags.Union) === 0) return false;
+    if ((relation !== c.assignableRelation && relation !== c.comparableRelation) || !c.strictNullChecks) return false;
+    return isUnknownLikeUnionType(c, target);
+  }
   if ((s & ~simpleStructuredFlags) === 0) {
-    if ((t & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive | TypeFlags.Union)) === 0) return false;
     if ((t & (TypeFlags.Any | TypeFlags.Unknown)) !== 0) return true;
-    if ((t & TypeFlags.Union) !== 0) {
-      if ((relation !== c.assignableRelation && relation !== c.comparableRelation) || !c.strictNullChecks) return false;
-      return isUnknownLikeUnionType(c, target);
-    }
   } else if (s === t) {
     if (s === TypeFlags.StringLiteral || s === simpleStringEnumMemberFlags) {
       if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
