@@ -30,7 +30,8 @@ import {
 } from './ast.js';
 import { isAmbientModule, isGlobalScopeAugmentation, nodeIsMissing } from './ast-utilities.js';
 import { CodePoints, distanceToCandidate, utf8Length } from './spelling.js';
-import { setValueDeclaration } from './binder.js';
+import { bindDeferredTypeMembers, setValueDeclaration } from './binder.js';
+import { parseDeferredObjectTypeMembers } from './parser.js';
 import { checkResolvedBlockScopedVariable, getEmitStandardClassFields } from './checker-declaration-order.js';
 import {
   declarationNameToString,
@@ -53,6 +54,7 @@ import { NameResolver } from './name-resolver.js';
 import { SyntaxKind } from './syntax-kind.js';
 import { type Checker, createDiagnosticForNode } from './checker.js';
 import {
+  emptySymbols,
   InterfaceType,
   type Type,
   TypeFlags,
@@ -102,6 +104,7 @@ import {
   getDeclarations,
   getSymbolId,
   InternalSymbolName,
+  InstantiatedSymbol,
   setDeclarations,
   Symbol,
   SymbolFlags,
@@ -127,6 +130,15 @@ export class CheckerNameResolver extends NameResolver {
     return getSymbolOfMeaning(this.checker, symbols, name, meaning);
   }
 
+  lookupFound(found: Symbol, meaning: SymbolFlags): Symbol | undefined {
+    if ((meaning & SymbolFlags.All) === 0) return undefined;
+    const c = this.checker;
+    const symbol = getMergedSymbol(c, found);
+    if ((symbol.flags & meaning) !== 0) return symbol;
+    if ((symbol.flags & SymbolFlags.Alias) !== 0 && (getSymbolFlags(c, symbol) & meaning) !== 0) return symbol;
+    return undefined;
+  }
+
   getSymbolOfDeclaration(node: Node): Symbol | undefined {
     return getSymbolOfDeclaration(this.checker, node);
   }
@@ -139,19 +151,18 @@ export class CheckerNameResolver extends NameResolver {
     const kinds = this.checker.symbolReferenceKinds;
     const id = getSymbolId(symbol);
     const prev = kinds.get(id);
-    if ((prev & meaning) !== meaning) {
-      kinds.set(id, prev | meaning);
-      const sharedRef = this.checker.sharedRefKinds;
-      if (sharedRef !== undefined) {
-        if (id < sharedRef.length) {
-          Atomics.or(sharedRef, id, meaning);
-        } else {
-          for (const d of getDeclarations(symbol)) {
-            const s = getSymbol(d);
-            if (s !== undefined) {
-              const sid = getSymbolId(s);
-              if (sid < sharedRef.length) Atomics.or(sharedRef, sid, meaning);
-            }
+    if ((prev & meaning) !== meaning) kinds.set(id, prev | meaning);
+    const sharedRef = this.checker.recordSharedRefKinds ?? this.checker.sharedRefKinds;
+    if (sharedRef !== undefined) {
+      if (id < sharedRef.length) {
+        if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
+      } else {
+        for (const d of getDeclarations(symbol)) {
+          const s = getSymbol(d);
+          if (s !== undefined) {
+            const sid = getSymbolId(s);
+            if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning)
+              Atomics.or(sharedRef, sid, meaning);
           }
         }
       }
@@ -232,22 +243,29 @@ export class CheckerNameResolver extends NameResolver {
       (location.flags & NodeFlags.JSDoc) === 0
     ) {
       const merged = getMergedSymbol(c, result);
-      if (
-        declarationCount(merged) !== 0 &&
-        getDeclarations(merged).every(
-          (d) =>
-            d.kind === SyntaxKind.NamespaceExportDeclaration ||
-            (d.kind === SyntaxKind.SourceFile && (d as SourceFile).globalExports !== undefined),
-        )
-      )
-        c.addErrorOrSuggestion(
-          c.compilerOptions.allowUmdGlobalAccess !== true,
-          createDiagnosticForNode(
-            location,
-            Diagnostics.X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead,
-            [result.name],
-          ),
-        );
+      const declCount = declarationCount(merged);
+      if (declCount !== 0) {
+        let allUmd = true;
+        for (let i = 0; i < declCount; i++) {
+          const d = declarationAt(merged, i);
+          if (
+            d.kind !== SyntaxKind.NamespaceExportDeclaration &&
+            !(d.kind === SyntaxKind.SourceFile && (d as SourceFile).globalExports !== undefined)
+          ) {
+            allUmd = false;
+            break;
+          }
+        }
+        if (allUmd)
+          c.addErrorOrSuggestion(
+            c.compilerOptions.allowUmdGlobalAccess !== true,
+            createDiagnosticForNode(
+              location,
+              Diagnostics.X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead,
+              [result.name],
+            ),
+          );
+      }
     }
     // A parameter initializer or binding name can't reference its own parameter or the ones after it.
     const associated = associatedDeclarationForContainingInitializerOrBindingName;
@@ -500,6 +518,11 @@ function getEntityNameForExtendingInterface(node: Node): Node | undefined {
 
 /** Resolves names to their closest misspelling in scope, for "Did you mean" suggestions. */
 export class SuggestionNameResolver extends CheckerNameResolver {
+  constructor(checker: Checker) {
+    super(checker);
+    this.interceptsMisses = true;
+  }
+
   lookup(symbols: SymbolTable, name: string, meaning: SymbolFlags): Symbol | undefined {
     const symbol = getSymbolOfMeaning(this.checker, symbols, name, meaning);
     if (symbol !== undefined) return symbol;
@@ -917,8 +940,6 @@ export class MergedGlobals {
   readonly patternAmbientModuleAugmentationTargets: Map<string, Symbol>;
   /** Whether the global `undefined` is the checker's own (no declaration of `undefined` merged). */
   readonly ownUndefined: boolean;
-  /** Ids of the symbols merged into each shared symbol. */
-  readonly sources = new Map<Symbol, number[]>();
   /** Copies of the checker's `mergeDiagnostics`. */
   readonly diagnostics: Diagnostic[][] = [];
 
@@ -937,16 +958,8 @@ export class MergedGlobals {
     this.patternAmbientModules = c.patternAmbientModules.slice();
     this.patternAmbientModuleAugmentations = new Map(c.patternAmbientModuleAugmentations);
     this.patternAmbientModuleAugmentationTargets = new Map(c.patternAmbientModuleAugmentationTargets);
-    for (const [id, target] of this.mergedSymbols) {
-      let ids = this.sources.get(target);
-      if (ids === undefined) {
-        // Shared symbols are never written, so they need their ids now.
-        getSymbolId(target);
-        ids = [];
-        this.sources.set(target, ids);
-      }
-      ids.push(id);
-    }
+    // Shared symbols are never written, so they need their ids now.
+    for (const target of this.mergedSymbols.values()) getSymbolId(target);
     // The checker can add related information to its diagnostics later.
     for (const list of c.mergeDiagnostics) this.diagnostics.push(copyDiagnostics(list));
   }
@@ -981,8 +994,23 @@ export function shareMergedGlobals(c: Checker): MergedGlobals {
 /** The ids of the symbols merged into `symbol`, if it is shared with other checkers. */
 function sharedSources(c: Checker, symbol: Symbol): number[] | undefined {
   const merged = c.mergedGlobals;
-  const ids = merged !== undefined ? merged.sources.get(symbol) : undefined;
-  if (ids !== undefined) return ids;
+  if (merged !== undefined) {
+    let sources = c.mergedSources;
+    if (sources === undefined) {
+      sources = new Map<Symbol, number[]>();
+      for (const [id, target] of merged.mergedSymbols) {
+        let ids = sources.get(target);
+        if (ids === undefined) {
+          ids = [];
+          sources.set(target, ids);
+        }
+        ids.push(id);
+      }
+      c.mergedSources = sources;
+    }
+    const ids = sources.get(symbol);
+    if (ids !== undefined) return ids;
+  }
   const libs = c.libGlobals;
   return libs !== undefined ? libs.sources.get(symbol) : undefined;
 }
@@ -1083,7 +1111,8 @@ export function initializeGlobals(c: Checker): void {
     const diagnosticCount = c.diagnostics.count();
     for (let i = 0; i < libraryCount; i++) mergeFileGlobals(c, c.files[i]!);
     // Diagnostics belong to one checker, so libraries that report any aren't shared.
-    if (c.diagnostics.count() === diagnosticCount) {
+    // Skip caching for programs that are immediately shared via MergedGlobals.
+    if (c.diagnostics.count() === diagnosticCount && c.host.cachesLibGlobals()) {
       c.libGlobals = new LibGlobals(c, c.files.slice(0, libraryCount));
       libGlobalsCache.push(c.libGlobals);
     }
@@ -1407,7 +1436,9 @@ export function getExcludedSymbolFlags(flags: SymbolFlags): SymbolFlags {
 
 export function cloneSymbol(c: Checker, symbol: Symbol): Symbol {
   const result = c.newSymbol(symbol.flags, symbol.name);
-  setDeclarations(result, getDeclarations(symbol).slice());
+  const more = symbol.moreDeclarations;
+  if (more !== undefined) setDeclarations(result, more.slice());
+  else if (symbol.declaration !== undefined) result.setFirst(symbol.declaration);
   result.parent = symbol.parent;
   result.valueDeclaration = symbol.valueDeclaration;
   if (symbol.members !== undefined) result.members = new Map(symbol.members);
@@ -1422,7 +1453,9 @@ export function cloneSymbol(c: Checker, symbol: Symbol): Symbol {
  */
 function copySharedSymbol(c: Checker, shared: Symbol): Symbol {
   const result = c.newSymbol(shared.flags, shared.name);
-  setDeclarations(result, getDeclarations(shared).slice());
+  const more = shared.moreDeclarations;
+  if (more !== undefined) setDeclarations(result, more.slice());
+  else if (shared.declaration !== undefined) result.setFirst(shared.declaration);
   result.parent = shared.parent;
   result.valueDeclaration = shared.valueDeclaration;
   if (shared.members !== undefined) result.members = new Map(shared.members);
@@ -1462,7 +1495,8 @@ export function getSymbolOfDeclaration(c: Checker, node: Node): Symbol | undefin
 }
 
 function hasStaticDeclaration(symbol: Symbol): boolean {
-  for (const d of getDeclarations(symbol)) if (hasStaticModifier(d)) return true;
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) if (hasStaticModifier(declarationAt(symbol, i))) return true;
   return false;
 }
 
@@ -1478,8 +1512,11 @@ export function getLateBoundSymbol(c: Checker, symbol: Symbol): Symbol {
     } else {
       // An `F[name] = …` assignment in a script has no parent. Checking its target late-binds it
       // with the members of the function it's assigned to.
-      for (const declaration of getDeclarations(symbol))
+      const n = declarationCount(symbol);
+      for (let i = 0; i < n; i++) {
+        const declaration = declarationAt(symbol, i);
         if (declaration instanceof BinaryExpression) checkExpressionCached(c, declaration.left);
+      }
     }
   }
   if (links.lateSymbol === undefined) links.lateSymbol = symbol;
@@ -1487,7 +1524,8 @@ export function getLateBoundSymbol(c: Checker, symbol: Symbol): Symbol {
 }
 
 function hasLateBindableDeclaration(c: Checker, symbol: Symbol): boolean {
-  for (const declaration of getDeclarations(symbol)) if (hasLateBindableName(c, declaration)) return true;
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) if (hasLateBindableName(c, declarationAt(symbol, i))) return true;
   return false;
 }
 
@@ -1504,7 +1542,9 @@ export function getGlobalSymbol(
 }
 
 function getGlobalTypeDeclaration(symbol: Symbol): Node | undefined {
-  for (const d of getDeclarations(symbol)) {
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) {
+    const d = declarationAt(symbol, i);
     switch (d.kind) {
       case SyntaxKind.ClassDeclaration:
       case SyntaxKind.InterfaceDeclaration:
@@ -1768,9 +1808,36 @@ function getResolvedMembersOrExports(c: Checker, symbol: Symbol, isStatic: boole
   else early = symbol.exports ?? emptySymbolTable;
   if (isStatic) links.resolvedExports = early;
   else links.resolvedMembers = early;
+  const declarations = getDeclarations(symbol);
+  let deferredMembersList: (readonly Node[] | undefined)[] | undefined;
+  if (!isStatic) {
+    let deferredTable: SymbolTable | undefined;
+    for (let i = 0; i < declarations.length; i++) {
+      const decl = declarations[i]!;
+      if ((decl.flags & NodeFlags.DeferredMembers) === 0) continue;
+      const file = getSourceFileOfNode(decl);
+      if (file === undefined) continue;
+      const parsed = parseDeferredObjectTypeMembers(file, decl);
+      if (deferredMembersList === undefined)
+        deferredMembersList = new Array<readonly Node[] | undefined>(declarations.length).fill(undefined);
+      deferredMembersList[i] = parsed;
+      if (parsed.length !== 0) {
+        if (deferredTable === undefined) deferredTable = new Map<string, Symbol>();
+        bindDeferredTypeMembers(file, decl, symbol, parsed, deferredTable);
+      }
+    }
+    if (deferredTable !== undefined && deferredTable.size !== 0) {
+      early = early.size === 0 ? deferredTable : combineSymbolTables(c, early, deferredTable);
+      links.resolvedMembers = early;
+    }
+  }
   let late: SymbolTable | undefined;
-  for (const decl of getDeclarations(symbol)) {
-    const members = getMembersOfDeclaration(decl);
+  for (let i = 0; i < declarations.length; i++) {
+    const decl = declarations[i]!;
+    const members =
+      deferredMembersList !== undefined && deferredMembersList[i] !== undefined
+        ? deferredMembersList[i]
+        : getMembersOfDeclaration(decl);
     if (members === undefined) continue;
     for (const member of members) {
       if (isStatic !== hasStaticModifier(member)) continue;
@@ -1912,13 +1979,59 @@ function isDeclarationContainedBy(symbol: Symbol, container: Symbol): boolean {
 
 /** Value members other than signatures and index signatures, declared ones first, each part ordered by declaration. */
 export function getNamedMembers(c: Checker, members: SymbolTable | undefined, container: Symbol | undefined): Symbol[] {
-  if (members === undefined || members.size === 0) return [];
+  if (members === undefined || members.size === 0) return emptySymbols;
+  const isClassOrInterface =
+    container !== undefined && (container.flags & (SymbolFlags.Class | SymbolFlags.Interface)) !== 0;
+  let rest: Symbol[] | undefined;
+  if (!isClassOrInterface) {
+    for (const [id, symbol] of members) {
+      if (
+        isReservedMemberName(id) ||
+        ((symbol.flags & SymbolFlags.Value) === 0 && ((symbol.flags & SymbolFlags.Alias) === 0 || !symbolIsValue(c, symbol)))
+      )
+        continue;
+      if (rest === undefined) rest = [symbol];
+      else rest.push(symbol);
+    }
+    if (rest === undefined) return emptySymbols;
+    if (rest.length > 1) sortSymbols(c, rest);
+    return rest;
+  }
+  let contained: Symbol[] | undefined;
+  for (const [id, symbol] of members) {
+    if (
+      isReservedMemberName(id) ||
+      ((symbol.flags & SymbolFlags.Value) === 0 && ((symbol.flags & SymbolFlags.Alias) === 0 || !symbolIsValue(c, symbol)))
+    )
+      continue;
+    if (isDeclarationContainedBy(symbol, container!)) {
+      if (contained === undefined) contained = [symbol];
+      else contained.push(symbol);
+    } else {
+      if (rest === undefined) rest = [symbol];
+      else rest.push(symbol);
+    }
+  }
+  if (contained === undefined) {
+    if (rest === undefined) return emptySymbols;
+    if (rest.length > 1) sortSymbols(c, rest);
+    return rest;
+  }
+  if (contained.length > 1) sortSymbols(c, contained);
+  if (rest === undefined) return contained;
+  if (rest.length > 1) sortSymbols(c, rest);
+  return contained.concat(rest);
+}
+
+/** Sorts an already-filtered list of named value members in `getNamedMembers` order. */
+export function sortNamedMembers(c: Checker, members: readonly Symbol[], container: Symbol | undefined): Symbol[] {
+  if (members.length === 0) return [];
   const isClassOrInterface =
     container !== undefined && (container.flags & (SymbolFlags.Class | SymbolFlags.Interface)) !== 0;
   const contained: Symbol[] = [];
   const rest: Symbol[] = [];
-  for (const [id, symbol] of members) {
-    if (isReservedMemberName(id) || !symbolIsValue(c, symbol)) continue;
+  for (let i = 0; i < members.length; i++) {
+    const symbol = members[i]!;
     if (isClassOrInterface && isDeclarationContainedBy(symbol, container!)) contained.push(symbol);
     else rest.push(symbol);
   }
@@ -1965,11 +2078,46 @@ function sortPositions(c: Checker, members: Symbol[], positions: number[]): void
 
 /** Sorts symbols by declaration order; members are usually in that order already. */
 function sortSymbols(c: Checker, symbols: Symbol[]): void {
-  for (let i = 1; i < symbols.length; i++)
-    if (compareSymbols(c, symbols[i - 1]!, symbols[i]!) > 0) {
-      symbols.sort((a, b) => compareSymbols(c, a, b));
-      return;
+  const len = symbols.length;
+  if (len <= 1) return;
+  let prev = symbols[0]!;
+  let prevDecl = prev.declaration;
+  let outOfOrder = false;
+  for (let i = 1; i < len; i++) {
+    const cur = symbols[i]!;
+    const curDecl = cur.declaration;
+    if (
+      prevDecl !== undefined &&
+      curDecl !== undefined &&
+      prevDecl.parent !== undefined &&
+      prevDecl.parent === curDecl.parent
+    ) {
+      if (prevDecl.pos > curDecl.pos || (prevDecl.pos === curDecl.pos && compareSymbols(c, prev, cur) > 0)) {
+        outOfOrder = true;
+        break;
+      }
+    } else if (compareSymbols(c, prev, cur) > 0) {
+      outOfOrder = true;
+      break;
     }
+    prev = cur;
+    prevDecl = curDecl;
+  }
+  if (!outOfOrder) return;
+  if (len <= 16) {
+    // Stable insertion sort avoids allocating a comparator closure for small symbol lists.
+    for (let i = 1; i < len; i++) {
+      const sym = symbols[i]!;
+      let j = i - 1;
+      while (j >= 0 && compareSymbols(c, symbols[j]!, sym) > 0) {
+        symbols[j + 1] = symbols[j]!;
+        j--;
+      }
+      symbols[j + 1] = sym;
+    }
+    return;
+  }
+  symbols.sort((a, b) => compareSymbols(c, a, b));
 }
 
 // ---- Entity names
@@ -2272,8 +2420,12 @@ export function findResolutionCycleStartIndex(
 
 function resolutionHasProperty(c: Checker, target: ResolutionTarget, propertyName: number): boolean {
   switch (propertyName) {
-    case TypeSystemPropertyName.Type:
-      return c.symbolTypes.get(getSymbolId(target as Symbol)) !== undefined;
+    case TypeSystemPropertyName.Type: {
+      const sym = target as Symbol;
+      return sym instanceof InstantiatedSymbol
+        ? sym.instType !== undefined
+        : c.symbolTypes.get(getSymbolId(sym)) !== undefined;
+    }
     case TypeSystemPropertyName.DeclaredType:
       return c.symbolLinks(target as Symbol).declaredType !== undefined;
     case TypeSystemPropertyName.ResolvedTypeArguments:
@@ -2291,10 +2443,7 @@ function resolutionHasProperty(c: Checker, target: ResolutionTarget, propertyNam
         signatureSideOf(c, target as Signature).resolvedReturnType !== undefined
       );
     case TypeSystemPropertyName.ResolvedBaseConstraint:
-      return (
-        (target as Type).resolvedBaseConstraint !== undefined ||
-        sideOf(c, target as Type).resolvedBaseConstraint !== undefined
-      );
+      return sideOf(c, target as Type).resolvedBaseConstraint !== undefined;
     case TypeSystemPropertyName.InitializerIsUndefined:
       return ((c.existingNodeLinks(target as Node)?.flags ?? 0) & (1 << 25)) !== 0;
     case TypeSystemPropertyName.WriteType:

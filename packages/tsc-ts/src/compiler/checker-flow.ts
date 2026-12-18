@@ -286,6 +286,12 @@ function getTypeFactsWorker(c: Checker, t: Type, callerOnlyNeeds: TypeFacts): Ty
   if ((flags & TypeFlags.NonPrimitive) !== 0) return strict ? TypeFacts.ObjectStrictFacts : TypeFacts.ObjectFacts;
   if ((flags & TypeFlags.Never) !== 0) return TypeFacts.None;
   if ((flags & TypeFlags.Union) !== 0) {
+    if ((t.objectFlags & ObjectFlags.NonNullableUnion) !== 0) {
+      const possible = strict
+        ? TypeFacts.EmptyObjectStrictFacts | TypeFacts.FunctionStrictFacts | TypeFacts.ObjectStrictFacts
+        : TypeFacts.EmptyObjectFacts | TypeFacts.FunctionFacts | TypeFacts.ObjectFacts;
+      if ((callerOnlyNeeds & possible) === 0) return TypeFacts.None;
+    }
     let facts = TypeFacts.None;
     for (const u of typesOf(t)) facts |= getTypeFactsWorker(c, u, callerOnlyNeeds);
     return facts;

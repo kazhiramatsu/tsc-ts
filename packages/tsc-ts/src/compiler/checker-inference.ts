@@ -138,6 +138,7 @@ import {
   getBaseConstraintOrType,
   getConstraintOfType,
   getDeclarationModifierFlagsFromSymbol,
+  hasPropertiesOfType,
   getIndexInfoOfType,
   getIndexInfosOfType,
   getPropertiesOfObjectType,
@@ -487,6 +488,25 @@ export function mergeInferences(target: InferenceInfo[], source: InferenceInfo[]
 
 // ---- Inferring from types
 
+/** Outcome of a memoized `--fast` `inferTypes` walk (`fastInferMemo`). */
+class FastInferEntry {
+  readonly infos: InferenceInfo[];
+  readonly cleared: boolean;
+  readonly reliabilityFlags: number;
+  readonly searched: readonly Type[];
+
+  constructor(infos: InferenceInfo[], cleared: boolean, reliabilityFlags: number, searched: readonly Type[]) {
+    this.infos = infos;
+    this.cleared = cleared;
+    this.reliabilityFlags = reliabilityFlags | 0;
+    this.searched = searched;
+  }
+}
+
+const FastInferSlots = 2048;
+const FastInferMask = FastInferSlots - 1;
+const FastInferStride = 16;
+
 /** Infers from `source` to `target` for the type parameters of `inferences`. */
 export function inferTypes(
   c: Checker,
@@ -496,8 +516,169 @@ export function inferTypes(
   priority: InferencePriority,
   contravariant: boolean,
 ): void {
+  const n = inferences.length | 0;
+  if (
+    !c.fastMode ||
+    c.varianceStack.length !== 0 ||
+    c.flowTypeCache !== undefined ||
+    n === 0 ||
+    n > 3
+  ) {
+    const state = new InferenceState(c, inferences, target, priority, contravariant);
+    state.inferFromTypes(source, target);
+    return;
+  }
+  const caches = c.inferenceCaches;
+  if (!caches.longInferTargets.has(target)) {
+    const steps0 = caches.inferSteps;
+    const state = new InferenceState(c, inferences, target, priority, contravariant);
+    state.inferFromTypes(source, target);
+    if (caches.inferSteps - steps0 >= 16) caches.longInferTargets.add(target);
+    return;
+  }
+  const i0 = inferences[0]!;
+  if (i0.candidates.length !== 0 || i0.contraCandidates.length !== 0) {
+    const state = new InferenceState(c, inferences, target, priority, contravariant);
+    state.inferFromTypes(source, target);
+    return;
+  }
+  const tp0 = i0.typeParameter.id | 0;
+  const p0 = i0.priority | 0;
+  const f0 = ((i0.topLevel ? 1 : 0) | (i0.isFixed ? 2 : 0)) | 0;
+  const a0 = i0.impliedArity | 0;
+  let tp1 = 0;
+  let p1 = 0;
+  let f1 = 0;
+  let a1 = 0;
+  let tp2 = 0;
+  let p2 = 0;
+  let f2 = 0;
+  let a2 = 0;
+  if (n >= 2) {
+    const i1 = inferences[1]!;
+    if (i1.candidates.length !== 0 || i1.contraCandidates.length !== 0) {
+      const state = new InferenceState(c, inferences, target, priority, contravariant);
+      state.inferFromTypes(source, target);
+      return;
+    }
+    tp1 = i1.typeParameter.id | 0;
+    p1 = i1.priority | 0;
+    f1 = ((i1.topLevel ? 1 : 0) | (i1.isFixed ? 2 : 0)) | 0;
+    a1 = i1.impliedArity | 0;
+    if (n === 3) {
+      const i2 = inferences[2]!;
+      if (i2.candidates.length !== 0 || i2.contraCandidates.length !== 0) {
+        const state = new InferenceState(c, inferences, target, priority, contravariant);
+        state.inferFromTypes(source, target);
+        return;
+      }
+      tp2 = i2.typeParameter.id | 0;
+      p2 = i2.priority | 0;
+      f2 = ((i2.topLevel ? 1 : 0) | (i2.isFixed ? 2 : 0)) | 0;
+      a2 = i2.impliedArity | 0;
+    }
+  }
+  const sid = source.id | 0;
+  const tid = target.id | 0;
+  const pri = priority | 0;
+  const meta = ((contravariant ? 1 : 0) | (n << 1)) | 0;
+  let h = Math.imul(sid, 0x9e3779b1) ^ Math.imul(tid, 0x85ebca6b) ^ Math.imul(pri ^ tp0, 0xc2b2ae35) ^ meta;
+  h = (h ^ (h >>> 16)) & FastInferMask;
+  const base = h << 4;
+  let keys = caches.fastInferKeys;
+  let vals = caches.fastInferVals;
+  if (keys !== undefined && vals !== undefined) {
+    const known = vals[h];
+    if (
+      known !== undefined &&
+      keys[base] === sid &&
+      keys[base + 1] === tid &&
+      keys[base + 2] === pri &&
+      keys[base + 3] === meta &&
+      keys[base + 4] === tp0 &&
+      keys[base + 5] === p0 &&
+      keys[base + 6] === f0 &&
+      keys[base + 7] === a0 &&
+      (n < 2 || (keys[base + 8] === tp1 && keys[base + 9] === p1 && keys[base + 10] === f1 && keys[base + 11] === a1)) &&
+      (n < 3 || (keys[base + 12] === tp2 && keys[base + 13] === p2 && keys[base + 14] === f2 && keys[base + 15] === a2))
+    ) {
+      if (!havePropertiesResolved(c, known.searched)) {
+        for (let k = 0; k < n; k++) {
+          const info = inferences[k]!;
+          const saved = known.infos[k]!;
+          info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
+          info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
+          info.priority = saved.priority;
+          info.topLevel = saved.topLevel;
+        }
+        if (known.cleared) clearCachedInferences(inferences);
+        const outer = c.unresolvedPropertySearches;
+        if (outer !== undefined) for (let i = 0; i < known.searched.length; i++) outer.push(known.searched[i]!);
+        c.reliabilityFlags |= known.reliabilityFlags;
+        return;
+      }
+      vals[h] = undefined;
+    }
+  }
+  const steps0 = caches.inferSteps;
+  const saveDepth = c.instantiationDepth;
+  const saveTypes = c.typeCount;
+  const saveSigs = c.signatureCount;
+  const saveSyms = c.symbolCount;
+  const saveInst = c.instantiationCount;
+  const saveTotalInst = c.totalInstantiations;
+  const saveReports = c.reports;
+  const saveCycles = c.resolutionCycleCount;
+  const saveRel = c.reliabilityFlags;
+  const outerSearches = c.unresolvedPropertySearches;
+  const searches: Type[] = [];
+  c.unresolvedPropertySearches = searches;
+  c.reliabilityFlags = 0;
   const state = new InferenceState(c, inferences, target, priority, contravariant);
   state.inferFromTypes(source, target);
+  const walkFlags = c.reliabilityFlags;
+  c.reliabilityFlags = saveRel | walkFlags;
+  c.unresolvedPropertySearches = outerSearches;
+  if (outerSearches !== undefined) for (let i = 0; i < searches.length; i++) outerSearches.push(searches[i]!);
+  if (
+    saveDepth === 0 &&
+    caches.inferSteps - steps0 >= 16 &&
+    c.typeCount === saveTypes &&
+    c.signatureCount === saveSigs &&
+    c.symbolCount === saveSyms &&
+    c.instantiationCount === saveInst &&
+    c.totalInstantiations === saveTotalInst &&
+    c.reports === saveReports &&
+    c.resolutionCycleCount === saveCycles &&
+    c.flowTypeCache === undefined
+  ) {
+    if (keys === undefined || vals === undefined) {
+      keys = new Int32Array(FastInferSlots * FastInferStride);
+      vals = new Array<FastInferEntry | undefined>(FastInferSlots);
+      caches.fastInferKeys = keys;
+      caches.fastInferVals = vals;
+    }
+    const snapshot: InferenceInfo[] = [];
+    for (let k = 0; k < n; k++) snapshot.push(inferences[k]!.clone());
+    const uniqSearched = searches.length <= 1 ? searches : [...new Set(searches)];
+    keys[base] = sid;
+    keys[base + 1] = tid;
+    keys[base + 2] = pri;
+    keys[base + 3] = meta;
+    keys[base + 4] = tp0;
+    keys[base + 5] = p0;
+    keys[base + 6] = f0;
+    keys[base + 7] = a0;
+    keys[base + 8] = tp1;
+    keys[base + 9] = p1;
+    keys[base + 10] = f1;
+    keys[base + 11] = a1;
+    keys[base + 12] = tp2;
+    keys[base + 13] = p2;
+    keys[base + 14] = f2;
+    keys[base + 15] = a2;
+    vals[h] = new FastInferEntry(snapshot, state.clearedInferences, walkFlags, uniqSearched);
+  }
 }
 
 /** Whether no inference has a candidate or an inferred type, or is fixed, as in a new context. */
@@ -542,9 +723,9 @@ export class UnstartedInference {
   ) {
     this.state = state;
     this.inferences = inferences;
-    this.instantiations = instantiations;
-    this.depth = depth;
-    this.reliabilityFlags = reliabilityFlags;
+    this.instantiations = instantiations | 0;
+    this.depth = depth | 0;
+    this.reliabilityFlags = reliabilityFlags | 0;
     this.searched = searched;
   }
 }
@@ -792,15 +973,21 @@ function typesMatch(c: Checker, s: Type, t: Type, kind: MatchKind): boolean {
 }
 
 /** The state of one `inferTypes` walk. */
+const enum InferenceStateFlags {
+  None = 0,
+  ExpandingMask = 3,
+  Contravariant = 1 << 2,
+  Bivariant = 1 << 3,
+  ClearedInferences = 1 << 4,
+}
+
 class InferenceState {
   readonly c: Checker;
   readonly inferences: InferenceInfo[];
   readonly originalTarget: Type;
-  priority: number;
-  inferencePriority: number = InferencePriority.MaxValue;
-  contravariant: boolean;
-  bivariant = false;
-  expandingFlags: ExpandingFlags = ExpandingFlags.None;
+  priority: InferencePriority;
+  inferencePriority: InferencePriority = InferencePriority.MaxValue;
+  private stateFlags: InferenceStateFlags;
   propagationType: Type | undefined = undefined;
   /**
    * The statuses of the pairs invokeOnce finished, for each priority and variance of the walk (`visitMode`), by
@@ -810,19 +997,19 @@ class InferenceState {
   visited: Map<number, Map<number, InferencePriority>> | undefined = undefined;
   visitedSpelled: Map<string, InferencePriority> | undefined = undefined;
   /** The mode `visitedPairs` belongs to, or -1 before the first `visitedPairsOf`. */
-  visitedMode = -1;
+  visitedMode: InferencePriority = -1 as InferencePriority;
   /** `visited`'s map for `visitedMode`; a walk mostly stays in one mode. */
   visitedPairs: Map<number, InferencePriority> | undefined = undefined;
   /** The first finished pair with packed ids (-1 before it), its mode and its status. */
   firstVisitKey = -1;
-  firstVisitMode = 0;
+  firstVisitMode: InferencePriority = 0 as InferencePriority;
   firstVisitStatus: InferencePriority = InferencePriority.MaxValue;
   /**
    * Where this walk's entries start on the checker's invokeOnce stacks (`InferenceCaches.invokeSourceStack`). The
    * `stackDepth` entries from there are live: the pairs being visited.
    */
-  readonly stackBase: number;
-  stackDepth = 0;
+  readonly stackBase: InferencePriority;
+  stackDepth: InferencePriority = 0 as InferencePriority;
 
   constructor(
     c: Checker,
@@ -835,8 +1022,43 @@ class InferenceState {
     this.inferences = inferences;
     this.originalTarget = originalTarget;
     this.priority = priority;
-    this.contravariant = contravariant;
-    this.stackBase = c.inferenceCaches.invokeStackDepth;
+    this.stateFlags = contravariant ? InferenceStateFlags.Contravariant : InferenceStateFlags.None;
+    this.stackBase = (c.inferenceCaches.invokeStackDepth | 0) as InferencePriority;
+  }
+
+  get contravariant(): boolean {
+    return (this.stateFlags & InferenceStateFlags.Contravariant) !== 0;
+  }
+
+  set contravariant(v: boolean) {
+    if (v) this.stateFlags |= InferenceStateFlags.Contravariant;
+    else this.stateFlags &= ~InferenceStateFlags.Contravariant;
+  }
+
+  get bivariant(): boolean {
+    return (this.stateFlags & InferenceStateFlags.Bivariant) !== 0;
+  }
+
+  set bivariant(v: boolean) {
+    if (v) this.stateFlags |= InferenceStateFlags.Bivariant;
+    else this.stateFlags &= ~InferenceStateFlags.Bivariant;
+  }
+
+  get clearedInferences(): boolean {
+    return (this.stateFlags & InferenceStateFlags.ClearedInferences) !== 0;
+  }
+
+  set clearedInferences(v: boolean) {
+    if (v) this.stateFlags |= InferenceStateFlags.ClearedInferences;
+    else this.stateFlags &= ~InferenceStateFlags.ClearedInferences;
+  }
+
+  get expandingFlags(): ExpandingFlags {
+    return (this.stateFlags & InferenceStateFlags.ExpandingMask) as ExpandingFlags;
+  }
+
+  set expandingFlags(v: ExpandingFlags) {
+    this.stateFlags = (this.stateFlags & ~InferenceStateFlags.ExpandingMask) | (v & InferenceStateFlags.ExpandingMask);
   }
 
   infoFor(t: Type): InferenceInfo | undefined {
@@ -845,6 +1067,7 @@ class InferenceState {
 
   inferFromTypes(source: Type, target: Type): void {
     const c = this.c;
+    if (c.fastMode) c.inferenceCaches.inferSteps++;
     if (!couldContainTypeVariables(c, target) || isNoInferType(c, target)) return;
     if (source === c.wildcardType || source === c.blockedStringType) {
       // Infer the `any`-like source for every type parameter referenced in the target.
@@ -996,11 +1219,13 @@ class InferenceState {
             if (inference.contraCandidates === noCandidates) inference.contraCandidates = [];
             inference.contraCandidates.push(candidate);
             clearCachedInferences(this.inferences);
+            this.clearedInferences = true;
           }
         } else if (!inference.candidates.includes(candidate)) {
           if (inference.candidates === noCandidates) inference.candidates = [];
           inference.candidates.push(candidate);
           clearCachedInferences(this.inferences);
+          this.clearedInferences = true;
         }
       }
       if (
@@ -1011,9 +1236,10 @@ class InferenceState {
       ) {
         inference.topLevel = false;
         clearCachedInferences(this.inferences);
+        this.clearedInferences = true;
       }
     }
-    this.inferencePriority = Math.min(this.inferencePriority, this.priority);
+    if (this.priority < this.inferencePriority) this.inferencePriority = this.priority;
   }
 
   /**
@@ -1043,14 +1269,14 @@ class InferenceState {
 
   inferWithPriority(source: Type, target: Type, newPriority: InferencePriority): void {
     const savePriority = this.priority;
-    this.priority |= newPriority;
+    this.priority = (this.priority | newPriority) as InferencePriority;
     this.inferFromTypes(source, target);
     this.priority = savePriority;
   }
 
   inferFromContravariantTypesWithPriority(source: Type, target: Type, newPriority: InferencePriority): void {
     const savePriority = this.priority;
-    this.priority |= newPriority;
+    this.priority = (this.priority | newPriority) as InferencePriority;
     this.inferFromContravariantTypes(source, target);
     this.priority = savePriority;
   }
@@ -1079,7 +1305,7 @@ class InferenceState {
     const key = visitKey(source, target);
     const status = this.getVisited(source, target, key, mode);
     if (status !== undefined) {
-      this.inferencePriority = Math.min(this.inferencePriority, status);
+      if (status < this.inferencePriority) this.inferencePriority = status;
       return;
     }
     const saveInferencePriority = this.inferencePriority;
@@ -1094,9 +1320,18 @@ class InferenceState {
       setStackEntry(caches.invokeSourceStack, end - 1, source);
       setStackEntry(caches.invokeTargetStack, end - 1, target);
       setNumberEntry(caches.invokeModeStack, end - 1, mode);
-      setNumberEntry(caches.invokeSourceIdentities, end - 1, 0);
-      setNumberEntry(caches.invokeTargetIdentities, end - 1, 0);
-      this.stackDepth = stackDepth + 1;
+      if (end > caches.invokeSourceIdentities.length) {
+        const nextLen = caches.invokeSourceIdentities.length * 2;
+        const nextSrc = new Int32Array(nextLen);
+        nextSrc.set(caches.invokeSourceIdentities);
+        caches.invokeSourceIdentities = nextSrc;
+        const nextTgt = new Int32Array(nextLen);
+        nextTgt.set(caches.invokeTargetIdentities);
+        caches.invokeTargetIdentities = nextTgt;
+      }
+      caches.invokeSourceIdentities[end - 1] = 0;
+      caches.invokeTargetIdentities[end - 1] = 0;
+      this.stackDepth = ((stackDepth + 1) | 0) as InferencePriority;
       caches.invokeStackDepth = end;
       if (isDeeplyNestedStackEntry(this.c, caches.invokeSourceStack, caches.invokeSourceIdentities, start, end, 2))
         this.expandingFlags |= ExpandingFlags.Source;
@@ -1128,7 +1363,7 @@ class InferenceState {
       this.expandingFlags = saveExpandingFlags;
     }
     this.setVisited(source, target, key, mode, this.inferencePriority);
-    this.inferencePriority = Math.min(this.inferencePriority, saveInferencePriority);
+    if (saveInferencePriority < this.inferencePriority) this.inferencePriority = saveInferencePriority;
   }
 
   /**
@@ -1164,7 +1399,7 @@ class InferenceState {
       visited.set(source.id + ',' + target.id + ',' + mode, status);
     } else if (this.firstVisitKey < 0) {
       this.firstVisitKey = key;
-      this.firstVisitMode = mode;
+      this.firstVisitMode = (mode | 0) as InferencePriority;
       this.firstVisitStatus = status;
     } else {
       let modes = this.visited;
@@ -1176,7 +1411,7 @@ class InferenceState {
       if (pairs === undefined) {
         pairs = new Map<number, InferencePriority>();
         modes.set(mode, pairs);
-        this.visitedMode = mode;
+        this.visitedMode = (mode | 0) as InferencePriority;
         this.visitedPairs = pairs;
       }
       pairs.set(key, status);
@@ -1205,7 +1440,7 @@ class InferenceState {
     if (mode === this.visitedMode) return this.visitedPairs;
     const pairs = this.visited?.get(mode);
     if (pairs !== undefined) {
-      this.visitedMode = mode;
+      this.visitedMode = (mode | 0) as InferencePriority;
       this.visitedPairs = pairs;
     }
     return pairs;
@@ -1213,68 +1448,128 @@ class InferenceState {
 
   inferFromMatchingTypes(sources: Type[], targets: Type[], kind: MatchKind): MatchedTypes {
     const c = this.c;
-    const matchedSources: Type[] = [];
-    const matchedTargets: Type[] = [];
-    for (const t of targets)
-      for (const s of sources)
+    let matchedSources: Type[] | undefined;
+    let matchedTargets: Type[] | undefined;
+    for (let ti = 0; ti < targets.length; ti++) {
+      const t = targets[ti]!;
+      for (let si = 0; si < sources.length; si++) {
+        const s = sources[si]!;
         if (typesMatch(c, s, t, kind)) {
           if (kind !== MatchKind.CloselyMatched) this.inferFromTypes(s, t);
-          if (!matchedSources.includes(s)) matchedSources.push(s);
-          if (!matchedTargets.includes(t)) matchedTargets.push(t);
+          if (matchedSources === undefined) matchedSources = [s];
+          else if (!matchedSources.includes(s)) matchedSources.push(s);
+          if (matchedTargets === undefined) matchedTargets = [t];
+          else if (!matchedTargets.includes(t)) matchedTargets.push(t);
         }
-    if (kind === MatchKind.CloselyMatched) {
+      }
+    }
+    if (matchedSources === undefined && matchedTargets === undefined) return new MatchedTypes(sources, targets);
+    if (kind === MatchKind.CloselyMatched && matchedTargets !== undefined && matchedSources !== undefined) {
       // Infer to closely matched targets in decreasing depth of generic instantiations: an inference
       // from a more deeply nested type argument has had more layers of instantiation stripped away. For
       // example, from `string[] | string[][]` to `T[] | T[][]`, relating `string[][]` to `T[][]` infers
       // `string`, a better inference than the `string[]` that relating `string[][]` to `T[]` infers.
       matchedTargets.sort((t1, t2) => compareTypesAndDepth(c, t1, t2));
-      for (const t of matchedTargets)
-        for (const s of matchedSources) if (typesMatch(c, s, t, kind)) this.inferFromTypes(s, t);
+      for (let ti = 0; ti < matchedTargets.length; ti++) {
+        const t = matchedTargets[ti]!;
+        for (let si = 0; si < matchedSources.length; si++) {
+          const s = matchedSources[si]!;
+          if (typesMatch(c, s, t, kind)) this.inferFromTypes(s, t);
+        }
+      }
     }
-    return new MatchedTypes(
-      matchedSources.length !== 0 ? sources.filter((t) => !matchedSources.includes(t)) : sources,
-      matchedTargets.length !== 0 ? targets.filter((t) => !matchedTargets.includes(t)) : targets,
-    );
+    let remSources = sources;
+    if (matchedSources !== undefined) {
+      remSources = [];
+      for (let i = 0; i < sources.length; i++) {
+        const s = sources[i]!;
+        if (!matchedSources.includes(s)) remSources.push(s);
+      }
+    }
+    let remTargets = targets;
+    if (matchedTargets !== undefined) {
+      remTargets = [];
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i]!;
+        if (!matchedTargets.includes(t)) remTargets.push(t);
+      }
+    }
+    return new MatchedTypes(remSources, remTargets);
   }
 
   inferToMultipleTypes(source: Type, targets: Type[], targetFlags: TypeFlags): void {
     let typeVariableCount = 0;
     if ((targetFlags & TypeFlags.Union) !== 0) {
       let nakedTypeVariable: Type | undefined = undefined;
-      const sources = (source.flags & TypeFlags.Union) !== 0 ? typesOf(source) : [source];
-      const matched: boolean[] = [];
-      for (let i = 0; i < sources.length; i++) matched.push(false);
-      let inferenceCircularity = false;
-      // Infer to targets that aren't naked type variables first, tracking which sources produced
-      // inferences of the same quality as a naked type variable would get.
-      for (const t of targets) {
-        if (this.infoFor(t) !== undefined) {
-          nakedTypeVariable = t;
-          typeVariableCount++;
-        } else
-          for (let i = 0; i < sources.length; i++) {
+      if ((source.flags & TypeFlags.Union) === 0) {
+        let matched = false;
+        let inferenceCircularity = false;
+        for (let ti = 0; ti < targets.length; ti++) {
+          const t = targets[ti]!;
+          if (this.infoFor(t) !== undefined) {
+            nakedTypeVariable = t;
+            typeVariableCount++;
+          } else {
             const saveInferencePriority = this.inferencePriority;
             this.inferencePriority = InferencePriority.MaxValue;
-            this.inferFromTypes(sources[i]!, t);
-            if (this.inferencePriority === this.priority) matched[i] = true;
-            inferenceCircularity = inferenceCircularity || this.inferencePriority === InferencePriority.Circularity;
-            this.inferencePriority = Math.min(this.inferencePriority, saveInferencePriority);
+            this.inferFromTypes(source, t);
+            const curPriority = this.inferencePriority as InferencePriority;
+            if (curPriority === this.priority) matched = true;
+            inferenceCircularity = inferenceCircularity || curPriority === InferencePriority.Circularity;
+            if (saveInferencePriority < curPriority) this.inferencePriority = saveInferencePriority;
           }
-      }
-      if (typeVariableCount === 0) {
-        // Infer `A | B` for T from `A | B` to `T & (X | Y)`.
-        const intersectionTypeVariable = this.getSingleTypeVariableFromIntersectionTypes(targets);
-        if (intersectionTypeVariable !== undefined)
-          this.inferWithPriority(source, intersectionTypeVariable, InferencePriority.NakedTypeVariable);
-        return;
-      }
-      // With a single naked type variable and no circularities, infer the unmatched sources to it.
-      if (typeVariableCount === 1 && !inferenceCircularity) {
-        const unmatched: Type[] = [];
-        for (let i = 0; i < sources.length; i++) if (!matched[i]) unmatched.push(sources[i]!);
-        if (unmatched.length !== 0) {
-          this.inferFromTypes(getUnionType(this.c, unmatched), nakedTypeVariable!);
+        }
+        if (typeVariableCount === 0) {
+          const intersectionTypeVariable = this.getSingleTypeVariableFromIntersectionTypes(targets);
+          if (intersectionTypeVariable !== undefined)
+            this.inferWithPriority(source, intersectionTypeVariable, InferencePriority.NakedTypeVariable);
           return;
+        }
+        if (typeVariableCount === 1 && !inferenceCircularity && !matched) {
+          this.inferFromTypes(source, nakedTypeVariable!);
+          return;
+        }
+      } else {
+        const sources = typesOf(source);
+        const matched = new Uint8Array(sources.length);
+        let inferenceCircularity = false;
+        // Infer to targets that aren't naked type variables first, tracking which sources produced
+        // inferences of the same quality as a naked type variable would get.
+        for (let ti = 0; ti < targets.length; ti++) {
+          const t = targets[ti]!;
+          if (this.infoFor(t) !== undefined) {
+            nakedTypeVariable = t;
+            typeVariableCount++;
+          } else
+            for (let i = 0; i < sources.length; i++) {
+              const saveInferencePriority = this.inferencePriority;
+              this.inferencePriority = InferencePriority.MaxValue;
+              this.inferFromTypes(sources[i]!, t);
+              const curPriority = this.inferencePriority as InferencePriority;
+              if (curPriority === this.priority) matched[i] = 1;
+              inferenceCircularity = inferenceCircularity || curPriority === InferencePriority.Circularity;
+              if (saveInferencePriority < curPriority) this.inferencePriority = saveInferencePriority;
+            }
+        }
+        if (typeVariableCount === 0) {
+          // Infer `A | B` for T from `A | B` to `T & (X | Y)`.
+          const intersectionTypeVariable = this.getSingleTypeVariableFromIntersectionTypes(targets);
+          if (intersectionTypeVariable !== undefined)
+            this.inferWithPriority(source, intersectionTypeVariable, InferencePriority.NakedTypeVariable);
+          return;
+        }
+        // With a single naked type variable and no circularities, infer the unmatched sources to it.
+        if (typeVariableCount === 1 && !inferenceCircularity) {
+          let unmatched: Type[] | undefined;
+          for (let i = 0; i < sources.length; i++)
+            if (matched[i] === 0) {
+              if (unmatched === undefined) unmatched = [sources[i]!];
+              else unmatched.push(sources[i]!);
+            }
+          if (unmatched !== undefined) {
+            this.inferFromTypes(getUnionType(this.c, unmatched), nakedTypeVariable!);
+            return;
+          }
         }
       }
     } else {
@@ -1572,10 +1867,62 @@ class InferenceState {
         kind === SyntaxKind.MethodDeclaration ||
         kind === SyntaxKind.MethodSignature ||
         kind === SyntaxKind.Constructor;
-      applyToParameterTypes(c, source, target, (s, t) => this.inferFromContravariantTypesIfStrictFunctionTypes(s, t));
+      const sourceCount = getParameterCount(c, source);
+      const targetCount = getParameterCount(c, target);
+      const sourceRestType = getEffectiveRestType(c, source);
+      const targetRestType = getEffectiveRestType(c, target);
+      const targetNonRestCount = targetRestType !== undefined ? targetCount - 1 : targetCount;
+      const paramCount = sourceRestType !== undefined ? targetNonRestCount : Math.min(sourceCount, targetNonRestCount);
+      const sourceThisType = getThisTypeOfSignature(c, source);
+      if (sourceThisType !== undefined) {
+        const targetThisType = getThisTypeOfSignature(c, target);
+        if (targetThisType !== undefined)
+          this.inferFromContravariantTypesIfStrictFunctionTypes(sourceThisType, targetThisType);
+      }
+      for (let i = 0; i < paramCount; i++)
+        this.inferFromContravariantTypesIfStrictFunctionTypes(
+          getTypeAtPosition(c, source, i),
+          getTypeAtPosition(c, target, i),
+        );
+      if (targetRestType !== undefined) {
+        let readonlyRest = false;
+        if (isConstTypeVariable(c, targetRestType, 0)) {
+          readonlyRest = true;
+          if ((targetRestType.flags & TypeFlags.Union) !== 0) {
+            const members = typesOf(targetRestType);
+            for (let i = 0; i < members.length; i++) {
+              if (isMutableArrayLikeType(c, members[i]!)) {
+                readonlyRest = false;
+                break;
+              }
+            }
+          } else if (isMutableArrayLikeType(c, targetRestType)) {
+            readonlyRest = false;
+          }
+        }
+        this.inferFromContravariantTypesIfStrictFunctionTypes(
+          getRestTypeAtPosition(c, source, paramCount, readonlyRest),
+          targetRestType,
+        );
+      }
       this.bivariant = saveBivariant;
     }
-    applyToReturnTypes(c, source, target, (s, t) => this.inferFromTypes(s, t));
+    const targetTypePredicate = getTypePredicateOfSignature(c, target);
+    if (targetTypePredicate !== undefined) {
+      const sourceTypePredicate = getTypePredicateOfSignature(c, source);
+      if (
+        sourceTypePredicate !== undefined &&
+        typePredicateKindsMatch(sourceTypePredicate, targetTypePredicate) &&
+        sourceTypePredicate.type !== undefined &&
+        targetTypePredicate.type !== undefined
+      ) {
+        this.inferFromTypes(sourceTypePredicate.type, targetTypePredicate.type);
+        return;
+      }
+    }
+    const targetReturnType = getReturnTypeOfSignature(c, target);
+    if (couldContainTypeVariables(c, targetReturnType))
+      this.inferFromTypes(getReturnTypeOfSignature(c, source), targetReturnType);
   }
 
   inferFromIndexTypes(source: Type, target: Type): void {
@@ -2363,7 +2710,8 @@ function createReverseMappedType(
   if (
     !(
       getIndexInfoOfType(c, source, c.stringType) !== undefined ||
-      (getPropertiesOfType(c, source).length !== 0 && isPartiallyInferableType(c, source))
+      ((c.fastMode ? hasPropertiesOfType(c, source) : getPropertiesOfType(c, source).length !== 0) &&
+        isPartiallyInferableType(c, source))
     )
   )
     return undefined;
@@ -2654,7 +3002,7 @@ export function getInferredType(c: Checker, context: InferenceContext, index: nu
 
 function clearActiveMapperCaches(c: Checker): void {
   for (let i = 0; i < c.activeMapperDepth; i++) {
-    c.activeMapperCaches[i]!.clear();
+    c.activeMapperCaches[i]!.clearCachedTypes();
     const aliases = c.activeMapperAliasCaches[i];
     if (aliases !== undefined) aliases.clear();
   }
@@ -2705,17 +3053,35 @@ function getCovariantInference(c: Checker, inference: InferenceInfo, signature: 
     !primitiveConstraint &&
     inference.topLevel &&
     (inference.isFixed || !isTypeParameterAtTopLevelInReturnType(c, signature, inference.typeParameter));
+  const len = candidates.length;
+  if (len === 1) {
+    const t0 = candidates[0]!;
+    const w0 = primitiveConstraint
+      ? getRegularTypeOfLiteralType(c, t0)
+      : widenLiteralTypes
+        ? getWidenedLiteralType(c, t0)
+        : t0;
+    return getWidenedType(c, w0);
+  }
   let baseCandidates = candidates;
+  let pooled = false;
   if (primitiveConstraint || widenLiteralTypes) {
-    baseCandidates = [];
-    for (const t of candidates)
+    baseCandidates = c.freeTypeLists.pop() ?? [];
+    pooled = true;
+    for (let i = 0; i < len; i++) {
+      const t = candidates[i]!;
       baseCandidates.push(primitiveConstraint ? getRegularTypeOfLiteralType(c, t) : getWidenedLiteralType(c, t));
+    }
   }
   // Positions implying a combined result infer a union, others a common supertype.
   const unwidenedType =
     (inference.priority & InferencePriority.PriorityImpliesCombination) !== 0
       ? getUnionTypeEx(c, baseCandidates, UnionReduction.Subtype, undefined, undefined)
       : getCommonSupertype(c, baseCandidates);
+  if (pooled) {
+    baseCandidates.length = 0;
+    c.freeTypeLists.push(baseCandidates);
+  }
   return getWidenedType(c, unwidenedType);
 }
 
@@ -2908,8 +3274,8 @@ export class InferenceCaches {
   readonly invokeSourceStack: Type[] = [];
   readonly invokeTargetStack: Type[] = [];
   readonly invokeModeStack: number[] = [];
-  readonly invokeSourceIdentities: RecursionId[] = [];
-  readonly invokeTargetIdentities: RecursionId[] = [];
+  invokeSourceIdentities = new Int32Array(128);
+  invokeTargetIdentities = new Int32Array(128);
   invokeStackDepth = 0;
   /** inferReverseMappedType's recursion stacks; the first `reverseStackDepth` entries of each are live. */
   readonly reverseSourceStack: Type[] = [];
@@ -2925,6 +3291,11 @@ export class InferenceCaches {
   readonly seenOnce = new UnstartedInference(UnstartedInferenceState.Seen, [], 0, 0, 0, []);
   /** The `unstartedInferences` entry of a walk that is never skipped. */
   readonly alwaysWalked = new UnstartedInference(UnstartedInferenceState.Unusable, [], 0, 0, 0, []);
+  /** `--fast` general inference memo state (`inferTypes`). */
+  inferSteps = 0;
+  readonly longInferTargets = new Set<Type>();
+  fastInferKeys: Int32Array | undefined = undefined;
+  fastInferVals: (FastInferEntry | undefined)[] | undefined = undefined;
 }
 
 // ---- Constraints of `infer` type parameters

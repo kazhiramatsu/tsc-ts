@@ -48,7 +48,7 @@ export function sharedContainerThreshold(): number {
     const n = Number(raw);
     if (n >= 0) return n;
   }
-  return isFastMode() ? 40_000 : 200_000;
+  return 200_000;
 }
 
 /** The words of a board: [0] the cursor, [1] the runs helpers took, [2] 1 once a checker found a diagnostic in the file. */
@@ -85,7 +85,7 @@ export function sharedStatementBoards(
   const threshold = sharedContainerThreshold();
   if (threshold === 0) return undefined;
   const fast = isFastMode();
-  const minClassChars = fast ? Math.min(threshold, 12_000) : threshold;
+  const minClassChars = threshold;
   const reserves = getEmitScriptTarget(options) <= ScriptTarget.ES2021;
   const keys: number[] = [];
   for (const i of order) {

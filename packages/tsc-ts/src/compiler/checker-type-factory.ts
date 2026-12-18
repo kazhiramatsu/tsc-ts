@@ -53,6 +53,7 @@ import {
   emptySymbols,
   emptyTypes,
   ReferenceCache,
+  typeListHash2,
 } from './checker-types.js';
 import { getNamedMembers, getMembersOfSymbol } from './checker-symbols.js';
 import {
@@ -525,11 +526,14 @@ export function compareSymbols(c: Checker, s1: Symbol | undefined, s2: Symbol | 
   if (s1 === s2) return 0;
   if (s1 === undefined) return 1;
   if (s2 === undefined) return -1;
-  if (declarationCount(s1) !== 0 && declarationCount(s2) !== 0) {
-    const r = compareNodes(c, s1.declaration!, s2.declaration!);
+  const d1 = s1.declaration;
+  const d2 = s2.declaration;
+  if (d1 !== undefined && d2 !== undefined) {
+    const p1 = d1.parent;
+    const r = p1 !== undefined && p1 === d2.parent ? d1.pos - d2.pos : compareNodes(c, d1, d2);
     if (r !== 0) return r;
-  } else if (declarationCount(s1) !== 0) return -1;
-  else if (declarationCount(s2) !== 0) return 1;
+  } else if (d1 !== undefined) return -1;
+  else if (d2 !== undefined) return 1;
   const r = compareCodePoints(s1.name, s2.name);
   if (r !== 0) return r;
   if (structuralTies) return 0;
@@ -636,8 +640,8 @@ export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: T
   if (m1 === m2) return 0;
   if (m1 === undefined) return 1;
   if (m2 === undefined) return -1;
-  const k1 = m1.kind();
-  const k2 = m2.kind();
+  const k1 = m1.mapperKind === TypeMapperKind.ArrayToSingle ? TypeMapperKind.Unknown : m1.mapperKind;
+  const k2 = m2.mapperKind === TypeMapperKind.ArrayToSingle ? TypeMapperKind.Unknown : m2.mapperKind;
   if (k1 !== k2) return k1 - k2;
   switch (k1) {
     case TypeMapperKind.Simple: {
@@ -1101,23 +1105,37 @@ export function mapTypeEx(
   const origin = union.origin;
   const types =
     origin !== undefined && (origin.flags & TypeFlags.Union) !== 0 ? (origin as UnionType).types : union.types;
-  const mapped: Type[] = [];
-  let changed = false;
-  for (const s of types) {
+  // Lazy copy from the first constituent that changes; most maps keep every constituent.
+  let mapped: Type[] | undefined;
+  const len = types.length;
+  for (let i = 0; i < len; i++) {
+    const s = types[i]!;
     const m = (s.flags & TypeFlags.Union) !== 0 ? mapTypeEx(c, s, f, noReductions) : f(s);
-    if (m !== s) changed = true;
-    if (m !== undefined) mapped.push(m);
+    if (mapped !== undefined) {
+      if (m !== undefined) mapped.push(m);
+    } else if (m !== s) {
+      mapped = c.freeTypeLists.pop() ?? [];
+      for (let j = 0; j < i; j++) mapped.push(types[j]!);
+      if (m !== undefined) mapped.push(m);
+    }
   }
-  if (!changed) return type;
-  if (mapped.length === 0) return undefined;
-  return getUnionTypeEx(c, mapped, noReductions ? UnionReduction.None : UnionReduction.Literal, undefined, undefined);
+  if (mapped === undefined) return type;
+  if (mapped.length === 0) {
+    recycleTypeList(c, mapped);
+    return undefined;
+  }
+  const res = getUnionTypeEx(c, mapped, noReductions ? UnionReduction.None : UnionReduction.Literal, undefined, undefined);
+  recycleTypeList(c, mapped);
+  return res;
 }
 
 export function mapTypeWithAlias(c: Checker, type: Type, f: (t: Type) => Type, alias: TypeAlias | undefined): Type {
   if ((type.flags & TypeFlags.Union) !== 0 && alias !== undefined) {
-    const mapped: Type[] = [];
+    const mapped = c.freeTypeLists.pop() ?? [];
     for (const t of (type as UnionType).types) mapped.push(f(t));
-    return getUnionTypeEx(c, mapped, UnionReduction.Literal, alias, undefined);
+    const res = getUnionTypeEx(c, mapped, UnionReduction.Literal, alias, undefined);
+    recycleTypeList(c, mapped);
+    return res;
   }
   // oxfmt-ignore
   return mapType(c, type, f); // scriptc-allow SC6107 a method runs on a value from worker data whose class scriptc cannot name
@@ -1131,22 +1149,44 @@ export function filterType(c: Checker, type: Type, f: (t: Type) => boolean): Typ
     let removed = 0;
     while (removed < types.length && f(types[removed]!)) removed++;
     if (removed === types.length) return type;
+    const origin = union.origin;
+    if (origin === undefined || (origin.flags & TypeFlags.Union) === 0) {
+      let first: Type | undefined = removed > 0 ? types[0] : undefined;
+      let filtered: Type[] | undefined;
+      if (removed > 1) {
+        filtered = [];
+        for (let i = 0; i < removed; i++) filtered.push(types[i]!);
+      }
+      for (let i = removed + 1; i < types.length; i++) {
+        const t = types[i]!;
+        if (f(t)) {
+          if (filtered !== undefined) filtered.push(t);
+          else if (first === undefined) first = t;
+          else filtered = [first, t];
+        }
+      }
+      if (filtered === undefined) return first ?? c.neverType;
+      return getUnionTypeFromSortedList(
+        c,
+        filtered,
+        union.objectFlags & (ObjectFlags.PrimitiveUnion | ObjectFlags.ContainsIntersections),
+        undefined,
+        undefined,
+      );
+    }
     const filtered: Type[] = [];
     for (let i = 0; i < removed; i++) filtered.push(types[i]!);
     for (let i = removed + 1; i < types.length; i++) {
       const t = types[i]!;
       if (f(t)) filtered.push(t);
     }
-    const origin = union.origin;
     let newOrigin: Type | undefined;
-    if (origin !== undefined && (origin.flags & TypeFlags.Union) !== 0) {
-      const originTypes = (origin as UnionType).types;
-      const originFiltered: Type[] = [];
-      for (const u of originTypes) if ((u.flags & TypeFlags.Union) !== 0 || f(u)) originFiltered.push(u);
-      if (originTypes.length - originFiltered.length === types.length - filtered.length) {
-        if (originFiltered.length === 1) return originFiltered[0]!;
-        newOrigin = newUnionType(c, ObjectFlags.None, originFiltered);
-      }
+    const originTypes = (origin as UnionType).types;
+    const originFiltered: Type[] = [];
+    for (const u of originTypes) if ((u.flags & TypeFlags.Union) !== 0 || f(u)) originFiltered.push(u);
+    if (originTypes.length - originFiltered.length === types.length - filtered.length) {
+      if (originFiltered.length === 1) return originFiltered[0]!;
+      newOrigin = newUnionType(c, ObjectFlags.None, originFiltered);
     }
     return getUnionTypeFromSortedList(
       c,
@@ -1284,11 +1324,19 @@ function hasConstrainedIntersection(types: readonly Type[]): boolean {
   return false;
 }
 
+function recycleTypeList(c: Checker, list: Type[]): void {
+  list.length = 0;
+  c.freeTypeLists.push(list);
+}
+
 class TypeSet {
-  types: Type[] = [];
+  types: Type[];
   includes = 0;
   /** Index of the type added or found last, or -1. */
   last = -1;
+  constructor(buf: Type[]) {
+    this.types = buf;
+  }
 }
 
 /**
@@ -1341,12 +1389,15 @@ function getUnionTypeWorker(
   alias: TypeAlias | undefined,
   origin: Type | undefined,
 ): Type {
-  const set = new TypeSet();
+  const buf = c.freeTypeLists.pop() ?? [];
+  const set = new TypeSet(buf);
   addTypesToUnion(c, set, types);
   let typeSet = set.types;
+  let borrowed: Type[] | undefined = buf;
   const includes = set.includes;
   if (unionReduction !== UnionReduction.None) {
     if ((includes & TypeFlags.AnyOrUnknown) !== 0) {
+      recycleTypeList(c, buf);
       if ((includes & TypeFlags.Any) !== 0) {
         if ((includes & TypeFlags.IncludesWildcard) !== 0) return c.wildcardType;
         if ((includes & TypeFlags.IncludesError) !== 0) return c.errorType;
@@ -1374,12 +1425,20 @@ function getUnionTypeWorker(
     )
       removeStringLiteralsMatchedByTemplateLiterals(c, typeSet);
     if ((includes & TypeFlags.IncludesConstrainedTypeVariable) !== 0) removeConstrainedTypeVariables(c, typeSet);
-    if (unionReduction === UnionReduction.Subtype) {
+    if (unionReduction === UnionReduction.Subtype && typeSet.length >= 2) {
       const reduced = removeSubtypes(c, typeSet, (includes & TypeFlags.Object) !== 0);
-      if (reduced === undefined) return c.errorType;
+      if (reduced === undefined) {
+        recycleTypeList(c, buf);
+        return c.errorType;
+      }
+      // On cache hit `reduced !== buf`, so `buf` is unused and can be recycled.
+      // On cache miss `reduced === buf`, and `c.subtypeReductionCache` now owns `buf`.
+      if (reduced !== buf) recycleTypeList(c, buf);
+      borrowed = undefined;
       typeSet = reduced;
     }
     if (typeSet.length === 0) {
+      if (borrowed !== undefined) recycleTypeList(c, borrowed);
       if ((includes & TypeFlags.Null) !== 0)
         return (includes & TypeFlags.IncludesNonWideningType) !== 0 ? c.nullType : c.nullWideningType;
       if ((includes & TypeFlags.Undefined) !== 0)
@@ -1400,7 +1459,10 @@ function getUnionTypeWorker(
         }
       if (!inNamed) reducedTypes.push(t);
     }
-    if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) return namedUnions[0]!;
+    if (alias === undefined && namedUnions.length === 1 && reducedTypes.length === 0) {
+      if (borrowed !== undefined) recycleTypeList(c, borrowed);
+      return namedUnions[0]!;
+    }
     // A denormalized origin only when the union came from named unions with no overlap.
     let namedTypesCount = 0;
     for (const u of namedUnions) namedTypesCount += (u as UnionType).types.length;
@@ -1412,7 +1474,26 @@ function getUnionTypeWorker(
   const objectFlags =
     ((includes & TypeFlags.NotPrimitiveUnion) !== 0 ? 0 : ObjectFlags.PrimitiveUnion) |
     ((includes & TypeFlags.Intersection) !== 0 ? ObjectFlags.ContainsIntersections : 0);
-  return getUnionTypeFromSortedList(c, typeSet, objectFlags, alias, origin);
+  return getUnionTypeFromSortedListWorker(c, typeSet, objectFlags, alias, origin, borrowed);
+}
+
+const nonNullableUnionKinds =
+  TypeFlags.DefinitelyNonNullable & ~(TypeFlags.TemplateLiteral | TypeFlags.StringMapping);
+
+/** Computes propagating flags and NonNullableUnion in a single pass over sorted union constituents. */
+function getUnionObjectFlags(types: readonly Type[]): ObjectFlags {
+  let propagating = 0;
+  let allFlags = 0;
+  for (let i = 0; i < types.length; i++) {
+    const t = types[i]!;
+    const f = t.flags;
+    allFlags |= f;
+    if ((f & TypeFlags.Nullable) === 0) propagating |= t.objectFlags;
+  }
+  return (
+    (propagating & ObjectFlags.PropagatingFlags) |
+    ((allFlags & ~nonNullableUnionKinds) === 0 ? ObjectFlags.NonNullableUnion : ObjectFlags.None)
+  );
 }
 
 /** Assumes `types` is sorted and deduplicated. */
@@ -1423,8 +1504,26 @@ export function getUnionTypeFromSortedList(
   alias: TypeAlias | undefined,
   origin: Type | undefined,
 ): Type {
-  if (types.length === 0) return c.neverType;
-  if (types.length === 1) return types[0]!;
+  return getUnionTypeFromSortedListWorker(c, types, precomputedObjectFlags, alias, origin, undefined);
+}
+
+function getUnionTypeFromSortedListWorker(
+  c: Checker,
+  types: Type[],
+  precomputedObjectFlags: ObjectFlags,
+  alias: TypeAlias | undefined,
+  origin: Type | undefined,
+  borrowed: Type[] | undefined,
+): Type {
+  if (types.length === 0) {
+    if (borrowed !== undefined) recycleTypeList(c, borrowed);
+    return c.neverType;
+  }
+  if (types.length === 1) {
+    const sole = types[0]!;
+    if (borrowed !== undefined) recycleTypeList(c, borrowed);
+    return sole;
+  }
   // Unions are found by a hash of their key; the spelled key is only needed when two keys share a
   // hash, for the second one.
   const hash = unionKeyHash(types, origin, alias);
@@ -1434,25 +1533,26 @@ export function getUnionTypeFromSortedList(
     key = unionKey(types, origin, alias);
     result = c.unionTypes.get(key);
   }
-  if (result === undefined) {
-    const union = newUnionType(
-      c,
-      precomputedObjectFlags | getPropagatingFlagsOfTypes(types, TypeFlags.Nullable),
-      types,
-    );
-    union.origin = origin;
-    union.alias = alias;
-    if (
-      types.length === 2 &&
-      (types[0]!.flags & TypeFlags.BooleanLiteral) !== 0 &&
-      (types[1]!.flags & TypeFlags.BooleanLiteral) !== 0
-    )
-      union.flags |= TypeFlags.Boolean;
-    if (key === undefined) c.unionTypesByHash.set(hash, union);
-    else c.unionTypes.set(key, union);
-    result = union;
+  if (result !== undefined) {
+    if (borrowed !== undefined) recycleTypeList(c, borrowed);
+    return result;
   }
-  return result;
+  const union = newUnionType(
+    c,
+    precomputedObjectFlags | getUnionObjectFlags(types),
+    types,
+  );
+  union.origin = origin;
+  union.alias = alias;
+  if (
+    types.length === 2 &&
+    (types[0]!.flags & TypeFlags.BooleanLiteral) !== 0 &&
+    (types[1]!.flags & TypeFlags.BooleanLiteral) !== 0
+  )
+    union.flags |= TypeFlags.Boolean;
+  if (key === undefined) c.unionTypesByHash.set(hash, union);
+  else c.unionTypes.set(key, union);
+  return union;
 }
 
 function addTypesToUnion(c: Checker, set: TypeSet, types: readonly Type[]): void {
@@ -1773,7 +1873,11 @@ export function isGenericStringLikeType(c: Checker, t: Type): boolean {
 export function intersectTypes(c: Checker, type1: Type | undefined, type2: Type | undefined): Type | undefined {
   if (type1 === undefined) return type2;
   if (type2 === undefined) return type1;
-  return getIntersectionType(c, [type1, type2]);
+  const pair = c.freeTypeLists.pop() ?? [];
+  pair.push(type1, type2);
+  const res = getIntersectionTypeEx(c, pair, IntersectionFlags.None, undefined);
+  recycleTypeList(c, pair);
+  return res;
 }
 
 export function getIntersectionType(c: Checker, types: Type[]): Type {
@@ -1787,11 +1891,15 @@ export function getIntersectionType(c: Checker, types: Type[]): Type {
  */
 class OrderedTypeSet {
   private static readonly INDEX_AFTER = 8;
-  readonly values: Type[] = [];
+  readonly values: Type[];
   private index: Set<Type> | undefined;
   /** The enum literal types in the set, by the plain value they denote, once it has any. */
   enumLiterals: Map<string | number, Type> | undefined;
   includes = 0;
+
+  constructor(buf: Type[]) {
+    this.values = buf;
+  }
 
   has(t: Type): boolean {
     return this.index !== undefined ? this.index.has(t) : this.values.includes(t);
@@ -1903,12 +2011,17 @@ export function getIntersectionTypeEx(
   flags: IntersectionFlags,
   alias: TypeAlias | undefined,
 ): Type {
-  const set = new OrderedTypeSet();
+  const buf = c.freeTypeLists.pop() ?? [];
+  const set = new OrderedTypeSet(buf);
   addTypesToIntersection(c, set, types);
   const typeSet = set.values;
   const includes = set.includes;
   let objectFlags = ObjectFlags.None;
-  if ((includes & TypeFlags.Never) !== 0) return typeSet.includes(c.silentNeverType) ? c.silentNeverType : c.neverType;
+  if ((includes & TypeFlags.Never) !== 0) {
+    const res = typeSet.includes(c.silentNeverType) ? c.silentNeverType : c.neverType;
+    recycleTypeList(c, buf);
+    return res;
+  }
   if (
     (c.strictNullChecks &&
       (includes & TypeFlags.Nullable) !== 0 &&
@@ -1919,20 +2032,27 @@ export function getIntersectionTypeEx(
     disjoint(includes, TypeFlags.BigIntLike) ||
     disjoint(includes, TypeFlags.ESSymbolLike) ||
     disjoint(includes, TypeFlags.VoidLike)
-  )
+  ) {
+    recycleTypeList(c, buf);
     return c.neverType;
+  }
   if (
     (includes & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping)) !== 0 &&
     (includes & TypeFlags.StringLiteral) !== 0
   ) {
-    if (extractRedundantTemplateLiterals(c, typeSet)) return c.neverType;
+    if (extractRedundantTemplateLiterals(c, typeSet)) {
+      recycleTypeList(c, buf);
+      return c.neverType;
+    }
   }
   if ((includes & TypeFlags.Any) !== 0) {
+    recycleTypeList(c, buf);
     if ((includes & TypeFlags.IncludesWildcard) !== 0) return c.wildcardType;
     if ((includes & TypeFlags.IncludesError) !== 0) return c.errorType;
     return c.anyType;
   }
   if (!c.strictNullChecks && (includes & TypeFlags.Nullable) !== 0) {
+    recycleTypeList(c, buf);
     if ((includes & TypeFlags.IncludesEmptyObject) !== 0) return c.neverType;
     if ((includes & TypeFlags.Undefined) !== 0) return c.undefinedType;
     return c.nullType;
@@ -1949,8 +2069,15 @@ export function getIntersectionTypeEx(
     if ((flags & IntersectionFlags.NoSupertypeReduction) === 0) removeRedundantSupertypes(c, typeSet, includes);
   }
   if ((includes & TypeFlags.IncludesMissingType) !== 0) typeSet[typeSet.indexOf(c.undefinedType)] = c.missingType;
-  if (typeSet.length === 0) return c.unknownType;
-  if (typeSet.length === 1) return typeSet[0]!;
+  if (typeSet.length === 0) {
+    recycleTypeList(c, buf);
+    return c.unknownType;
+  }
+  if (typeSet.length === 1) {
+    const sole = typeSet[0]!;
+    recycleTypeList(c, buf);
+    return sole;
+  }
   if (typeSet.length === 2 && (flags & IntersectionFlags.NoConstraintReduction) === 0) {
     const typeVarIndex = (typeSet[0]!.flags & TypeFlags.TypeVariable) === 0 ? 1 : 0;
     const typeVariable = typeSet[typeVarIndex]!;
@@ -1964,14 +2091,20 @@ export function getIntersectionTypeEx(
       // T & P where P is a primitive, `object` or {}.
       const constraint = getBaseConstraintOfType(c, typeVariable);
       if (constraint !== undefined && everyType(constraint, (t) => isPrimitiveOrObjectOrEmptyType(c, t))) {
-        if (isTypeStrictSubtypeOf(c, constraint, primitiveType)) return typeVariable;
+        if (isTypeStrictSubtypeOf(c, constraint, primitiveType)) {
+          recycleTypeList(c, buf);
+          return typeVariable;
+        }
         if (
           !(
             (constraint.flags & TypeFlags.Union) !== 0 &&
             someType(constraint, (n) => isTypeStrictSubtypeOf(c, n, primitiveType))
           )
         ) {
-          if (!isTypeStrictSubtypeOf(c, primitiveType, constraint)) return c.neverType;
+          if (!isTypeStrictSubtypeOf(c, primitiveType, constraint)) {
+            recycleTypeList(c, buf);
+            return c.neverType;
+          }
         }
         objectFlags = ObjectFlags.IsConstrainedTypeVariable;
       }
@@ -1982,65 +2115,75 @@ export function getIntersectionTypeEx(
   const keyTag = (flags & IntersectionFlags.NoConstraintReduction) === 0 ? 0 : 1;
   const hash = typeListHash(typeSet, keyAlias, keyTag);
   let result = c.intersectionTypes.get(hash, typeSet, keyAlias, keyTag);
-  let keyTypes = typeSet;
-  if (result === undefined) {
-    if ((includes & TypeFlags.Union) !== 0) {
-      // The distributions below change `typeSet`; the key is the list before.
-      keyTypes = typeSet.slice();
-      if (intersectUnionsOfPrimitiveTypes(c, typeSet)) {
-        // Restart with fresh flags; reduction happens at most once.
-        result = getIntersectionTypeEx(c, typeSet, flags, alias);
-      } else if (everyIsUnionWithUndefined(typeSet)) {
-        let containedUndefinedType: Type = c.undefinedType;
-        for (const t of typeSet) if (containsMissingType(c, t)) containedUndefinedType = c.missingType;
-        for (let i = 0; i < typeSet.length; i++)
-          typeSet[i] = filterType(c, typeSet[i]!, (t) => (t.flags & TypeFlags.Undefined) === 0);
-        result = getUnionTypeEx(
-          c,
-          [getIntersectionTypeEx(c, typeSet, flags, undefined), containedUndefinedType],
-          UnionReduction.Literal,
-          alias,
-          undefined,
-        );
-      } else if (everyIsUnionWithNull(typeSet)) {
-        for (let i = 0; i < typeSet.length; i++)
-          typeSet[i] = filterType(c, typeSet[i]!, (t) => (t.flags & TypeFlags.Null) === 0);
-        result = getUnionTypeEx(
-          c,
-          [getIntersectionTypeEx(c, typeSet, flags, undefined), c.nullType],
-          UnionReduction.Literal,
-          alias,
-          undefined,
-        );
-      } else if (typeSet.length >= 3 && types.length > 2) {
-        // Divide and conquer: (A & B) & (C & D).
-        const middle = typeSet.length >> 1;
-        result = getIntersectionTypeEx(
-          c,
-          [
-            getIntersectionTypeEx(c, typeSet.slice(0, middle), flags, undefined),
-            getIntersectionTypeEx(c, typeSet.slice(middle), flags, undefined),
-          ],
-          flags,
-          alias,
-        );
-      } else {
-        if (!checkCrossProductUnion(c, typeSet)) return c.errorType;
-        const constituents = getCrossProductIntersections(c, typeSet, flags);
-        let origin: Type | undefined;
-        if (
-          someHasFlags(constituents, TypeFlags.Intersection) &&
-          getConstituentCountOfTypes(constituents) > getConstituentCountOfTypes(typeSet)
-        )
-          origin = newIntersectionType(c, ObjectFlags.None, typeSet);
-        result = getUnionTypeEx(c, constituents, UnionReduction.Literal, alias, origin);
-      }
-    } else {
-      result = newIntersectionType(c, objectFlags | getPropagatingFlagsOfTypes(types, TypeFlags.Nullable), typeSet);
-      result.alias = alias;
-    }
-    c.intersectionTypes.set(hash, keyTypes, keyAlias, keyTag, result);
+  if (result !== undefined) {
+    recycleTypeList(c, buf);
+    return result;
   }
+  let keyTypes = typeSet;
+  let ownsBuf = true;
+  if ((includes & TypeFlags.Union) !== 0) {
+    // The distributions below change `typeSet`; the key is the list before.
+    keyTypes = typeSet.slice();
+    if (intersectUnionsOfPrimitiveTypes(c, typeSet)) {
+      // Restart with fresh flags; reduction happens at most once.
+      result = getIntersectionTypeEx(c, typeSet, flags, alias);
+    } else if (everyIsUnionWithUndefined(typeSet)) {
+      let containedUndefinedType: Type = c.undefinedType;
+      for (const t of typeSet) if (containsMissingType(c, t)) containedUndefinedType = c.missingType;
+      for (let i = 0; i < typeSet.length; i++)
+        typeSet[i] = filterType(c, typeSet[i]!, (t) => (t.flags & TypeFlags.Undefined) === 0);
+      result = getUnionTypeEx(
+        c,
+        [getIntersectionTypeEx(c, typeSet, flags, undefined), containedUndefinedType],
+        UnionReduction.Literal,
+        alias,
+        undefined,
+      );
+    } else if (everyIsUnionWithNull(typeSet)) {
+      for (let i = 0; i < typeSet.length; i++)
+        typeSet[i] = filterType(c, typeSet[i]!, (t) => (t.flags & TypeFlags.Null) === 0);
+      result = getUnionTypeEx(
+        c,
+        [getIntersectionTypeEx(c, typeSet, flags, undefined), c.nullType],
+        UnionReduction.Literal,
+        alias,
+        undefined,
+      );
+    } else if (typeSet.length >= 3 && types.length > 2) {
+      // Divide and conquer: (A & B) & (C & D).
+      const middle = typeSet.length >> 1;
+      result = getIntersectionTypeEx(
+        c,
+        [
+          getIntersectionTypeEx(c, typeSet.slice(0, middle), flags, undefined),
+          getIntersectionTypeEx(c, typeSet.slice(middle), flags, undefined),
+        ],
+        flags,
+        alias,
+      );
+    } else {
+      if (!checkCrossProductUnion(c, typeSet)) {
+        recycleTypeList(c, buf);
+        return c.errorType;
+      }
+      const constituents = getCrossProductIntersections(c, typeSet, flags);
+      let origin: Type | undefined;
+      if (
+        someHasFlags(constituents, TypeFlags.Intersection) &&
+        getConstituentCountOfTypes(constituents) > getConstituentCountOfTypes(typeSet)
+      ) {
+        origin = newIntersectionType(c, ObjectFlags.None, typeSet);
+        ownsBuf = false;
+      }
+      result = getUnionTypeEx(c, constituents, UnionReduction.Literal, alias, origin);
+    }
+  } else {
+    result = newIntersectionType(c, objectFlags | getPropagatingFlagsOfTypes(types, TypeFlags.Nullable), typeSet);
+    result.alias = alias;
+    ownsBuf = false;
+  }
+  c.intersectionTypes.set(hash, keyTypes, keyAlias, keyTag, result);
+  if (ownsBuf) recycleTypeList(c, buf);
   return result;
 }
 
@@ -2331,10 +2474,95 @@ export function createTypeReference(c: Checker, target: Type, typeArguments: Typ
   return createTypeReferenceEx(c, target, typeArguments, ObjectFlags.None);
 }
 
-export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: Type[], objectFlags: ObjectFlags): Type {
-  const hash = typeListHash(typeArguments, undefined, 0);
+/** Single-argument `createTypeReference` without allocating a temporary 1-element array. */
+export function createTypeReference1(c: Checker, target: Type, t0: Type): Type {
   const generic = sideOf(c, target as InterfaceType);
   let references = generic.references;
+  if (references !== undefined) {
+    const existing = references.get1(t0);
+    if (existing !== undefined) return existing;
+  } else {
+    references = new ReferenceCache();
+    generic.references = references;
+  }
+  const type = newObjectType(
+    c,
+    ObjectFlags.Reference | (t0.objectFlags & ObjectFlags.PropagatingFlags),
+    target.symbol,
+  ) as TypeReference;
+  type.target = target;
+  type.resolvedTypeArguments = c.typeLists.intern1(t0, emptyTypes, true);
+  references.add1(t0, type);
+  return type;
+}
+
+/** Two-argument `createTypeReference` without allocating a temporary 2-element array. */
+export function createTypeReference2(c: Checker, target: Type, t0: Type, t1: Type): Type {
+  const generic = sideOf(c, target as InterfaceType);
+  let references = generic.references;
+  if (references !== undefined) {
+    const existing = references.get2(t0, t1);
+    if (existing !== undefined) return existing;
+  } else {
+    references = new ReferenceCache();
+    generic.references = references;
+  }
+  const hash = typeListHash2(t0.id | 0, t1.id | 0);
+  const type = newObjectType(
+    c,
+    ObjectFlags.Reference | ((t0.objectFlags | t1.objectFlags) & ObjectFlags.PropagatingFlags),
+    target.symbol,
+  ) as TypeReference;
+  type.target = target;
+  type.resolvedTypeArguments = c.typeLists.intern2(hash, t0, t1);
+  references.add2(hash, t0, t1, type);
+  return type;
+}
+
+export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: Type[], objectFlags: ObjectFlags): Type {
+  const generic = sideOf(c, target as InterfaceType);
+  let references = generic.references;
+  if (typeArguments.length === 1) {
+    const t0 = typeArguments[0]!;
+    if (references !== undefined) {
+      const existing = references.get1(t0);
+      if (existing !== undefined) return existing;
+    } else {
+      references = new ReferenceCache();
+      generic.references = references;
+    }
+    const type = newObjectType(
+      c,
+      ObjectFlags.Reference | objectFlags | getPropagatingFlagsOfTypes(typeArguments, TypeFlags.None),
+      target.symbol,
+    ) as TypeReference;
+    type.target = target;
+    type.resolvedTypeArguments = c.typeLists.intern1(t0, typeArguments);
+    references.add1(t0, type);
+    return type;
+  }
+  if (typeArguments.length === 2) {
+    const t0 = typeArguments[0]!;
+    const t1 = typeArguments[1]!;
+    if (references !== undefined) {
+      const existing = references.get2(t0, t1);
+      if (existing !== undefined) return existing;
+    } else {
+      references = new ReferenceCache();
+      generic.references = references;
+    }
+    const hash = typeListHash2(t0.id | 0, t1.id | 0);
+    const type = newObjectType(
+      c,
+      ObjectFlags.Reference | objectFlags | getPropagatingFlagsOfTypes(typeArguments, TypeFlags.None),
+      target.symbol,
+    ) as TypeReference;
+    type.target = target;
+    type.resolvedTypeArguments = c.typeLists.intern2(hash, t0, t1);
+    references.add2(hash, t0, t1, type);
+    return type;
+  }
+  const hash = typeListHash(typeArguments, undefined, 0);
   if (references === undefined) {
     references = new ReferenceCache();
     generic.references = references;

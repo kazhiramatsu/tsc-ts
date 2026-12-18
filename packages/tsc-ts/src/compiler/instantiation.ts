@@ -2,6 +2,7 @@
 import { lazyObjectFlags, sideOf, sideOfIfAny } from './side-state.js';
 import {
   type Node,
+  NodeFlags,
   NodeVisitor,
   getBody,
   getInitializer,
@@ -18,8 +19,12 @@ import { Diagnostics } from './diagnostics.js';
 import { SyntaxKind } from './syntax-kind.js';
 import type { Checker, VarianceReporting } from './checker.js';
 import {
+  AccessFlags,
   CachedTypeKind,
   cachedTypeKey,
+  ElementFlags,
+  type TupleType,
+  IndexFlags,
   IndexInfo,
   type IndexType,
   type IndexedAccessType,
@@ -35,6 +40,7 @@ import {
   TypeAlias,
   TypeFlags,
   TypeMapper,
+  TypeMapperKind,
   TypeParameter,
   type TypeReference,
   type UnionType,
@@ -42,22 +48,32 @@ import {
   emptyTypes,
   newTypeMapper,
   SimpleTypeMapper,
+  ArrayTypeMapper,
+  ActiveMapperCache,
   TypeListCache,
+  typeListHash2,
   getMappedType,
+  getNonDistributedTypeParameter,
 } from './checker-types.js';
+import { isFastMode } from './fast-mode.js';
 import {
   IntersectionFlags,
   UnionReduction,
   createDeferredTypeReference,
+  createNormalizedTupleType,
   createNormalizedTypeReference,
+  createTypeReference1,
+  createTypeReference2,
   getIntersectionType,
   getIntersectionTypeEx,
   getPropagatingFlagsOfTypes,
   getTemplateLiteralType,
   getTypeArguments,
   getUnionTypeEx,
+  isTupleType,
   newObjectType,
   aliasKey,
+  tupleTargetOf,
   typesOf,
   typeListHash,
 } from './checker-type-factory.js';
@@ -68,7 +84,7 @@ import {
   isInDistributiveContext,
 } from './checker-type-nodes.js';
 import {
-  getConditionalTypeInstantiation,
+  getConditionalTypeInstantiationCombined,
   getIndexType,
   getIndexedAccessTypeEx,
   getStringMappingType,
@@ -79,13 +95,16 @@ import {
   isGenericType,
   isNoInferType,
   getNoInferType,
+  tryFastTupleIndexedAccess,
 } from './checker-type-operators.js';
 import { getConstraintDeclaration } from './checker-declared-types.js';
 import { isTypeAssignableTo } from './relations.js';
 import { getFirstIdentifier } from './checker-symbols.js';
 import {
   CheckFlags,
+  InstantiatedSymbol,
   copyDeclarations,
+  declarationAt,
   declarationCount,
   getDeclarations,
   getSymbolId,
@@ -195,18 +214,21 @@ export function instantiateTypeWithAlias(
   alias: TypeAlias | undefined,
 ): Type {
   if (mapper === undefined) return type;
-  // `couldContainTypeVariables`, answered here when the type's own flags decide it. Aliases with type
-  // arguments may be copied with new arguments even when the type itself has no type variables.
-  let could: boolean;
-  if ((type.flags & TypeFlags.StructuredOrInstantiable) === 0) could = false;
-  else {
-    const objectFlags = type.objectFlags;
-    could =
-      (objectFlags & ObjectFlags.CouldContainTypeVariablesComputed) !== 0
-        ? (objectFlags & ObjectFlags.CouldContainTypeVariables) !== 0
-        : couldContainTypeVariables(c, type);
+  const typeFlags = type.flags;
+  const isTypeParam = (typeFlags & TypeFlags.TypeParameter) !== 0;
+  if (!isTypeParam) {
+    // `couldContainTypeVariables`, answered here when the type's own flags decide it. Aliases with type
+    // arguments may be copied with new arguments even when the type itself has no type variables.
+    let could = false;
+    if ((typeFlags & TypeFlags.StructuredOrInstantiable) !== 0) {
+      const objectFlags = type.objectFlags;
+      could =
+        (objectFlags & ObjectFlags.CouldContainTypeVariablesComputed) !== 0
+          ? (objectFlags & ObjectFlags.CouldContainTypeVariables) !== 0
+          : couldContainTypeVariables(c, type);
+    }
+    if (!could && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type))) return type;
   }
-  if (!could && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type))) return type;
   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000) {
     // Probably infinitely expanding generic types; stop with the error type, naming the types whose
     // instantiations nest three or more times. The hit is recorded with every other limit hit, reported
@@ -225,28 +247,32 @@ export function instantiateTypeWithAlias(
     else c.error(c.currentNode, Diagnostics.Type_instantiation_is_excessively_deep_and_possibly_infinite);
     return c.errorType;
   }
-  const depth = c.activeMapperDepth | 0;
-  const mapperId = mapper.id | 0;
+  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array/ArrayToSingle mappers skip
+  // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
+  if (isTypeParam && c.fastMode) {
+    const mk = mapper.mapperKind | 0;
+    if (mk === TypeMapperKind.Simple) {
+      const sm = mapper as SimpleTypeMapper;
+      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+      return tp === sm.source ? sm.target : tp;
+    }
+    if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) return getMappedType(type, mapper);
+  }
+  const index = mapper.activeSlot | 0;
+  let depth = 0;
   let aliasCacheKey: string | undefined = undefined;
-  let index = (depth - 1) | 0;
-  while (index >= 0 && c.activeMapperIds[index]! !== mapperId) index = (index - 1) | 0;
-  if (index === -1) {
-    // The previous mapper at this depth cleared its slot on pop.
-    if (depth === c.activeMapperIds.length) {
-      const grown = new Int32Array(depth * 2);
-      grown.set(c.activeMapperIds);
-      c.activeMapperIds = grown;
-    }
-    c.activeMapperIds[depth] = mapperId;
-    if (depth === c.activeMapperCaches.length) {
-      c.activeMapperCaches.push(new Map<number, Type>());
-      c.activeMapperAliasCaches.push(undefined);
-    }
-    c.activeMapperDepth = depth + 1;
-  } else {
+  if (index !== -1) {
     let cached: Type | undefined = undefined;
     if (alias === undefined) {
-      cached = c.activeMapperCaches[index]!.get(type.id);
+      const cache = c.activeMapperCaches[index]!;
+      const k = type.id | 0;
+      const slots = cache.slots;
+      const i0 = (k ^ (k >>> 15)) & cache.mask;
+      const p0 = i0 << 1;
+      if ((slots[p0]! | 0) === cache.gen) {
+        if ((slots[p0 + 1]! | 0) === k) return cache.values[i0]!;
+        cached = cache.getCachedType(k);
+      }
     } else {
       // The alias cache is keyed by the type and the alias; the key is built once, here, for the
       // lookup and the store below, since it is a string allocation on the hottest checker path.
@@ -255,6 +281,30 @@ export function instantiateTypeWithAlias(
       if (cache !== undefined) cached = cache.get(aliasCacheKey);
     }
     if (cached !== undefined) return cached;
+  } else {
+    // Leaf TypeParameter lookup on a top-level Simple/Array/ArrayToSingle mapper cannot recurse or touch any cache.
+    if (isTypeParam) {
+      const mk = mapper.mapperKind | 0;
+      if (mk === TypeMapperKind.Simple) {
+        c.instantiationCount++;
+        c.totalInstantiations++;
+        const sm = mapper as SimpleTypeMapper;
+        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+        return tp === sm.source ? sm.target : tp;
+      }
+      if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) {
+        c.instantiationCount++;
+        c.totalInstantiations++;
+        return getMappedType(type, mapper);
+      }
+    }
+    depth = c.activeMapperDepth | 0;
+    mapper.activeSlot = depth;
+    if (depth === c.activeMapperCaches.length) {
+      c.activeMapperCaches.push(new ActiveMapperCache());
+      c.activeMapperAliasCaches.push(undefined);
+    }
+    c.activeMapperDepth = depth + 1;
   }
   c.instantiationCount++;
   c.totalInstantiations++;
@@ -265,13 +315,14 @@ export function instantiateTypeWithAlias(
   c.instantiationDepth = instantiationDepth + 1;
   const result = instantiateTypeWorker(c, type, mapper, alias);
   if (index === -1) {
+    mapper.activeSlot = -1;
     c.activeMapperDepth = depth;
     const cache = c.activeMapperCaches[depth]!;
-    if (cache.size !== 0) cache.clear();
+    if (cache.size !== 0) cache.clearCachedTypes();
     const aliases = c.activeMapperAliasCaches[depth];
     if (aliases !== undefined && aliases.size !== 0) aliases.clear();
   } else if (alias === undefined) {
-    c.activeMapperCaches[index]!.set(type.id, result);
+    c.activeMapperCaches[index]!.setCachedType(type.id, result);
   } else {
     let cache = c.activeMapperAliasCaches[index];
     if (cache === undefined) {
@@ -322,7 +373,7 @@ function aliasCouldContainTypeVariables(c: Checker, type: Type): boolean {
  * has the module's declarations, and a module is never within the scope of a type parameter.
  */
 function isModuleWrapperSymbol(symbol: Symbol): boolean {
-  const declaration = getDeclarations(symbol)[0];
+  const declaration = symbol.declaration;
   return (
     declaration !== undefined &&
     (declaration.kind === SyntaxKind.SourceFile || declaration.kind === SyntaxKind.ModuleDeclaration)
@@ -392,11 +443,15 @@ function isNonGenericTopLevelType(type: Type): boolean {
   const alias = type.alias;
   if (alias === undefined || alias.typeArguments.length !== 0) return false;
   let declaration: Node | undefined;
-  for (const d of getDeclarations(alias.symbol))
+  const sym = alias.symbol;
+  const declCount = declarationCount(sym);
+  for (let i = 0; i < declCount; i++) {
+    const d = declarationAt(sym, i);
     if (d.kind === SyntaxKind.TypeAliasDeclaration || d.kind === SyntaxKind.JSTypeAliasDeclaration) {
       declaration = d;
       break;
     }
+  }
   if (declaration === undefined) return false;
   for (let n = declaration.parent; n !== undefined; n = n.parent) {
     if (n.kind === SyntaxKind.SourceFile) return true;
@@ -414,6 +469,27 @@ function instantiateTypeWorker(c: Checker, type: Type, mapper: TypeMapper, alias
     if ((objectFlags & (ObjectFlags.Reference | ObjectFlags.Anonymous | ObjectFlags.Mapped)) === 0) return type;
     if ((objectFlags & ObjectFlags.Reference) !== 0 && (type as TypeReference).node === undefined) {
       const resolved = (type as TypeReference).resolvedTypeArguments ?? emptyTypes;
+      const len = resolved.length;
+      if (len === 1) {
+        const t0 = resolved[0]!;
+        const m0 = instantiateType(c, t0, mapper);
+        if (m0 === t0) return type;
+        const target = (type as TypeReference).target!;
+        if ((target.objectFlags & ObjectFlags.Tuple) === 0 || ((target as TupleType).combinedFlags & ElementFlags.NonRequired) === 0)
+          return createTypeReference1(c, target, m0);
+        return createNormalizedTupleType(c, target as TupleType, [m0], ObjectFlags.None);
+      }
+      if (len === 2) {
+        const t0 = resolved[0]!;
+        const t1 = resolved[1]!;
+        const m0 = instantiateType(c, t0, mapper);
+        const m1 = instantiateType(c, t1, mapper);
+        if (m0 === t0 && m1 === t1) return type;
+        const target = (type as TypeReference).target!;
+        if ((target.objectFlags & ObjectFlags.Tuple) === 0 || ((target as TupleType).combinedFlags & ElementFlags.NonRequired) === 0)
+          return createTypeReference2(c, target, m0, m1);
+        return createNormalizedTupleType(c, target as TupleType, [m0, m1], ObjectFlags.None);
+      }
       const newTypeArguments = instantiateTypes(c, resolved, mapper);
       if (newTypeArguments === resolved) return type;
       return createNormalizedTypeReference(c, (type as TypeReference).target!, newTypeArguments);
@@ -428,19 +504,57 @@ function instantiateTypeWorker(c: Checker, type: Type, mapper: TypeMapper, alias
       if (origin !== undefined && (origin.flags & TypeFlags.UnionOrIntersection) !== 0) source = origin;
     }
     const types = typesOf(source);
-    const newTypes = instantiateTypes(c, types, mapper);
-    if (newTypes === types && alias?.symbol === type.alias?.symbol) return type;
+    const newTypes = instantiateTypesPooled(c, types, mapper);
+    const pooled = newTypes !== types;
+    if (!pooled && alias?.symbol === type.alias?.symbol) return type;
     const newAlias = alias ?? instantiateTypeAlias(c, type.alias, mapper);
-    if ((source.flags & TypeFlags.Intersection) !== 0)
-      return getIntersectionTypeEx(c, newTypes, IntersectionFlags.None, newAlias);
-    return getUnionTypeEx(c, newTypes, UnionReduction.Literal, newAlias, undefined);
+    const res =
+      (source.flags & TypeFlags.Intersection) !== 0
+        ? getIntersectionTypeEx(c, newTypes, IntersectionFlags.None, newAlias)
+        : getUnionTypeEx(c, newTypes, UnionReduction.Literal, newAlias, undefined);
+    if (pooled) {
+      newTypes.length = 0;
+      c.freeTypeLists.push(newTypes);
+    }
+    return res;
   }
   if ((flags & TypeFlags.Index) !== 0) return getIndexType(c, instantiateType(c, (type as IndexType).target, mapper));
   if ((flags & TypeFlags.IndexedAccess) !== 0) {
     const access = type as IndexedAccessType;
+    const objectType = instantiateType(c, access.objectType, mapper);
+    if (
+      c.fastMode &&
+      alias === undefined &&
+      type.alias === undefined &&
+      access.accessFlags === AccessFlags.None &&
+      !c.noUncheckedIndexedAccess &&
+      isTupleType(objectType) &&
+      (tupleTargetOf(objectType).combinedFlags & (ElementFlags.Optional | ElementFlags.Variable)) === 0 &&
+      (access.indexType.flags & TypeFlags.Intersection) !== 0
+    ) {
+      const idxTypes = typesOf(access.indexType);
+      if (idxTypes.length === 2) {
+        const t0 = idxTypes[0]!;
+        const t1 = idxTypes[1]!;
+        const key =
+          (t0.flags & TypeFlags.Index) !== 0 &&
+          (t0 as IndexType).target === access.objectType &&
+          (t0 as IndexType).indexFlags === IndexFlags.None
+            ? t1
+            : (t1.flags & TypeFlags.Index) !== 0 &&
+                (t1 as IndexType).target === access.objectType &&
+                (t1 as IndexType).indexFlags === IndexFlags.None
+              ? t0
+              : undefined;
+        if (key !== undefined) {
+          const fast = tryFastTupleIndexedAccess(c, objectType, instantiateType(c, key, mapper));
+          if (fast !== undefined) return fast;
+        }
+      }
+    }
     return getIndexedAccessTypeEx(
       c,
-      instantiateType(c, access.objectType, mapper),
+      objectType,
       instantiateType(c, access.indexType, mapper),
       access.accessFlags,
       undefined,
@@ -449,25 +563,37 @@ function instantiateTypeWorker(c: Checker, type: Type, mapper: TypeMapper, alias
   }
   if ((flags & TypeFlags.TemplateLiteral) !== 0) {
     const template = type as TemplateLiteralType;
-    const newTypes = instantiateTypes(c, template.types, mapper);
+    const srcTypes = template.types;
+    const newTypes = instantiateTypesPooled(c, srcTypes, mapper);
+    const pooled = newTypes !== srcTypes;
     // The result depends only on the template and the instantiated types; with union types it is
     // their cross product, so each list is expanded once.
     const hash = typeListHash(newTypes, undefined, template.id);
     let result = c.templateLiteralInstantiations.get(hash, newTypes, undefined, template.id);
-    if (result === undefined) {
-      result = getTemplateLiteralType(c, template.texts, newTypes);
-      // A cross product that is too large reports an error at the current node each time.
-      if (result !== c.errorType) c.templateLiteralInstantiations.set(hash, newTypes, undefined, template.id, result);
+    if (result !== undefined) {
+      if (pooled) {
+        newTypes.length = 0;
+        c.freeTypeLists.push(newTypes);
+      }
+      return result;
+    }
+    result = getTemplateLiteralType(c, template.texts, newTypes);
+    // A cross product that is too large reports an error at the current node each time.
+    if (result !== c.errorType) c.templateLiteralInstantiations.set(hash, newTypes, undefined, template.id, result);
+    else if (pooled) {
+      newTypes.length = 0;
+      c.freeTypeLists.push(newTypes);
     }
     return result;
   }
   if ((flags & TypeFlags.StringMapping) !== 0)
     return getStringMappingType(c, type.symbol!, instantiateType(c, (type as StringMappingType).target, mapper));
   if ((flags & TypeFlags.Conditional) !== 0)
-    return getConditionalTypeInstantiation(
+    return getConditionalTypeInstantiationCombined(
       c,
       type as ConditionalType,
-      combineTypeMappers(c, (type as ConditionalType).mapper, mapper),
+      (type as ConditionalType).mapper,
+      mapper,
       false,
       alias,
     );
@@ -519,9 +645,11 @@ function getObjectTypeInstantiation(
         typeParameters = referenced;
       } else if ((target.symbol!.flags & (SymbolFlags.Method | SymbolFlags.TypeLiteral)) !== 0) {
         const referenced: Type[] = [];
+        const sym = type.symbol!;
+        const declCount = declarationCount(sym);
         for (const tp of typeParameters) {
-          for (const d of getDeclarations(type.symbol!)) {
-            if (isTypeParameterPossiblyReferenced(c, tp, d)) {
+          for (let i = 0; i < declCount; i++) {
+            if (isTypeParameterPossiblyReferenced(c, tp, declarationAt(sym, i))) {
               referenced.push(tp);
               break;
             }
@@ -536,44 +664,80 @@ function getObjectTypeInstantiation(
     if ((type.objectFlags & ObjectFlags.Reference) === 0) c.withoutOuterTypeParameters.add(type.id);
     return type;
   }
-  // The type arguments, mapped as `combineTypeMappers(c, type.mapper, mapper)` maps them, into a
-  // list of the checker's that is copied only when the instantiation is new.
   const typeMapper = type.mapper;
-  const mapped = c.freeTypeLists.pop() ?? [];
-  for (const tp of typeParameters) {
-    if (typeMapper === undefined) mapped.push(getMappedType(tp, mapper));
-    else {
-      const t1 = getMappedType(tp, typeMapper);
-      mapped.push(t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper));
-    }
-  }
   const newAlias = alias ?? instantiateTypeAlias(c, type.alias, mapper);
   const singleSignature = (type.objectFlags & ObjectFlags.SingleSignatureType) !== 0;
-  const tag = singleSignature ? 1 : 0;
-  const hash = typeListHash(mapped, newAlias, tag);
   const generic = sideOf(c, target);
   let instantiations = generic.instantiations;
   if (instantiations === undefined) {
     instantiations = new TypeListCache<Type>();
     // The identity instantiation isn't the declared type itself when the type is declared in a distributive
     // context, as instantiation maps distributed type parameters back to their non-distributed form.
-    if (!isInDistributiveContext(c, declaration, undefined))
-      instantiations.set(typeListHash(typeParameters, target.alias, 0), typeParameters, target.alias, 0, target);
+    if (!isInDistributiveContext(c, declaration, undefined)) {
+      if (typeParameters.length === 1 && target.alias === undefined) instantiations.set1(typeParameters[0]!, target);
+      else instantiations.set(typeListHash(typeParameters, target.alias, 0), typeParameters, target.alias, 0, target);
+    }
     generic.instantiations = instantiations;
   }
-  const cached = instantiations.get(hash, mapped, newAlias, tag);
-  if (cached !== undefined) {
+  let typeArguments: Type[] = emptyTypes;
+  let hash = 0;
+  let singleArg: Type | undefined = undefined;
+  let twoArg0: Type | undefined = undefined;
+  let twoArg1: Type | undefined = undefined;
+  const tag = singleSignature ? 1 : 0;
+  const tpLen = typeParameters.length;
+  if (tpLen === 1 && newAlias === undefined && !singleSignature) {
+    const tp = typeParameters[0]!;
+    if (typeMapper === undefined) singleArg = getMappedType(tp, mapper);
+    else {
+      const t1 = getMappedType(tp, typeMapper);
+      singleArg = t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper);
+    }
+    const cached = instantiations.get1(singleArg);
+    if (cached !== undefined) return cached;
+  } else if (tpLen === 2 && newAlias === undefined && !singleSignature) {
+    const tp0 = typeParameters[0]!;
+    const tp1 = typeParameters[1]!;
+    if (typeMapper === undefined) {
+      twoArg0 = getMappedType(tp0, mapper);
+      twoArg1 = getMappedType(tp1, mapper);
+    } else {
+      const t0 = getMappedType(tp0, typeMapper);
+      twoArg0 = t0 !== tp0 ? instantiateType(c, t0, mapper) : getMappedType(tp0, mapper);
+      const t1 = getMappedType(tp1, typeMapper);
+      twoArg1 = t1 !== tp1 ? instantiateType(c, t1, mapper) : getMappedType(tp1, mapper);
+    }
+    const cached = instantiations.get2(twoArg0, twoArg1);
+    if (cached !== undefined) return cached;
+    hash = typeListHash2(twoArg0.id | 0, twoArg1.id | 0);
+    typeArguments = c.typeLists.intern2(hash, twoArg0, twoArg1);
+  } else {
+    // The type arguments, mapped as `combineTypeMappers(c, type.mapper, mapper)` maps them, into a
+    // list of the checker's that is copied only when the instantiation is new.
+    const mapped = c.freeTypeLists.pop() ?? [];
+    for (const tp of typeParameters) {
+      if (typeMapper === undefined) mapped.push(getMappedType(tp, mapper));
+      else {
+        const t1 = getMappedType(tp, typeMapper);
+        mapped.push(t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper));
+      }
+    }
+    hash = typeListHash(mapped, newAlias, tag);
+    const cached = instantiations.get(hash, mapped, newAlias, tag);
+    if (cached !== undefined) {
+      mapped.length = 0;
+      c.freeTypeLists.push(mapped);
+      return cached;
+    }
+    // The cache and the instantiation's mapper keep the type arguments.
+    const listHash = newAlias === undefined && tag === 0 ? hash : typeListHash(mapped, undefined, 0);
+    typeArguments = c.typeLists.intern(listHash, mapped, true);
     mapped.length = 0;
     c.freeTypeLists.push(mapped);
-    return cached;
   }
-  // The cache and the instantiation's mapper keep the type arguments.
-  const listHash = newAlias === undefined && tag === 0 ? hash : typeListHash(mapped, undefined, 0);
-  const typeArguments = c.typeLists.intern(listHash, mapped, true);
-  mapped.length = 0;
-  c.freeTypeLists.push(mapped);
   let result: Type;
-  let newMapper = newTypeMapper(typeParameters, typeArguments);
+  let newMapper: TypeMapper =
+    singleArg !== undefined ? c.getSimpleTypeMapper(typeParameters[0]!, singleArg) : newTypeMapper(typeParameters, typeArguments);
   if ((target.objectFlags & ObjectFlags.SingleSignatureType) !== 0)
     newMapper = combineTypeMappers(c, newMapper, mapper);
   if ((target.objectFlags & ObjectFlags.Reference) !== 0)
@@ -587,18 +751,24 @@ function getObjectTypeInstantiation(
   else if ((target.objectFlags & ObjectFlags.Mapped) !== 0)
     result = instantiateMappedType(c, target as MappedType, typeParameters, newMapper, newAlias);
   else result = instantiateAnonymousType(c, target, newMapper, newAlias);
-  instantiations.set(hash, typeArguments, newAlias, tag, result);
+  if (singleArg !== undefined) instantiations.set1(singleArg, result);
+  else if (twoArg0 !== undefined) instantiations.set2(twoArg0, twoArg1!, hash, typeArguments, result);
+  else instantiations.set(hash, typeArguments, newAlias, tag, result);
   if (
     (result.flags & TypeFlags.ObjectFlagsType) !== 0 &&
     (lazyObjectFlags(c, result) & ObjectFlags.CouldContainTypeVariablesComputed) === 0
   ) {
     // Type variable containment follows from the type arguments.
     let couldContain = false;
-    for (const t of typeArguments)
-      if (couldContainTypeVariables(c, t)) {
-        couldContain = true;
-        break;
-      }
+    if (singleArg !== undefined) {
+      couldContain = couldContainTypeVariables(c, singleArg);
+    } else {
+      for (const t of typeArguments)
+        if (couldContainTypeVariables(c, t)) {
+          couldContain = true;
+          break;
+        }
+    }
     if ((result.objectFlags & (ObjectFlags.Mapped | ObjectFlags.Anonymous | ObjectFlags.Reference)) !== 0)
       sideOf(c, result).objectFlags |=
         ObjectFlags.CouldContainTypeVariablesComputed | (couldContain ? ObjectFlags.CouldContainTypeVariables : 0);
@@ -622,6 +792,7 @@ class ReferenceFinder extends NodeVisitor {
   }
 
   containsReference(node: Node): boolean {
+    if ((node.flags & NodeFlags.DeferredMembers) !== 0) return true;
     const tp = this.tp;
     switch (node.kind) {
       case SyntaxKind.ThisType:
@@ -741,7 +912,7 @@ export function instantiateAnonymousType(
     const original = getTypeParameterFromMappedType(c, type as MappedType);
     const fresh = cloneTypeParameter(c, original);
     mapped.typeParameter = fresh;
-    mapper = combineTypeMappers(c, new SimpleTypeMapper(original, fresh), mapper);
+    mapper = combineTypeMappers(c, c.getSimpleTypeMapper(original, fresh), mapper);
     fresh.mapper = mapper;
   } else if ((type.objectFlags & ObjectFlags.InstantiationExpressionType) !== 0)
     (result as InstantiationExpressionType).node = (type as InstantiationExpressionType).node;
@@ -766,14 +937,43 @@ export function instantiateTypeAlias(
   mapper: TypeMapper,
 ): TypeAlias | undefined {
   if (alias === undefined) return undefined;
-  const typeArguments = instantiateTypes(c, alias.typeArguments, mapper);
+  const src = alias.typeArguments;
+  const len = src.length;
+  let typeArguments: Type[];
+  if (len === 1) {
+    const t0 = src[0]!;
+    const m0 = instantiateType(c, t0, mapper);
+    typeArguments = m0 === t0 ? src : c.typeLists.intern1(m0, emptyTypes, true);
+  } else if (len === 2) {
+    const t0 = src[0]!;
+    const t1 = src[1]!;
+    const m0 = instantiateType(c, t0, mapper);
+    const m1 = instantiateType(c, t1, mapper);
+    typeArguments =
+      m0 === t0 && m1 === t1 ? src : c.typeLists.intern2(typeListHash2(m0.id | 0, m1.id | 0), m0, m1);
+  } else {
+    const instantiated = instantiateTypes(c, src, mapper);
+    typeArguments =
+      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated);
+  }
   // The alias's type keeps its type arguments.
-  return new TypeAlias(
-    alias.symbol,
-    typeArguments === alias.typeArguments
-      ? typeArguments
-      : c.typeLists.intern(typeListHash(typeArguments, undefined, 0), typeArguments),
-  );
+  return new TypeAlias(alias.symbol, typeArguments);
+}
+
+/** Like `instantiateTypes`, borrowing a scratch buffer from `c.freeTypeLists` when changed. */
+function instantiateTypesPooled(c: Checker, types: Type[], mapper: TypeMapper): Type[] {
+  const len = types.length;
+  for (let i = 0; i < len; i++) {
+    const mapped = instantiateType(c, types[i]!, mapper);
+    if (mapped !== types[i]!) {
+      const result = c.freeTypeLists.pop() ?? [];
+      for (let j = 0; j < i; j++) result.push(types[j]!);
+      result.push(mapped);
+      for (let j = i + 1; j < len; j++) result.push(instantiateType(c, types[j]!, mapper));
+      return result;
+    }
+  }
+  return types;
 }
 
 /** Instantiates each type; returns `types` itself when nothing changed. */
@@ -795,13 +995,16 @@ export function instantiateTypes(c: Checker, types: Type[], mapper: TypeMapper |
 }
 
 export function instantiateSymbols(c: Checker, symbols: Symbol[], mapper: TypeMapper): Symbol[] {
-  for (let i = 0; i < symbols.length; i++) {
+  const len = symbols.length;
+  for (let i = 0; i < len; i++) {
     const mapped = instantiateSymbol(c, symbols[i]!, mapper);
     if (mapped !== symbols[i]!) {
+      if (len === 1) return [mapped];
+      if (len === 2) return i === 0 ? [mapped, instantiateSymbol(c, symbols[1]!, mapper)] : [symbols[0]!, mapped];
       const result: Symbol[] = [];
       for (let j = 0; j < i; j++) result.push(symbols[j]!);
       result.push(mapped);
-      for (let j = i + 1; j < symbols.length; j++) result.push(instantiateSymbol(c, symbols[j]!, mapper));
+      for (let j = i + 1; j < len; j++) result.push(instantiateSymbol(c, symbols[j]!, mapper));
       return result;
     }
   }
@@ -809,13 +1012,17 @@ export function instantiateSymbols(c: Checker, symbols: Symbol[], mapper: TypeMa
 }
 
 export function instantiateSignatures(c: Checker, signatures: Signature[], mapper: TypeMapper): Signature[] {
-  for (let i = 0; i < signatures.length; i++) {
+  const len = signatures.length;
+  for (let i = 0; i < len; i++) {
     const mapped = instantiateSignature(c, signatures[i]!, mapper);
     if (mapped !== signatures[i]!) {
+      if (len === 1) return [mapped];
+      if (len === 2)
+        return i === 0 ? [mapped, instantiateSignature(c, signatures[1]!, mapper)] : [signatures[0]!, mapped];
       const result: Signature[] = [];
       for (let j = 0; j < i; j++) result.push(signatures[j]!);
       result.push(mapped);
-      for (let j = i + 1; j < signatures.length; j++) result.push(instantiateSignature(c, signatures[j]!, mapper));
+      for (let j = i + 1; j < len; j++) result.push(instantiateSignature(c, signatures[j]!, mapper));
       return result;
     }
   }
@@ -895,6 +1102,15 @@ export function keepsSymbolUnderInstantiation(c: Checker, symbol: Symbol, mapper
  * `instantiateSymbol` keeps it whatever the mapper. Once true, it stays true: types are resolved once.
  */
 export function keepsSymbolTypeUnderInstantiation(c: Checker, symbol: Symbol): boolean {
+  if (symbol instanceof InstantiatedSymbol) {
+    const type = symbol.instType;
+    if (type !== undefined && !couldContainTypeVariables(c, type)) {
+      if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return true;
+      const writeType = symbol.instWriteType;
+      if (writeType !== undefined && !couldContainTypeVariables(c, writeType)) return true;
+    }
+    return false;
+  }
   const type = c.symbolTypes.get(getSymbolId(symbol));
   if (type !== undefined && !couldContainTypeVariables(c, type)) {
     if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return true;
@@ -904,15 +1120,42 @@ export function keepsSymbolTypeUnderInstantiation(c: Checker, symbol: Symbol): b
   return false;
 }
 
+/**
+ * Tri-state version of `keepsSymbolTypeUnderInstantiation`:
+ * `1` = permanently kept, `-1` = permanently instantiated (resolved type contains type variables),
+ * `0` = pending (read or setter write type not yet resolved).
+ */
+export function settledKeepsSymbolType(c: Checker, symbol: Symbol): number {
+  if (symbol instanceof InstantiatedSymbol) {
+    const type = symbol.instType;
+    if (type === undefined) return 0;
+    if (couldContainTypeVariables(c, type)) return -1;
+    if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return 1;
+    const writeType = symbol.instWriteType;
+    if (writeType === undefined) return 0;
+    return couldContainTypeVariables(c, writeType) ? -1 : 1;
+  }
+  const type = c.symbolTypes.get(getSymbolId(symbol));
+  if (type === undefined) return 0;
+  if (couldContainTypeVariables(c, type)) return -1;
+  if ((symbol.flags & SymbolFlags.SetAccessor) === 0) return 1;
+  const writeType = c.existingSymbolLinks(symbol)?.writeType;
+  if (writeType === undefined) return 0;
+  return couldContainTypeVariables(c, writeType) ? -1 : 1;
+}
+
 /** The instantiated copy of `symbol` that `instantiateSymbol` creates when it doesn't keep it. */
 export function newInstantiatedSymbol(c: Checker, symbol: Symbol, mapper: TypeMapper): Symbol {
-  if ((symbol.checkFlags & CheckFlags.Instantiated) !== 0) {
-    const symbolId = getSymbolId(symbol);
+  if (symbol instanceof InstantiatedSymbol) {
     // Instantiate the original with combined mappers, preserving identities.
+    mapper = combineTypeMappers(c, symbol.instMapper, mapper);
+    symbol = symbol.instTarget;
+  } else if ((symbol.checkFlags & CheckFlags.Instantiated) !== 0) {
+    const symbolId = getSymbolId(symbol);
     symbol = c.symbolTargets.get(symbolId)!;
     mapper = combineTypeMappers(c, c.symbolMappers.get(symbolId), mapper);
   }
-  const result = c.newSymbol(symbol.flags, symbol.name);
+  const result = c.newInstantiatedSymbol(symbol.flags, symbol.name, symbol, mapper);
   result.checkFlags =
     CheckFlags.Instantiated |
     (symbol.checkFlags &
@@ -921,9 +1164,8 @@ export function newInstantiatedSymbol(c: Checker, symbol: Symbol, mapper: TypeMa
   result.parent = symbol.parent;
   result.valueDeclaration = symbol.valueDeclaration;
   const id = getSymbolId(result);
-  c.symbolTargets.set(id, symbol);
-  c.symbolMappers.set(id, mapper);
-  c.symbolNameTypes.set(id, c.symbolNameTypes.get(getSymbolId(symbol)));
+  const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
+  if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
   return result;
 }
 

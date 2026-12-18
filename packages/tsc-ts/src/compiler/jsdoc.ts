@@ -50,7 +50,7 @@ import { isReservedWord, nodeIsMissing, tokenIsIdentifierOrKeyword } from './ast
 import { CharacterCodes, isWhiteSpaceLike } from './character-codes.js';
 import { Diagnostics } from './diagnostic-messages.js';
 import { Diagnostic, type DiagnosticMessage } from './diagnostics.js';
-import type { Parser } from './parser.js';
+import { IdentifierUse, type Parser } from './parser.js';
 import { Reparser } from './reparser.js';
 import { getLeadingCommentRanges, getTrailingCommentRanges } from './scanner.js';
 import { SyntaxKind } from './syntax-kind.js';
@@ -1236,7 +1236,7 @@ export class JSDocParser {
         p.parseErrorAtCurrentToken(Diagnostics.Identifier_expected_0_is_a_reserved_word_that_cannot_be_used_here, [
           p.scanner.getTokenText(),
         ]);
-      const missing = p.newIdentifier(new IdentifierName(''));
+      const missing = p.newIdentifier(new IdentifierName(''), IdentifierUse.Reference);
       p.finishNode(missing, p.nodePos());
       return missing;
     }
@@ -1246,7 +1246,7 @@ export class JSDocParser {
     const name = p.scanner.getIdentifierName();
     p.internIdentifier(text);
     p.nextTokenJSDoc();
-    const result = p.newIdentifier(name);
+    const result = p.newIdentifier(name, IdentifierUse.Reference);
     p.finishNodeWithEnd(result, pos, end);
     return result;
   }

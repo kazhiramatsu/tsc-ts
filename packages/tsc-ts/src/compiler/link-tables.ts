@@ -217,7 +217,7 @@ export class CompactLinkTable<T> {
   get(id: number): T | undefined {
     const page = this.pages[id >> LinkPaging.Bits];
     if (page === undefined) return undefined;
-    const at = (page.positions[id & LinkPaging.Mask]! - 1) & LinkPaging.Mask;
+    const at = ((page.positions[id & LinkPaging.Mask]! | 0) - 1) & LinkPaging.Mask;
     const values = page.values;
     return at < values.length ? values[at] : undefined;
   }
@@ -233,7 +233,7 @@ export class CompactLinkTable<T> {
     const slot = id & LinkPaging.Mask;
     const positions = page.positions;
     const values = page.values;
-    const at = (positions[slot]! - 1) & LinkPaging.Mask;
+    const at = ((positions[slot]! | 0) - 1) & LinkPaging.Mask;
     const length = values.length;
     if (at >= length) {
       if (value === undefined) return;

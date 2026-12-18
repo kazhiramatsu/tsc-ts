@@ -1451,9 +1451,35 @@ export function getContextualSignature(c: Checker, node: Node): Signature | unde
 /** The single call signature of `t` with at least as many parameters as `node`. */
 export function getContextualCallSignature(c: Checker, t: Type, node: Node): Signature | undefined {
   const signatures = getSignaturesOfType(c, t, SignatureKind.Call);
-  const applicableByArity: Signature[] = [];
-  for (const s of signatures) if (!isAritySmaller(c, s, node)) applicableByArity.push(s);
-  return applicableByArity.length === 1 ? applicableByArity[0]! : getIntersectedSignatures(c, applicableByArity);
+  const len = signatures.length;
+  if (len === 0) return undefined;
+  if (len === 1) {
+    const s = signatures[0]!;
+    return isAritySmaller(c, s, node) ? undefined : s;
+  }
+  let first: Signature | undefined = undefined;
+  let combined: Signature | undefined = undefined;
+  let count = 0;
+  for (let i = 0; i < len; i++) {
+    const sig = signatures[i]!;
+    if (isAritySmaller(c, sig, node)) continue;
+    count++;
+    if (count === 1) {
+      first = sig;
+    } else if (count === 2) {
+      if (!c.noImplicitAny) return undefined;
+      if (first === sig) combined = first;
+      else if (compareTypeParametersIdentical(c, first!.typeParameters, sig.typeParameters))
+        combined = combineUnionOrIntersectionMemberSignatures(c, first!, sig, false);
+      else return undefined;
+    } else {
+      if (combined === sig) continue;
+      if (compareTypeParametersIdentical(c, combined!.typeParameters, sig.typeParameters))
+        combined = combineUnionOrIntersectionMemberSignatures(c, combined!, sig, false);
+      else return undefined;
+    }
+  }
+  return count === 1 ? first : combined;
 }
 
 /** Signatures with identical type parameters combined into one, under noImplicitAny. */

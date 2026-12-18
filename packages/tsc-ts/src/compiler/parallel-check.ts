@@ -80,7 +80,7 @@ import { checkUnusedIdentifiers } from './checker-unused.js';
 import { availableCpus, cgroupMemoryLimit } from './cgroup.js';
 import { readFileSync } from 'node:fs';
 import { totalmem } from 'node:os';
-import { checkerAssociation } from './checker-association.js';
+import { checkerAssociation, localityCheckerAssociation } from './checker-association.js';
 import { getDirectoryPath } from './path.js';
 import {
   forbiddenWords,
@@ -206,6 +206,27 @@ export class ParallelCheck {
    * starts each thread itself.
    */
   together: ((workers: readonly Worker[]) => void) | undefined = undefined;
+  /** Pre-warms `count` idle checker workers while the main thread merges globals and plans. */
+  prewarm: ((count: number, totalChars: number) => void) | undefined = undefined;
+  /** Takes a pre-warmed checker worker and posts its `CheckerThreadData`, or undefined if none left. */
+  takeWarm: ((
+    program: Program | undefined,
+    index: number,
+    counter: SharedArrayBuffer,
+    order: number[],
+    nodeIds: number,
+    symbolIds: number,
+    reserved: number[],
+    emits: boolean,
+    emitKinds: number[] | undefined,
+    checking: boolean,
+    units: number[],
+    globalsInFileDiagnostics: boolean,
+    sharing: ThreadSharingData | undefined,
+    statements: SharedStatementsData | undefined,
+  ) => Worker | undefined) | undefined = undefined;
+  /** Terminates any unused pre-warmed checker workers. */
+  drainWarm: (() => void) | undefined = undefined;
   /**
    * On a checker thread: tells the thread that started it that this checker made an instantiation-limit
    * hit (`limitHitMessage`). The round of the shared queue is unusable from the first hit on
@@ -1818,9 +1839,9 @@ export function planSchedule(
     .filter((i) => !grouped.has(i) && !split.has(i))
     .sort((a, b) => a - b);
   heavyCount = heavy.length;
+  const planned = heavy.concat(rest);
   let total = 0;
   for (const i of rest) total += cost[i]!;
-  const planned = heavy.concat(rest);
   const ranges: number[] = [];
   let position = heavyCount;
   let sum = 0;
@@ -1916,6 +1937,64 @@ function planDirectStaticSchedule(checked: CheckedProgram, count: number, checke
   for (let c = 0; c < count; c++) {
     const start = order.length;
     for (const i of members[c] ?? []) order.push(i);
+    ranges.push(start, order.length);
+  }
+  return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
+}
+
+/**
+ * Locality-grouped static schedule (`--fast` mode): assigns directory subtrees to checkers with
+ * `localityCheckerAssociation` and orders each checker's range costliest-first so heavy files start
+ * immediately and cheap files sit at the tail for work stealing.
+ */
+function planLocalityStaticSchedule(
+  checked: CheckedProgram,
+  count: number,
+  checkedOrder: readonly number[],
+  costs?: CheckCosts,
+): CheckPlan {
+  const ranges: number[] = [];
+  if (count <= 1 || checkedOrder.length === 0) {
+    const order = count === 1 ? checkedOrder.slice().sort((a, b) => a - b) : [];
+    for (let c = 0; c < count; c++) ranges.push(0, order.length);
+    return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
+  }
+  const association = localityCheckerAssociation(checked.program, count, checkedOrder);
+  const members: number[][] = [];
+  for (let c = 0; c < count; c++) members.push([]);
+  for (let k = 0; k < checkedOrder.length; k++) {
+    const i = checkedOrder[k]!;
+    members[association.checkers[i]!]!.push(i);
+  }
+  const cost = costs?.cost;
+  let heavyThreshold = 0;
+  if (cost !== undefined) {
+    let totalCost = 0;
+    for (let k = 0; k < checkedOrder.length; k++) totalCost += cost[checkedOrder[k]!]!;
+    heavyThreshold = totalCost / (count * 200);
+  }
+  const order: number[] = [];
+  for (let c = 0; c < count; c++) {
+    const list = members[c]!;
+    const start = order.length;
+    if (cost !== undefined && list.length > 1) {
+      // Move only heavy files (> 1/200 of an average checker share) to the front, descending by cost;
+      // keep the remaining files in ascending program order to preserve checker cache locality.
+      const heavy: number[] = [];
+      const light: number[] = [];
+      for (let k = 0; k < list.length; k++) {
+        const idx = list[k]!;
+        if (cost[idx]! > heavyThreshold) heavy.push(idx);
+        else light.push(idx);
+      }
+      if (heavy.length > 1) heavy.sort((a, b) => cost[b]! - cost[a]! || a - b);
+      if (light.length > 1) light.sort((a, b) => a - b);
+      for (let k = 0; k < heavy.length; k++) order.push(heavy[k]!);
+      for (let k = 0; k < light.length; k++) order.push(light[k]!);
+    } else {
+      if (list.length > 1) list.sort((a, b) => a - b);
+      for (let k = 0; k < list.length; k++) order.push(list[k]!);
+    }
     ranges.push(start, order.length);
   }
   return new CheckPlan(order, staticSchedule, ranges, [], [], [], 0, [], [], true);
@@ -2300,15 +2379,39 @@ function prephaseRootFiles(checked: CheckedProgram, plan: CheckPlan, count: numb
   const checkedFile = new Uint8Array(n);
   for (const i of plan.order) if (i >= 0) checkedFile[i] = 1;
   const candidate = new Uint8Array(n);
+  let candidateChars = 0;
   for (let i = 0; i < n; i++)
-    if (checkedFile[i] === 0 && !program.isSourceFileDefaultLibrary(files[i]!.path) && isExternalModuleFile(files[i]!))
+    if (checkedFile[i] === 0 && !program.isSourceFileDefaultLibrary(files[i]!.path) && isExternalModuleFile(files[i]!)) {
       candidate[i] = 1;
+      candidateChars += files[i]!.end;
+    }
+  // If all external declaration candidates combined fall below `prephaseLeastText`, the shared
+  // subset cannot reach the threshold either; skip the expensive `checkerAssociation` pass.
+  if (candidateChars < prephaseLeastText) return [];
+  // A shared root must be directly imported by at least two checked files; if all such candidates
+  // combined fall below `prephaseLeastText`, skip `checkerAssociation`.
+  const edges = program.addedFiles();
+  const hits = new Uint8Array(n);
+  let multiHitChars = 0;
+  for (const i of plan.order) {
+    if (i < 0) continue;
+    for (const k of edges[i]!) {
+      if (candidate[k] === 0) continue;
+      const h = hits[k]!;
+      if (h === 0) hits[k] = 1;
+      else if (h === 1) {
+        hits[k] = 2;
+        multiHitChars += files[k]!.end;
+      }
+    }
+  }
+  if (multiHitChars < prephaseLeastText) return [];
   // The checkers a checked file would be assigned to, from the program alone (`checkerAssociation`): the
   // schedule may be a shared queue, where which checker takes a file is not fixed before checking, but the roots
   // worth resolving are the ones more than one checker's share of the program imports, and that share depends only
   // on the program and the count.
   const association = checkerAssociation(program, count);
-  const roots = prephaseSharedRoots(plan.order, association.checkers, program.addedFiles(), candidate);
+  const roots = prephaseSharedRoots(plan.order, association.checkers, edges, candidate);
   roots.sort((a, b) => files[b]!.end - files[a]!.end || a - b);
   return roots;
 }
@@ -2442,7 +2545,10 @@ export function checkFromQueue(
     (fast || emitter === undefined)
       ? new SharedStatements(statements, files)
       : undefined;
-  if (sharedStatements !== undefined) checked.checker.sharedStatements = sharedStatements;
+  if (sharedStatements !== undefined) {
+    checked.checker.sharedStatements = sharedStatements;
+    if (sharedStatements.refKinds !== undefined) checked.checker.recordSharedRefKinds = sharedStatements.refKinds;
+  }
   let memoryReadAt = 0;
   let more = false;
   let left: number[] = [];
@@ -2954,6 +3060,19 @@ function hasInstantiationLimitDiagnostic(perFile: readonly (Diagnostic[] | undef
  * every file on the schedule that fixes a file's checker (`planStaticSchedule`); a check of the shared
  * queue that reports an instantiation limit starts one of these, as described where `finish` does.
  */
+const parkedCheckerWorkers: Worker[] = [];
+
+function drainParkedCheckerWorkers(): void {
+  while (parkedCheckerWorkers.length > 0) {
+    const w = parkedCheckerWorkers.pop()!;
+    try {
+      w.postMessage(null);
+    } catch {
+      // Already exited.
+    }
+  }
+}
+
 export function startParallelCheck(
   checked: CheckedProgram,
   checkers: number,
@@ -2966,6 +3085,7 @@ export function startParallelCheck(
   config: RunConfig | undefined = undefined,
   fixedRanges: boolean = false,
 ): void {
+  drainParkedCheckerWorkers();
   let count = checkers;
   const start = performance.now();
   // A round that the shared queue's output makes unusable (an instantiation limit) is checked again with
@@ -3002,42 +3122,32 @@ export function startParallelCheck(
   // resolved before checking starts. `TSC_TS_CHECK_DYNAMIC=0` keeps each checker's fixed range instead.
   const fast = isFastMode();
   const dynamicCheck = !fixedRanges && (process.env.TSC_TS_CHECK_DYNAMIC ?? '1') !== '0';
-  // Such a check starts on the fixed ranges, with help (`helpedSchedule`), unless the queue is asked for.
-  // In `--fast` mode, keep `helpedSchedule` (preserving `planStaticSchedule`'s library/directory affinity
-  // which cuts total CPU by ~20-30% vs `planSchedule`), but sort each checker's range costliest-first
-  // and never freeze stealing or recheck on instantiation limits.
+  // In `--fast` mode: use directory-subtree locality + helped ranges (`planLocalityStaticSchedule`)
+  // across all projects so heavy files start first within each checker's warm directory cluster
+  // while preserving 5/5 diagnostic parity (avoiding cold-checker TS5115 drift on zod).
+  const localityEnv = process.env.TSC_TS_FAST_LOCALITY;
+  const useFastLocality =
+    fast &&
+    checking &&
+    !fixedRanges &&
+    localityEnv !== '0' &&
+    (localityEnv === '1' || checkedOrder.length >= 250);
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
-  // In `--fast` mode, cap checkers for small projects (~24 checked files per checker, at least 4) unless
-  // `--checkers` was pinned or a huge file (>= 200 KB) benefits from full-core statement sharing.
-  if (fast && !fixedRanges && !(config?.checkersPinned) && program.options.checkers === undefined && count > tsgoCheckers) {
-    let maxCheckedChars = 0;
-    const lens = textLengths(program);
-    for (const i of checkedOrder) if (lens[i]! > maxCheckedChars) maxCheckedChars = lens[i]!;
-    if (maxCheckedChars < 200_000) {
-      const smallCap = Math.max(tsgoCheckers, Math.ceil(checkedOrder.length / 24));
-      if (smallCap < count) {
-        count = smallCap;
-        if (config !== undefined) {
-          config.checkers = count;
-          config.checkersSource = Source.Static;
-          config.checkersReasons.push(`fast small-project cap: ${checkedOrder.length} files -> ${count}`);
-        }
-      }
-    }
-  }
   const planFixed = (checkers: number): CheckPlan =>
-    planStaticSchedule(
-      checked,
-      checkers,
-      checkedOrder,
-      checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
-      maxLibraryClosureEntries,
-      fast && !fixedRanges,
-    );
+    useFastLocality
+      ? planLocalityStaticSchedule(checked, checkers, checkedOrder, checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined)
+      : planStaticSchedule(
+          checked,
+          checkers,
+          checkedOrder,
+          checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
+          maxLibraryClosureEntries,
+          false,
+        );
   // The plan upstream checks by, which is also what the number of checkers is decided from (`checkSignals`
   // reads its ranges): a round on the fixed ranges with help has that number, and is planned once it is known.
   const planFor = (checkers: number): CheckPlan =>
-    checking && !dynamicCheck ? planFixed(checkers) : planSchedule(checked, checkers, costOf(), false);
+    checking && (!dynamicCheck || useFastLocality) ? planFixed(checkers) : planSchedule(checked, checkers, costOf(), false);
   let plan = planFor(count);
   // A fixed-range round keeps this run's count: the numbers and the sharing it holds are the run's, and
   // re-deciding them for the round could make its output differ from a run on the fixed ranges.
@@ -3082,7 +3192,7 @@ export function startParallelCheck(
       }
     }
   }
-  if (helped) plan = planFixed(count);
+  if (helped && !useFastLocality) plan = planFixed(count);
   const staticOrder = plan.staticOrder;
   const order = plan.order;
   const units = plan.units;
@@ -3424,10 +3534,12 @@ export function startParallelCheck(
     sharingStarted[i] = true;
     return sharing![i]!;
   };
+  const first: Worker[] = [];
   // oxfmt-ignore
-  const spawn = (i: number, reserved: number[]): Worker => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+  const spawn = (i: number, reserved: number[], collectFresh = false): Worker => { // scriptc-allow SC6107 the callback comes from the Node worker runtime
 
-    const worker = parallelCheck.spawn!(
+    const sharingData = reserved.length === 0 && sharing !== undefined && !sharingStarted[i] ? startSharingOf(i) : undefined;
+    const warmWorker = parallelCheck.takeWarm?.(
       shared ? program : undefined,
       i,
       counter,
@@ -3440,10 +3552,28 @@ export function startParallelCheck(
       checking,
       units,
       checked.globalsInFileDiagnostics,
-      // A thread that continues another's index doesn't share.
-      reserved.length === 0 && sharing !== undefined && !sharingStarted[i] ? startSharingOf(i) : undefined,
+      sharingData,
       statementBoards,
     );
+    const worker =
+      warmWorker ??
+      parallelCheck.spawn!(
+        shared ? program : undefined,
+        i,
+        counter,
+        order,
+        lastNodeIdValue(),
+        lastSymbolIdValue(),
+        reserved,
+        emits,
+        emitKinds,
+        checking,
+        units,
+        checked.globalsInFileDiagnostics,
+        sharingData,
+        statementBoards,
+      );
+    if (warmWorker === undefined && collectFresh) first.push(worker);
 // oxfmt-ignore
     worker.on('message', (message: unknown) => { // scriptc-allow SC6107 the value crosses the worker boundary untyped
 
@@ -3464,9 +3594,18 @@ export function startParallelCheck(
       }
       // A thread at its file limit hands its schedule index to a new one.
       if (result.more) {
+        try {
+          worker.postMessage(null);
+        } catch {
+          // Already exited.
+        }
         const next = spawn(i, result.reserved);
         if (parallelCheck.together !== undefined) parallelCheck.together([next]);
-      } else threadDone();
+      } else {
+        worker.unref();
+        parkedCheckerWorkers.push(worker);
+        threadDone();
+      }
     });
 // oxfmt-ignore
     worker.on('error', (error: unknown) => { // scriptc-allow SC6107 throwing builds an error whose constructor is resolved at run time
@@ -3481,10 +3620,10 @@ export function startParallelCheck(
     workers.push(worker);
     return worker;
   };
-  const first: Worker[] = [];
-  for (let i = firstThread; i < count; i++) first.push(spawn(i, []));
-  // One after another, each checker starts most of a millisecond after the one before it.
-  if (parallelCheck.together !== undefined) parallelCheck.together(first);
+  for (let i = firstThread; i < count; i++) spawn(i, [], true);
+  // One after another, each freshly created checker starts most of a millisecond after the one before it.
+  if (first.length > 0 && parallelCheck.together !== undefined) parallelCheck.together(first);
+  parallelCheck.drainWarm?.();
   mark('checkers spawned');
   // Without a shared program, this thread's checker (`CheckedProgram.checker`) merges the globals
   // while the threads start.

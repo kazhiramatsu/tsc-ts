@@ -274,6 +274,7 @@ import {
   declarationCount,
   getDeclarations,
   getSymbolId,
+  InstantiatedSymbol,
   type Symbol,
   SymbolFlags,
   type SymbolTable,
@@ -1864,7 +1865,10 @@ export class NodeBuilder {
         const parentIsClass =
           propertySymbol.parent !== undefined && (propertySymbol.parent.flags & SymbolFlags.Class) !== 0;
         if (propertyType !== writeType || (parentIsClass && propDeclaration === undefined)) {
-          const symbolMapper = c.symbolMappers.get(getSymbolId(propertySymbol));
+          const symbolMapper =
+            propertySymbol instanceof InstantiatedSymbol
+              ? propertySymbol.instMapper
+              : c.symbolMappers.get(getSymbolId(propertySymbol));
           const getterDeclaration = getDeclarationOfKind(propertySymbol, SyntaxKind.GetAccessor);
           if (getterDeclaration !== undefined) {
             let getterSignature = getSignatureFromDeclaration(c, getterDeclaration);

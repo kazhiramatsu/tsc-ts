@@ -1078,7 +1078,9 @@ export class ConfigParser {
    * files a directory at a time, without those that a file of the same name with a higher priority
    * extension leaves out.
    */
-  beforeRootFiles: ((options: CompilerOptions) => ((fileName: string) => void) | undefined) | undefined = undefined;
+  beforeRootFiles:
+    | ((options: CompilerOptions, hasRecursiveInclude?: boolean) => ((fileName: string) => void) | undefined)
+    | undefined = undefined;
 
   constructor(
     readonly fs: FileSystem,
@@ -1215,13 +1217,14 @@ export class ConfigParser {
     const literalFiles = new Map<string, string>();
     const beforeRootFiles = this.beforeRootFiles;
     this.beforeRootFiles = undefined;
+    const hasRecursiveInclude = specs.validatedIncludeSpecs.some((s) => s.includes('**'));
     const fileNames = this.expandFileNames
       ? this.getFileNamesFromConfigSpecs(
           specs,
           basePathForFileNames,
           options,
           literalFiles,
-          beforeRootFiles === undefined ? undefined : beforeRootFiles(options),
+          beforeRootFiles === undefined ? undefined : beforeRootFiles(options, hasRecursiveInclude),
         )
       : [];
     const canReportNoInputFiles =

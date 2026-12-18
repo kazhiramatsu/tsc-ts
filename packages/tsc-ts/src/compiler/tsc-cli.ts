@@ -34,7 +34,8 @@ import { Colors, defaultIsPretty, header, printBuildHelp, printHelp, printVersio
 import { generateTSConfig } from './init.js';
 import { isIncremental, type CompilerOptions } from './options.js';
 import { combinePaths, getDirectoryPath, normalizePath } from './path.js';
-import { checkerThreads } from './parallel-check.js';
+import { isFastMode } from './fast-mode.js';
+import { checkerThreads, parallelCheck } from './parallel-check.js';
 import { largeLibraries, ParseSession, parallelParse, reportPreparedFiles, spawnOnBytes } from './parallel-parse.js';
 import { getDefaultLibFileName, getLibFileName } from './program-utilities.js';
 import { preParseConfig, type RunConfig } from './run-config.js';
@@ -401,7 +402,10 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
   // Where threads parse and bind the program's files ahead of it (parallel-parse.ts), they start with
   // the libraries and the root files found so far while the config's `include` patterns are matched.
   let session: ParseSession | undefined = undefined;
-  const beforeRootFiles = (projectOptions: CompilerOptions): ((fileName: string) => void) | undefined => {
+  const beforeRootFiles = (
+    projectOptions: CompilerOptions,
+    hasRecursiveInclude?: boolean,
+  ): ((fileName: string) => void) | undefined => {
     if (projectOptions.watch === true || options.showConfig === true || !parsesAhead(projectOptions)) return undefined;
     assignSymbolIdsAtCreation();
     const started = new ParseSession(
@@ -412,6 +416,9 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
       true,
     );
     session = started;
+    // Start parse threads (and large default libs like lib.dom.d.ts) immediately when the config
+    // uses a recursive `**` glob so directory walks overlap with worker startup and lib parsing.
+    if (hasRecursiveInclude) started.startThreads();
     // JSON root files load with the program's own options only.
     return (fileName) => {
       if (!fileName.endsWith('.json')) started.hint(fileName);
@@ -500,7 +507,31 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
         // those of the threads' lookups are resolved here, into the file system's cache, rather than
         // when the build info is written.
         const resolvesPackageJsons = config.configName !== '' && config.buildInfoFileName() !== '';
+        const prewarmThreads =
+          sharesPublishedGraphs &&
+          config.fileNames.length > 0 &&
+          !isIncremental(config.options) &&
+          config.options.noCheck !== true &&
+          config.options.listFilesOnly !== true &&
+          parallelCheck.prewarm !== undefined
+            ? checkerThreads(config.options.checkers, config.options.singleThreaded)
+            : 0;
+        let parsedChars = 0;
+        let estChecked = 0;
+        let maxCheckedChars = 0;
+        const skipLib = config.options.skipLibCheck === true;
         session.onIdle = (batch) => {
+          if (prewarmThreads > 1) {
+            for (const prepared of batch.files) {
+              const file = prepared.file;
+              const len = file.text.length;
+              parsedChars += len;
+              if (!skipLib || !file.isDeclarationFile) {
+                estChecked++;
+                if (len > maxCheckedChars) maxCheckedChars = len;
+              }
+            }
+          }
           if (!rootFilesAdded) rootFilesAdded = loader.addRootFiles(rootFilesPerChunk);
           loader.walkAhead(batch.files);
           if (resolvesPackageJsons) {
@@ -510,6 +541,19 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
                 fs.realpath(combinePaths(lookups.directories[k]!, 'package.json'));
           }
         };
+        if (prewarmThreads > 1) {
+          session.onTail = () => {
+            if (parsedChars < 40_000 || estChecked < 4) return false;
+            // Live parse workers will be recycled into `warmCheckers` on `finish()`,
+            // so only prewarm the remaining delta needed for checking.
+            const liveParse = parallelParse.recycle !== undefined ? session.aliveCount() : 0;
+            const need = prewarmThreads - liveParse;
+            if (need <= 0) return true;
+            parallelCheck.prewarm!(need, parsedChars);
+            mark('checkers prewarmed in tail');
+            return true;
+          };
+        }
         session.start(config.fileNames, () => {
           let result = createProgram(host, loader);
           // The build info of an incremental program lists the `package.json` files its module
@@ -710,7 +754,7 @@ function parseThreadsPay(sys: System, fs: CachedFileSystem, config: ProjectConfi
 }
 
 /** Root file tasks the main thread adds each time a parse thread returns a chunk (`FileLoader.addRootFiles`). */
-export const rootFilesPerChunk = 32;
+export const rootFilesPerChunk = 512;
 
 /**
  * Whether threads parse and bind the files of a program with `options` ahead of it (parallel-parse.ts):
@@ -743,7 +787,7 @@ function readProjectConfig(
   configFileName: string,
   errors: Diagnostic[],
   expandFileNames = true,
-  beforeRootFiles?: (options: CompilerOptions) => ((fileName: string) => void) | undefined,
+  beforeRootFiles?: (options: CompilerOptions, hasRecursiveInclude?: boolean) => ((fileName: string) => void) | undefined,
 ): ProjectConfig | undefined {
   if (configFileName !== '') {
     const parser = new ConfigParser(fs, sys.currentDirectory);

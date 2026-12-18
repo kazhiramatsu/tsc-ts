@@ -78,6 +78,7 @@ import {
   type TypeReference,
 } from './checker-types.js';
 import { checkTypeArgumentConstraints } from './checker-heritage.js';
+import { isFastMode } from './fast-mode.js';
 import { getUnionType, isErrorType } from './checker-type-factory.js';
 import { getTypeFromTypeNode } from './checker-type-nodes.js';
 import {
@@ -801,6 +802,18 @@ export function checkTypeAliasDeclaration(c: Checker, node: Node): void {
  */
 export function checkTypeArgumentConstraintsOfReference(c: Checker, node: Node, type: Type): void {
   if (isErrorType(c, type) || (getTypeArguments(node)?.length ?? 0) === 0) return;
+  if (c.fastMode) {
+    const file = getSourceFileOfNode(node);
+    if (file !== undefined && file !== c.fileBeingChecked && !c.nodeLinks(file).typeChecked) {
+      let nodes = c.deferredTypeArgChecks.get(file);
+      if (nodes === undefined) {
+        nodes = [];
+        c.deferredTypeArgChecks.set(file, nodes);
+      }
+      nodes.push(node);
+      return;
+    }
+  }
   const symbol = c.resolvedSymbols.get(node.id);
   if (symbol === undefined) return;
   let typeParameters: readonly Type[] | undefined = undefined;
@@ -808,6 +821,22 @@ export function checkTypeArgumentConstraintsOfReference(c: Checker, node: Node, 
   if ((typeParameters === undefined || typeParameters.length === 0) && (type.objectFlags & ObjectFlags.Reference) !== 0)
     typeParameters = ((type as TypeReference).target as InterfaceType).localTypeParameters();
   if (typeParameters !== undefined && typeParameters.length > 0) checkTypeArgumentConstraints(c, node, typeParameters);
+}
+
+/** Runs type-argument constraint checks deferred while checking other files (`--fast`). */
+export function runDeferredTypeArgumentChecks(c: Checker, file: SourceFile): void {
+  const nodes = c.deferredTypeArgChecks.get(file);
+  if (nodes === undefined) return;
+  c.deferredTypeArgChecks.delete(file);
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]!;
+    const saveCurrentNode = c.currentNode;
+    c.currentNode = node;
+    c.instantiationCount = 0;
+    const type = getTypeFromTypeNode(c, node);
+    checkTypeArgumentConstraintsOfReference(c, node, type);
+    c.currentNode = saveCurrentNode;
+  }
 }
 
 export function checkEnumMember(c: Checker, node: Node): void {

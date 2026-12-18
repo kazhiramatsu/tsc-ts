@@ -69,7 +69,15 @@ import { getESSymbolLikeTypeForNode, getTypeFromTypeNode } from './checker-type-
 import { SyntaxKind } from './syntax-kind.js';
 import { instantiateTypeWithAlias } from './instantiation.js';
 import { resolvedReturnTypeOf, sideOf } from './side-state.js';
-import { CheckFlags, getDeclarations, getSymbolId, setDeclarations, type Symbol, SymbolFlags } from './symbol.js';
+import {
+  CheckFlags,
+  getDeclarations,
+  getSymbolId,
+  InstantiatedSymbol,
+  setDeclarations,
+  type Symbol,
+  SymbolFlags,
+} from './symbol.js';
 import { keepPropertiesOnly, scannedLiteralPropertiesLimit } from './checker-members.js';
 import { findResolutionCycleStartIndex, getExportsOfModule, TypeSystemPropertyName } from './checker-symbols.js';
 import { typeToString } from './type-printer.js';
@@ -783,7 +791,10 @@ export class Exporter {
     if ((objectFlags & (ObjectFlags.Anonymous | ObjectFlags.Mapped)) === 0 || symbol === undefined)
       return this.fail('object without a declaration, object flags ' + objectFlags);
     // The anonymous type of a function, class, enum or module; a variable's own type is what is being shared.
-    if ((symbol.flags & sharedValueFlags()) === 0 && c.symbolTypes.get(getSymbolId(symbol)) === t)
+    if (
+      (symbol.flags & sharedValueFlags()) === 0 &&
+      (symbol instanceof InstantiatedSymbol ? symbol.instType : c.symbolTypes.get(getSymbolId(symbol))) === t
+    )
       return this.symbolType(RecordKind.SymbolType, t, symbol, noRefs);
     const declaration = (objectFlags & ObjectFlags.Mapped) !== 0 ? (t as MappedType).declaration : symbol.declaration;
     if (declaration !== undefined && c.resolvedTypes.get(declaration.id) === t) return this.nodeType(t, declaration);

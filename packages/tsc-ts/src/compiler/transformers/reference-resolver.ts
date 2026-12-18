@@ -308,6 +308,10 @@ class MergedNameResolver extends NameResolver {
     if (meaning === SymbolFlags.None) return undefined;
     const symbol = symbols.get(name);
     if (symbol === undefined) return undefined;
+    return this.lookupFound(symbol, meaning);
+  }
+
+  lookupFound(symbol: Symbol, meaning: SymbolFlags): Symbol | undefined {
     if ((symbol.flags & meaning) !== 0) return symbol;
     const aliases = this.aliases;
     if ((symbol.flags & SymbolFlags.Alias) !== 0 && aliases !== undefined)

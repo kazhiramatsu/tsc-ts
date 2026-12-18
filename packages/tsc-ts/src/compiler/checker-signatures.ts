@@ -40,6 +40,7 @@ import {
   type InterfaceType,
   ObjectFlags,
   Signature,
+  emptySignatures,
   SignatureFlags,
   SignatureKind,
   TupleElementInfo,
@@ -112,21 +113,22 @@ import { isTypeAssignableTo, type TypeComparer } from './relations.js';
 import { getReturnTypeFromBody, getTypePredicateFromBody } from './checker-functions.js';
 import { checkComputedPropertyName } from './checker-expressions.js';
 import { hasLateBindableIndexSignature } from './checker-utilities.js';
-import { declarationCount, getDeclarations, InternalSymbolName, type Symbol, SymbolFlags } from './symbol.js';
+import { declarationAt, declarationCount, getDeclarations, InternalSymbolName, type Symbol, SymbolFlags } from './symbol.js';
 
 // ---- From declarations
 
 /** Signatures of a symbol's function-like declarations, skipping overload implementations. */
 export function getSignaturesOfSymbol(c: Checker, symbol: Symbol | undefined): Signature[] {
-  if (symbol === undefined) return [];
-  const result: Signature[] = [];
-  const declarations = getDeclarations(symbol);
-  for (let i = 0; i < declarations.length; i++) {
-    const decl = declarations[i]!;
+  if (symbol === undefined) return emptySignatures;
+  const count = declarationCount(symbol);
+  if (count === 0) return emptySignatures;
+  let result: Signature[] | undefined;
+  for (let i = 0; i < count; i++) {
+    const decl = declarationAt(symbol, i);
     if (!isFunctionLikeNode(decl)) continue;
     // An implementation directly following an overload of the same kind is skipped.
     if (i > 0 && getBody(decl) !== undefined) {
-      const previous = declarations[i - 1]!;
+      const previous = declarationAt(symbol, i - 1);
       if (
         decl.parent === previous.parent &&
         decl.kind === previous.kind &&
@@ -135,9 +137,11 @@ export function getSignaturesOfSymbol(c: Checker, symbol: Symbol | undefined): S
         continue;
     }
     // A JSDoc `@type` tag gives a function its signature, for the sake of optional parameters.
-    result.push(getSignatureOfFullSignatureType(c, decl) ?? getSignatureFromDeclaration(c, decl));
+    const sig = getSignatureOfFullSignatureType(c, decl) ?? getSignatureFromDeclaration(c, decl);
+    if (result === undefined) result = [sig];
+    else result.push(sig);
   }
-  return result;
+  return result ?? emptySignatures;
 }
 
 export function isFunctionLikeNode(node: Node): boolean {
@@ -380,7 +384,14 @@ export function getReturnTypeFromAnnotation(c: Checker, declaration: Node): Type
   if (declaration.kind === SyntaxKind.GetAccessor) {
     const symbol = getSymbolOfDeclaration(c, declaration);
     if (symbol !== undefined) {
-      const setter = getDeclarations(symbol).find((d) => d.kind === SyntaxKind.SetAccessor);
+      let setter: Node | undefined;
+      for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+        const d = declarationAt(symbol, i);
+        if (d.kind === SyntaxKind.SetAccessor) {
+          setter = d;
+          break;
+        }
+      }
       if (setter !== undefined) {
         const parameters = getParameters(setter);
         if (parameters !== undefined) {
@@ -528,6 +539,15 @@ export function getParameterCount(c: Checker, signature: Signature): number {
   return length;
 }
 
+function containsVoidType(t: Type): boolean {
+  if ((t.flags & TypeFlags.Union) === 0) return (t.flags & TypeFlags.Void) !== 0;
+  const members = (t as UnionOrIntersectionType).types;
+  for (let i = 0; i < members.length; i++) {
+    if ((members[i]!.flags & TypeFlags.Void) !== 0) return true;
+  }
+  return false;
+}
+
 export function getMinArgumentCount(c: Checker, signature: Signature): number {
   const side = signatureSideOf(c, signature);
   if (side.resolvedMinArgumentCount === -1) {
@@ -536,7 +556,13 @@ export function getMinArgumentCount(c: Checker, signature: Signature): number {
       const restType = getTypeOfSymbol(c, signature.parameters[signature.parameters.length - 1]!);
       if (isTupleType(restType)) {
         const infos = tupleTargetOf(restType).elementInfos;
-        const firstOptional = infos.findIndex((info) => (info.flags & ElementFlags.Required) === 0);
+        let firstOptional = -1;
+        for (let i = 0; i < infos.length; i++) {
+          if ((infos[i]!.flags & ElementFlags.Required) === 0) {
+            firstOptional = i;
+            break;
+          }
+        }
         const requiredCount = firstOptional < 0 ? tupleTargetOf(restType).fixedLength : firstOptional;
         if (requiredCount > 0) minArgumentCount = signature.parameters.length - 1 + requiredCount;
       }
@@ -548,7 +574,7 @@ export function getMinArgumentCount(c: Checker, signature: Signature): number {
     // Trailing `void` parameters are optional.
     for (let i = minArgumentCount - 1; i >= 0; i--) {
       const t = getTypeAtPosition(c, signature, i);
-      if (!someType(t, (u) => (u.flags & TypeFlags.Void) !== 0)) break;
+      if (!containsVoidType(t)) break;
       minArgumentCount = i;
     }
     side.resolvedMinArgumentCount = minArgumentCount | 0;
@@ -924,7 +950,8 @@ export function getIndexInfosOfIndexSymbol(c: Checker, indexSymbol: Symbol, sibl
   let readonlyNumber = true;
   let readonlySymbol = true;
   const propertySymbols: Symbol[] = [];
-  for (const declaration of getDeclarations(indexSymbol)) {
+  for (let di = 0, dn = declarationCount(indexSymbol); di < dn; di++) {
+    const declaration = declarationAt(indexSymbol, di);
     if (declaration.kind === SyntaxKind.IndexSignature) {
       const parameters = getParameters(declaration) ?? emptyNodeList;
       const returnTypeNode = getType(declaration);

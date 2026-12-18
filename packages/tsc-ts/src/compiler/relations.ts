@@ -35,6 +35,7 @@ import {
   SignatureFlags,
   SignatureKind,
   type StringMappingType,
+  type StructuredType,
   type SubstitutionType,
   type TemplateLiteralType,
   Ternary,
@@ -111,11 +112,13 @@ import {
   getIndexInfoOfType,
   getIndexInfosOfType,
   getIndexTypeOfType,
+  getLazyPropertiesInOrder,
   getPropertiesOfObjectType,
   getPropertiesOfType,
   getPropertiesOfUnionOrIntersectionType,
   getPropertyOfObjectType,
   getPropertyOfType,
+  getPropertyOfTypeEx,
   getPropertyOfUnionOrIntersectionType,
   getReducedType,
   getSignaturesOfStructuredType,
@@ -124,9 +127,14 @@ import {
   getTypeOfPropertyOfType,
   getTypeWithThisArgument,
   getUnionOrIntersectionProperty,
+  hasPropertiesOfObjectType,
+  hasPropertiesOfType,
+  hasPropertyOfObjectType,
+  hasPropertyOfType,
   isApplicableIndexType,
   isArrayLikeType,
   isObjectLiteralType,
+  isOwnReducedApparentType,
   isDiscriminantWithNeverType,
   isConflictingPrivateProperty,
   resolveStructuredTypeMembers,
@@ -230,7 +238,7 @@ import {
   isNumericLiteralName,
   maybeTypeOfKind,
 } from './checker-utilities.js';
-import { CheckFlags, declarationCount, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
 
 // ---- Results and caches
 
@@ -252,25 +260,36 @@ export const enum RelationComparisonResult {
  * interned id otherwise), so `hi === 0` marks a free slot. `lo` holds the remaining 26 key bits
  * shifted left by 6, leaving the low 6 bits for `RelationComparisonResult`.
  */
+const emptyRelationSlots = new Int32Array(2);
+
 export class Relation {
-  private slots = new Int32Array(128);
-  private mask = 63;
+  slots: Int32Array = emptyRelationSlots;
+  mask = 0;
   private count = 0;
-  private growAt = 48;
+  private growAt = 0;
 
   get(hi: number, lo: number): number {
     const kHi = hi | 0;
     const kLo = lo | 0;
+    const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
     const slots = this.slots;
     const mask = this.mask;
-    const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
     let i = (h ^ (h >>> 15)) & mask;
+    const p0 = i << 1;
+    const sHi0 = slots[p0]! | 0;
+    if (sHi0 === kHi) {
+      const w0 = slots[p0 + 1]! | 0;
+      if ((w0 & ~63) === kLo) return w0 & 63;
+    } else if (sHi0 === 0) {
+      return RelationComparisonResult.None;
+    }
+    i = (i + 1) & mask;
     for (;;) {
       const p = i << 1;
       const sHi = slots[p]! | 0;
       if (sHi === kHi) {
         const w = slots[p + 1]! | 0;
-        if ((w & -64) === kLo) return w & 63;
+        if ((w & ~63) === kLo) return w & 63;
       } else if (sHi === 0) {
         return RelationComparisonResult.None;
       }
@@ -280,6 +299,7 @@ export class Relation {
 
   /** Sets the result of `(hi, lo)`, and returns whether the key is new. */
   set(hi: number, lo: number, result: number): boolean {
+    if (this.mask === 0) this.init();
     const kHi = hi | 0;
     const kLo = lo | 0;
     const r = result & 63;
@@ -291,7 +311,7 @@ export class Relation {
       const p = i << 1;
       const sHi = slots[p]! | 0;
       if (sHi === kHi) {
-        if (((slots[p + 1]! | 0) & -64) === kLo) {
+        if (((slots[p + 1]! | 0) & ~63) === kLo) {
           slots[p + 1] = kLo | r;
           return false;
         }
@@ -307,6 +327,12 @@ export class Relation {
     }
   }
 
+  private init(): void {
+    this.slots = new Int32Array(16384);
+    this.mask = 8191;
+    this.growAt = 5120;
+  }
+
   /** Removes `(hi, lo)`, moving later entries of its probe run back so lookups still find them. */
   delete(hi: number, lo: number): void {
     const kHi = hi | 0;
@@ -318,7 +344,7 @@ export class Relation {
       const p = i << 1;
       const sHi = slots[p]! | 0;
       if (sHi === 0) return;
-      if (sHi === kHi && ((slots[p + 1]! | 0) & -64) === kLo) break;
+      if (sHi === kHi && ((slots[p + 1]! | 0) & ~63) === kLo) break;
       i = (i + 1) & mask;
     }
     let j = (i + 1) & mask;
@@ -328,7 +354,7 @@ export class Relation {
       if (jHi === 0) break;
       const jW = slots[jp + 1]! | 0;
       // An entry stays where it is when its home slot is cyclically after the freed slot and at or before it.
-      const home = relationSlot(jHi, jW & -64) & mask;
+      const home = relationSlot(jHi, jW & ~63) & mask;
       if (!(i <= j ? i < home && home <= j : i < home || home <= j)) {
         const ip = i << 1;
         slots[ip] = jHi;
@@ -349,24 +375,24 @@ export class Relation {
 
   private grow(): void {
     const oldSlots = this.slots;
-    const oldLen = oldSlots.length;
-    const newCap = oldLen;
+    const oldLen = oldSlots.length | 0;
+    const newCap = (oldLen <= 131072 ? oldLen << 1 : oldLen) | 0;
     const slots = new Int32Array(newCap << 1);
     const mask = (newCap - 1) | 0;
     for (let j = 0; j < oldLen; j = (j + 2) | 0) {
       const sHi = oldSlots[j]! | 0;
       if (sHi === 0) continue;
       const sW = oldSlots[j + 1]! | 0;
-      const h = Math.imul(sHi ^ Math.imul((sW & -64) >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+      const h = Math.imul(sHi ^ Math.imul(sW >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
       let i = (h ^ (h >>> 15)) & mask;
-      while (slots[i << 1] !== 0) i = (i + 1) & mask;
+      while ((slots[i << 1]! | 0) !== 0) i = (i + 1) & mask;
       const p = i << 1;
       slots[p] = sHi;
       slots[p + 1] = sW;
     }
     this.slots = slots;
     this.mask = mask;
-    this.growAt = (newCap * 3) >> 2;
+    this.growAt = (newCap * 5) >> 3;
   }
 }
 
@@ -859,8 +885,22 @@ function isEnumTypeRelatedTo(c: Checker, source: Symbol, target: Symbol, reporte
       c.enumRelation.set(key, RelationComparisonResult.Failed);
       return false;
     }
-    const sourceDecl = getDeclarations(sourceProperty).find((d) => d.kind === SyntaxKind.EnumMember);
-    const targetDecl = getDeclarations(targetProperty).find((d) => d.kind === SyntaxKind.EnumMember);
+    let sourceDecl: Node | undefined;
+    for (let i = 0, n = declarationCount(sourceProperty); i < n; i++) {
+      const d = declarationAt(sourceProperty, i);
+      if (d.kind === SyntaxKind.EnumMember) {
+        sourceDecl = d;
+        break;
+      }
+    }
+    let targetDecl: Node | undefined;
+    for (let i = 0, n = declarationCount(targetProperty); i < n; i++) {
+      const d = declarationAt(targetProperty, i);
+      if (d.kind === SyntaxKind.EnumMember) {
+        targetDecl = d;
+        break;
+      }
+    }
     if (sourceDecl === undefined || targetDecl === undefined) continue;
     computeEnumMemberValues(c, sourceDecl.parent!);
     computeEnumMemberValues(c, targetDecl.parent!);
@@ -967,7 +1007,7 @@ function internRelationKeyTokens(c: Checker, tokens: number[]): number {
       }
     if (same) return e.key;
   }
-  const entry = new InternedRelationKey(tokens, -++c.relationKeyCount);
+  const entry = new InternedRelationKey(tokens.slice(), -++c.relationKeyCount);
   if (head === undefined) c.relationKeyTokens.set(hash, entry);
   else {
     entry.next = head.next;
@@ -1005,14 +1045,18 @@ export function getRelationKey(
   const result = c.relationScratchKey;
   result.constrained = false;
   if (isTypeReferenceWithGenericArguments(c, source) && isTypeReferenceWithGenericArguments(c, target)) {
-    const typeParameters: Type[] = [];
-    const tokens: number[] = [];
+    const typeParameters = c.freeTypeLists.pop() ?? [];
+    const tokens = c.freeRelationKeyTokens.pop() ?? [];
     writeTypeReference(c, source, 0, typeParameters, tokens, ignoreConstraints, result);
     tokens.push(RelationKeyToken.Separator);
     writeTypeReference(c, target, 0, typeParameters, tokens, ignoreConstraints, result);
     tokens.push(RelationKeyToken.End + 4 * intersectionState);
     result.hi = internRelationKeyTokens(c, tokens) | 0;
     result.lo = 0;
+    typeParameters.length = 0;
+    c.freeTypeLists.push(typeParameters);
+    tokens.length = 0;
+    c.freeRelationKeyTokens.push(tokens);
   } else {
     // The common case packs both ids and the intersection state (two bits) into two int32 words,
     // so the relation caches need no key strings or double packing.
@@ -1062,9 +1106,12 @@ function writeTypeReference(
 }
 
 function isTypeReferenceWithGenericArguments(c: Checker, t: Type): boolean {
+  const objectFlags = t.objectFlags;
   if (
-    (t.objectFlags & ObjectFlags.Reference) === 0 ||
+    (objectFlags & ObjectFlags.Reference) === 0 ||
     (t.flags & TypeFlags.Object) === 0 ||
+    (objectFlags & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
+      ObjectFlags.CouldContainTypeVariablesComputed ||
     (t as TypeReference).node !== undefined
   )
     return false;
@@ -1111,22 +1158,26 @@ export function checkTypeRelatedTo(
   // Nested checks (from resolving types during the relation) find no spare and allocate their own.
   const r = c.spareRelater ?? new Relater(c, relation, errorNode);
   c.spareRelater = undefined;
-  const relationCount = Math.trunc((16000000 - relation.size()) / 8);
+  const rem = (16000000 - relation.size()) | 0;
+  const relationCount = rem > 0 ? rem >> 3 : 0;
   if (errorNode !== undefined) {
     // Relate without reporting first: reporting builds a message for every comparison that fails on the way,
     // even when the relation holds. When the relation fails, the results this pass added are removed, since
     // the comparisons it assumed related while comparing would change which failure the report elaborates.
     r.reset(relation, undefined);
     r.relationCount = relationCount;
-    const addedKeys: number[] = [];
+    const addedKeys = r.addedKeysBuf;
+    addedKeys.length = 0;
     r.addedKeys = addedKeys;
     const quiet = r.isRelatedToEx(source, target, RecursionFlags.Both, false, undefined, IntersectionState.None);
     r.addedKeys = undefined;
     if (quiet !== Ternary.False && !r.overflow) {
+      addedKeys.length = 0;
       c.spareRelater = r;
       return true;
     }
     for (let i = 0; i < addedKeys.length; i += 2) relation.delete(addedKeys[i]!, addedKeys[i + 1]!);
+    addedKeys.length = 0;
   }
   r.reset(relation, errorNode);
   r.relationCount = relationCount;
@@ -1251,12 +1302,16 @@ export class Relater extends TypeComparer {
   errorNode: Node | undefined;
   errorChain: ErrorChain | undefined = undefined;
   relatedInfo: Diagnostic[] = [];
-  readonly maybeKeys: number[] = [];
+  maybeKeys = new Int32Array(256);
+  maybeKeysLen = 0;
   readonly maybeKeysSet = new Set<number>();
   maybeKeysSetActive = false;
   /** Recursion stacks: the first `sourceDepth` and `targetDepth` entries are live. */
   readonly sourceStack: Type[] = [];
   readonly targetStack: Type[] = [];
+  /** Cached recursion identities parallel to `sourceStack`/`targetStack` (0 before computed, -1 for intersection). */
+  readonly sourceIdentities = new Int32Array(128);
+  readonly targetIdentities = new Int32Array(128);
   sourceDepth = 0;
   targetDepth = 0;
   expandingFlags: ExpandingFlags = ExpandingFlags.None;
@@ -1264,6 +1319,7 @@ export class Relater extends TypeComparer {
   relationCount = 0;
   /** The keys this check added to the relation, while relating without reporting first. */
   addedKeys: number[] | undefined = undefined;
+  readonly addedKeysBuf: number[] = [];
   /** The intersection state passed to `compare` during signature comparisons. */
   signatureIntersectionState: IntersectionState = IntersectionState.None;
   // What `relateVariances` changes in its caller's state when it falls back to structure.
@@ -1285,7 +1341,7 @@ export class Relater extends TypeComparer {
     this.errorNode = errorNode;
     this.errorChain = undefined;
     if (this.relatedInfo.length !== 0) this.relatedInfo = [];
-    this.maybeKeys.length = 0;
+    this.maybeKeysLen = 0;
     if (this.maybeKeysSetActive) {
       this.maybeKeysSet.clear();
       this.maybeKeysSetActive = false;
@@ -1305,7 +1361,7 @@ export class Relater extends TypeComparer {
       RecursionFlags.Both,
       reportErrors,
       undefined,
-      this.signatureIntersectionState,
+      this.signatureIntersectionState | 0,
     );
   }
 
@@ -1345,8 +1401,35 @@ export class Relater extends TypeComparer {
       return Ternary.False;
     }
     // Normalize: regular literals, non-deferred references, simplified types, resolved substitutions.
-    const source = getNormalizedType(c, originalSource, false);
-    let target = getNormalizedType(c, originalTarget, true);
+    // Inline the common already-normalized cases (non-reference Object, intersection-free Union, non-normalizable flags).
+    const sFlags = originalSource.flags;
+    const source =
+      ((sFlags & TypeFlags.Object) !== 0 && (originalSource.objectFlags & ObjectFlags.Reference) === 0) ||
+      ((sFlags & TypeFlags.Union) !== 0 && (originalSource.objectFlags & ObjectFlags.ContainsIntersections) === 0) ||
+      (sFlags &
+        (TypeFlags.Freshable |
+          TypeFlags.Object |
+          TypeFlags.Union |
+          TypeFlags.Intersection |
+          TypeFlags.Substitution |
+          TypeFlags.Simplifiable)) ===
+        0
+        ? originalSource
+        : getNormalizedType(c, originalSource, false);
+    const tFlags = originalTarget.flags;
+    let target =
+      ((tFlags & TypeFlags.Object) !== 0 && (originalTarget.objectFlags & ObjectFlags.Reference) === 0) ||
+      ((tFlags & TypeFlags.Union) !== 0 && (originalTarget.objectFlags & ObjectFlags.ContainsIntersections) === 0) ||
+      (tFlags &
+        (TypeFlags.Freshable |
+          TypeFlags.Object |
+          TypeFlags.Union |
+          TypeFlags.Intersection |
+          TypeFlags.Substitution |
+          TypeFlags.Simplifiable)) ===
+        0
+        ? originalTarget
+        : getNormalizedType(c, originalTarget, true);
     if (source === target) return Ternary.True;
     if (this.relation === c.identityRelation) {
       if (source.flags !== target.flags) return Ternary.False;
@@ -1399,7 +1482,8 @@ export class Relater extends TypeComparer {
         source !== c.globalObjectType &&
         (target.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0 &&
         isWeakType(c, target) &&
-        (getPropertiesOfType(c, source).length > 0 || typeHasCallOrConstructSignatures(c, source));
+        ((c.fastMode ? hasPropertiesOfType(c, source) : getPropertiesOfType(c, source).length > 0) ||
+          typeHasCallOrConstructSignatures(c, source));
       const isComparingJsxAttributes = (source.objectFlags & ObjectFlags.JsxAttributes) !== 0;
       if (isPerformingCommonPropertyChecks && !hasCommonProperties(c, source, target, isComparingJsxAttributes)) {
         if (reportErrors) {
@@ -1784,11 +1868,64 @@ export class Relater extends TypeComparer {
   ): Ternary {
     const c = this.c;
     if (this.overflow) return Ternary.False;
-    const keyInfo = getRelationKey(c, source, target, intersectionState, this.relation === c.identityRelation, false);
-    const idHi = keyInfo.hi;
-    const idLo = keyInfo.lo;
-    const constrained = keyInfo.constrained;
-    const entry = this.relation.get(idHi, idLo);
+    let idHi: number;
+    let idLo: number;
+    let constrained = false;
+    let entry: number = RelationComparisonResult.None;
+    const sObjFlags = source.objectFlags;
+    const tObjFlags = target.objectFlags;
+    let s = source.id | 0;
+    let t = target.id | 0;
+    if (
+      ((s - 1) >>> 0) < RelationKeyIdLimit - 1 &&
+      ((t - 1) >>> 0) < RelationKeyIdLimit - 1 &&
+      ((sObjFlags & ObjectFlags.Reference) === 0 ||
+        (tObjFlags & ObjectFlags.Reference) === 0 ||
+        (sObjFlags & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
+          ObjectFlags.CouldContainTypeVariablesComputed ||
+        (tObjFlags & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
+          ObjectFlags.CouldContainTypeVariablesComputed)
+    ) {
+      const rel = this.relation;
+      if (rel === c.identityRelation && s > t) {
+        const tmp = s;
+        s = t;
+        t = tmp;
+      }
+      idHi = s;
+      idLo = (((t << 2) | intersectionState) << 6) | 0;
+      const h = Math.imul(s ^ Math.imul(idLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+      const slots = rel.slots;
+      const p0 = ((h ^ (h >>> 15)) & rel.mask) << 1;
+      const sHi0 = slots[p0]! | 0;
+      if (sHi0 === s) {
+        const w0 = slots[p0 + 1]! | 0;
+        if ((w0 & ~63) === idLo) {
+          entry = w0 & 63;
+          if (
+            entry !== RelationComparisonResult.None &&
+            (entry &
+              (RelationComparisonResult.ReportsUnmeasurable |
+                RelationComparisonResult.ReportsUnreliable |
+                RelationComparisonResult.Overflow)) ===
+              0 &&
+            (!reportErrors || (entry & RelationComparisonResult.Failed) === 0)
+          ) {
+            return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+          }
+        } else {
+          entry = rel.get(idHi, idLo);
+        }
+      } else if (sHi0 !== 0) {
+        entry = rel.get(idHi, idLo);
+      }
+    } else {
+      const keyInfo = getRelationKey(c, source, target, intersectionState, this.relation === c.identityRelation, false);
+      idHi = keyInfo.hi;
+      idLo = keyInfo.lo;
+      constrained = keyInfo.constrained;
+      entry = this.relation.get(idHi, idLo);
+    }
     if (entry !== RelationComparisonResult.None) {
       if (
         reportErrors &&
@@ -1829,24 +1966,26 @@ export class Relater extends TypeComparer {
     // A backstop for infinite recursion that isDeeplyNestedType misses, which also stops relating the exceedingly
     // rare types that are truly more than 100 levels deep.
     if (sourceDepth === 100 || targetDepth === 100) return Ternary.Maybe;
-    const maybeStart = this.maybeKeys.length;
+    const maybeStart = this.maybeKeysLen;
     this.pushMaybeKey(idHi, idLo);
     const saveExpandingFlags = this.expandingFlags;
     if ((recursionFlags & RecursionFlags.Source) !== 0) {
       setStackEntry(this.sourceStack, sourceDepth, source);
+      this.sourceIdentities[sourceDepth] = 0;
       this.sourceDepth = sourceDepth + 1;
       if (
         (this.expandingFlags & ExpandingFlags.Source) === 0 &&
-        isDeeplyNestedType(c, source, this.sourceStack, sourceDepth + 1, 3)
+        isDeeplyNestedStackEntry(c, this.sourceStack, this.sourceIdentities, 0, sourceDepth + 1, 3)
       )
         this.expandingFlags |= ExpandingFlags.Source;
     }
     if ((recursionFlags & RecursionFlags.Target) !== 0) {
       setStackEntry(this.targetStack, targetDepth, target);
+      this.targetIdentities[targetDepth] = 0;
       this.targetDepth = targetDepth + 1;
       if (
         (this.expandingFlags & ExpandingFlags.Target) === 0 &&
-        isDeeplyNestedType(c, target, this.targetStack, targetDepth + 1, 3)
+        isDeeplyNestedStackEntry(c, this.targetStack, this.targetIdentities, 0, targetDepth + 1, 3)
       )
         this.expandingFlags |= ExpandingFlags.Target;
     }
@@ -1878,21 +2017,30 @@ export class Relater extends TypeComparer {
   hasMaybeKey(hi: number, lo: number): boolean {
     if (this.maybeKeysSetActive) return this.maybeKeysSet.has(maybePairKey(hi, lo));
     const keys = this.maybeKeys;
-    const len = keys.length;
+    const len = this.maybeKeysLen;
     for (let i = 0; i < len; i += 2) {
-      if ((keys[i]! | 0) === hi && (keys[i + 1]! | 0) === lo) return true;
+      if (keys[i]! === hi && keys[i + 1]! === lo) return true;
     }
     return false;
   }
 
   pushMaybeKey(hi: number, lo: number): void {
-    const keys = this.maybeKeys;
-    keys.push(hi, lo);
+    let keys = this.maybeKeys;
+    const len = this.maybeKeysLen;
+    if (len + 2 > keys.length) {
+      const next = new Int32Array(keys.length << 1);
+      next.set(keys);
+      this.maybeKeys = keys = next;
+    }
+    keys[len] = hi;
+    keys[len + 1] = lo;
+    const newLen = len + 2;
+    this.maybeKeysLen = newLen;
     if (this.maybeKeysSetActive) {
       this.maybeKeysSet.add(maybePairKey(hi, lo));
-    } else if (keys.length >= 16) {
+    } else if (newLen >= 16) {
       const set = this.maybeKeysSet;
-      for (let i = 0; i < keys.length; i += 2) set.add(maybePairKey(keys[i]! | 0, keys[i + 1]! | 0));
+      for (let i = 0; i < newLen; i += 2) set.add(maybePairKey(keys[i]!, keys[i + 1]!));
       this.maybeKeysSetActive = true;
     }
   }
@@ -1902,19 +2050,30 @@ export class Relater extends TypeComparer {
   }
 
   resetMaybeStack(maybeStart: number, propagatingVarianceFlags: number, markAllAsSucceeded: boolean): void {
-    const keys = this.maybeKeys;
+    const start = maybeStart | 0;
     const active = this.maybeKeysSetActive;
-    for (let i = maybeStart; i < keys.length; i += 2) {
+    if (start === 0 && !markAllAsSucceeded) {
+      this.maybeKeysLen = 0;
+      if (active) {
+        this.maybeKeysSet.clear();
+        this.maybeKeysSetActive = false;
+      }
+      return;
+    }
+    const keys = this.maybeKeys;
+    const len = this.maybeKeysLen | 0;
+    const delEach = active && start !== 0;
+    for (let i = start; i < len; i = (i + 2) | 0) {
       const kHi = keys[i]! | 0;
       const kLo = keys[i + 1]! | 0;
-      if (active) this.maybeKeysSet.delete(maybePairKey(kHi, kLo));
+      if (delEach) this.maybeKeysSet.delete(maybePairKey(kHi, kLo));
       if (markAllAsSucceeded) {
         this.record(kHi, kLo, RelationComparisonResult.Succeeded | propagatingVarianceFlags);
         this.relationCount--;
       }
     }
-    keys.length = maybeStart;
-    if (maybeStart === 0 && active) {
+    this.maybeKeysLen = start;
+    if (start === 0 && active) {
       this.maybeKeysSet.clear();
       this.maybeKeysSetActive = false;
     }
@@ -1994,7 +2153,7 @@ export class Relater extends TypeComparer {
     intersectionState: IntersectionState,
     saveChain: ErrorChain | undefined,
     saveRelated: Diagnostic[],
-  ): Ternary | undefined {
+  ): number {
     const result = this.typeArgumentsRelatedTo(sourceArgs, targetArgs, variances, reportErrors, intersectionState);
     if (result !== Ternary.False) return result;
     if (someVarianceHasFlags(variances, VarianceFlags.AllowsStructuralFallback)) {
@@ -2004,7 +2163,7 @@ export class Relater extends TypeComparer {
       this.varianceErrorChain = undefined;
       this.errorChain = saveChain;
       this.relatedInfo = saveRelated;
-      return undefined;
+      return -2;
     }
     const allowStructuralFallback = hasCovariantVoidArgument(targetArgs, variances);
     this.varianceSetsCheckFailed = true;
@@ -2018,7 +2177,7 @@ export class Relater extends TypeComparer {
       this.errorChain = saveChain;
       this.relatedInfo = saveRelated;
     }
-    return undefined;
+    return -2;
   }
 
   structuredTypeRelatedToWorker(
@@ -2148,7 +2307,7 @@ export class Relater extends TypeComparer {
         saveChain,
         saveRelated,
       );
-      if (varianceResult !== undefined) return varianceResult;
+      if (varianceResult !== -2) return varianceResult as Ternary;
       result = Ternary.False;
       if (this.varianceSetsCheckFailed) varianceCheckFailed = this.varianceCheckFailed;
       if (this.varianceSetsErrorChain) originalErrorChain = this.varianceErrorChain;
@@ -2279,7 +2438,11 @@ export class Relater extends TypeComparer {
       }
     } else if ((target.flags & TypeFlags.Conditional) !== 0) {
       // Ten nested levels of one conditional type are assumed infinitely expanding.
-      if (isDeeplyNestedType(c, target, this.targetStack, this.targetDepth, 10)) return Ternary.Maybe;
+      if (
+        this.targetDepth >= 10 &&
+        isDeeplyNestedInRange(c, target, false, this.targetStack, this.targetIdentities, 0, this.targetDepth, 10)
+      )
+        return Ternary.Maybe;
       const t = target as ConditionalType;
       if (
         t.root.inferTypeParameters.length === 0 &&
@@ -2403,7 +2566,11 @@ export class Relater extends TypeComparer {
         if (result !== Ternary.False) return result;
       }
     } else if ((source.flags & TypeFlags.Conditional) !== 0) {
-      if (isDeeplyNestedType(c, source, this.sourceStack, this.sourceDepth, 10)) return Ternary.Maybe;
+      if (
+        this.sourceDepth >= 10 &&
+        isDeeplyNestedInRange(c, source, false, this.sourceStack, this.sourceIdentities, 0, this.sourceDepth, 10)
+      )
+        return Ternary.Maybe;
       const s = source as ConditionalType;
       const saveErrorChain = this.errorChain;
       if ((target.flags & TypeFlags.Conditional) !== 0) {
@@ -2530,7 +2697,7 @@ export class Relater extends TypeComparer {
           saveChain,
           saveRelated,
         );
-        if (varianceResult !== undefined) return varianceResult;
+        if (varianceResult !== -2) return varianceResult as Ternary;
         result = Ternary.False;
         if (this.varianceSetsCheckFailed) varianceCheckFailed = this.varianceCheckFailed;
         if (this.varianceSetsErrorChain) originalErrorChain = this.varianceErrorChain;
@@ -2818,7 +2985,7 @@ export class Relater extends TypeComparer {
     );
     const result = this.isRelatedTo(targetConstraint, sourceConstraint, RecursionFlags.Both, reportErrors);
     if (result === Ternary.False) return Ternary.False;
-    const mapper = new SimpleTypeMapper(
+    const mapper = c.getSimpleTypeMapper(
       getTypeParameterFromMappedType(c, source),
       getTypeParameterFromMappedType(c, target),
     );
@@ -2994,14 +3161,136 @@ export class Relater extends TypeComparer {
       !isObjectLiteralType(source) &&
       !isEmptyArrayLiteralType(c, source) &&
       !isTupleType(source);
+    if (c.fastMode) {
+      const lazyTargetProps = getLazyPropertiesInOrder(c, target);
+      if (lazyTargetProps !== undefined) {
+        const plainSource =
+          (source.flags & TypeFlags.Object) !== 0 &&
+          isOwnReducedApparentType(source) &&
+          (source.objectFlags & ObjectFlags.MembersResolved) !== 0 &&
+          ((source as StructuredType).pendingMembers === undefined ||
+            (source as StructuredType).pendingMembers!.materializedProperties !== undefined);
+        let lazyRecorded: (Symbol | undefined)[] | undefined;
+        if (plainSource) {
+          lazyRecorded = c.unmatchedFoundPool.length !== 0 ? c.unmatchedFoundPool.pop()! : [];
+          lazyRecorded.length = 0;
+        }
+        for (let i = 0; i < lazyTargetProps.length; i++) {
+          const tp = lazyTargetProps[i]!;
+          if (
+            !requireOptionalProperties &&
+            ((tp.flags & SymbolFlags.Optional) !== 0 || (tp.checkFlags & CheckFlags.Partial) !== 0)
+          ) {
+            if (lazyRecorded !== undefined) lazyRecorded.push(undefined);
+            continue;
+          }
+          if (isStaticPrivateIdentifierProperty(tp)) {
+            if (lazyRecorded !== undefined) lazyRecorded.push(undefined);
+            continue;
+          }
+          if (lazyRecorded !== undefined) {
+            const sp = getPropertyOfType(c, source, tp.name);
+            if (sp === undefined) {
+              lazyRecorded.length = 0;
+              c.unmatchedFoundPool.push(lazyRecorded);
+              if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target)) {
+                const realProp = getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
+                this.reportUnmatchedProperty(source, target, realProp, requireOptionalProperties);
+              }
+              return Ternary.False;
+            }
+            lazyRecorded.push(sp);
+          } else if (!hasPropertyOfType(c, source, tp.name)) {
+            if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target)) {
+              const realProp = getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
+              this.reportUnmatchedProperty(source, target, realProp, requireOptionalProperties);
+            }
+            return Ternary.False;
+          }
+        }
+        if (isObjectLiteralType(target)) {
+          for (const sourceProp of getPropertiesOfType(c, source)) {
+            if (excludedProperties !== undefined && excludedProperties.has(sourceProp.name)) continue;
+            if (!hasPropertyOfObjectType(c, target, sourceProp.name)) {
+              if (lazyRecorded !== undefined) {
+                lazyRecorded.length = 0;
+                c.unmatchedFoundPool.push(lazyRecorded);
+              }
+              if (reportErrors)
+                this.reportError(Diagnostics.Property_0_does_not_exist_on_type_1, [
+                  symbolToString(c, sourceProp),
+                  typeToString(c, target),
+                ]);
+              return Ternary.False;
+            }
+          }
+        }
+        const numericNamesOnly = isTupleType(source) && isTupleType(target);
+        for (let i = 0; i < lazyTargetProps.length; i++) {
+          const lazyProp = lazyTargetProps[i]!;
+          const name = lazyProp.name;
+          if (excludedProperties !== undefined && excludedProperties.has(name)) continue;
+          if (
+            (lazyProp.flags & SymbolFlags.Prototype) === 0 &&
+            (!numericNamesOnly || isNumericLiteralName(name) || name === 'length') &&
+            (!optionalsOnly || (lazyProp.flags & SymbolFlags.Optional) !== 0)
+          ) {
+            const sourceProp =
+              (lazyRecorded !== undefined ? lazyRecorded[i] : undefined) ?? getPropertyOfType(c, source, name);
+            if (sourceProp !== undefined) {
+              const targetProp = getPropertyOfTypeEx(c, target, name, true, false) ?? lazyProp;
+              if (sourceProp !== targetProp) {
+                const related = this.propertyRelatedTo(
+                  source,
+                  target,
+                  sourceProp,
+                  targetProp,
+                  reportErrors,
+                  intersectionState,
+                  this.relation === c.comparableRelation,
+                );
+                if (related === Ternary.False) {
+                  if (lazyRecorded !== undefined) {
+                    lazyRecorded.length = 0;
+                    c.unmatchedFoundPool.push(lazyRecorded);
+                  }
+                  return Ternary.False;
+                }
+                result &= related;
+              }
+            }
+          }
+        }
+        if (lazyRecorded !== undefined) {
+          lazyRecorded.length = 0;
+          c.unmatchedFoundPool.push(lazyRecorded);
+        }
+        return result;
+      }
+    }
     const targetProperties = getPropertiesOfType(c, target);
     // Where it is known which target names the source has, nothing else is looked up by name.
     const found = positionsOfNamesFoundInSource(c, source, target, targetProperties);
-    const unmatchedProperty =
-      found !== undefined
-        ? firstUnmatchedProperty(c, targetProperties, found, requireOptionalProperties)
-        : getUnmatchedProperty(c, source, target, requireOptionalProperties, false);
+    let recorded: (Symbol | undefined)[] | undefined;
+    let unmatchedProperty: Symbol | undefined;
+    if (found !== undefined) {
+      unmatchedProperty = firstUnmatchedProperty(c, targetProperties, found, requireOptionalProperties);
+    } else {
+      recorded = c.unmatchedFoundPool.length !== 0 ? c.unmatchedFoundPool.pop()! : [];
+      recorded.length = 0;
+      unmatchedProperty = getUnmatchedPropertyRecording(
+        c,
+        source,
+        targetProperties,
+        requireOptionalProperties,
+        recorded,
+      );
+    }
     if (unmatchedProperty !== undefined) {
+      if (recorded !== undefined) {
+        recorded.length = 0;
+        c.unmatchedFoundPool.push(recorded);
+      }
       if (reportErrors && shouldReportUnmatchedPropertyError(c, source, target))
         this.reportUnmatchedProperty(source, target, unmatchedProperty, requireOptionalProperties);
       return Ternary.False;
@@ -3010,6 +3299,10 @@ export class Relater extends TypeComparer {
       for (const sourceProp of getPropertiesOfType(c, source)) {
         if (excludedProperties !== undefined && excludedProperties.has(sourceProp.name)) continue;
         if (getPropertyOfObjectType(c, target, sourceProp.name) === undefined) {
+          if (recorded !== undefined) {
+            recorded.length = 0;
+            c.unmatchedFoundPool.push(recorded);
+          }
           if (reportErrors)
             this.reportError(Diagnostics.Property_0_does_not_exist_on_type_1, [
               symbolToString(c, sourceProp),
@@ -3020,7 +3313,36 @@ export class Relater extends TypeComparer {
       }
     }
     const numericNamesOnly = isTupleType(source) && isTupleType(target);
-    for (const targetProp of found !== undefined ? found.map((i) => targetProperties[i]!) : targetProperties) {
+    if (found !== undefined) {
+      for (let k = 0; k < found.length; k++) {
+        const targetProp = targetProperties[found[k]!]!;
+        if (excludedProperties !== undefined && excludedProperties.has(targetProp.name)) continue;
+        const name = targetProp.name;
+        if (
+          (targetProp.flags & SymbolFlags.Prototype) === 0 &&
+          (!numericNamesOnly || isNumericLiteralName(name) || name === 'length') &&
+          (!optionalsOnly || (targetProp.flags & SymbolFlags.Optional) !== 0)
+        ) {
+          const sourceProp = getPropertyOfType(c, source, name);
+          if (sourceProp !== undefined && sourceProp !== targetProp) {
+            const related = this.propertyRelatedTo(
+              source,
+              target,
+              sourceProp,
+              targetProp,
+              reportErrors,
+              intersectionState,
+              this.relation === c.comparableRelation,
+            );
+            if (related === Ternary.False) return Ternary.False;
+            result &= related;
+          }
+        }
+      }
+      return result;
+    }
+    for (let i = 0; i < targetProperties.length; i++) {
+      const targetProp = targetProperties[i]!;
       if (excludedProperties !== undefined && excludedProperties.has(targetProp.name)) continue;
       const name = targetProp.name;
       if (
@@ -3028,7 +3350,7 @@ export class Relater extends TypeComparer {
         (!numericNamesOnly || isNumericLiteralName(name) || name === 'length') &&
         (!optionalsOnly || (targetProp.flags & SymbolFlags.Optional) !== 0)
       ) {
-        const sourceProp = getPropertyOfType(c, source, name);
+        const sourceProp = recorded![i] ?? getPropertyOfType(c, source, name);
         if (sourceProp !== undefined && sourceProp !== targetProp) {
           const related = this.propertyRelatedTo(
             source,
@@ -3039,11 +3361,17 @@ export class Relater extends TypeComparer {
             intersectionState,
             this.relation === c.comparableRelation,
           );
-          if (related === Ternary.False) return Ternary.False;
+          if (related === Ternary.False) {
+            recorded!.length = 0;
+            c.unmatchedFoundPool.push(recorded!);
+            return Ternary.False;
+          }
           result &= related;
         }
       }
     }
+    recorded!.length = 0;
+    c.unmatchedFoundPool.push(recorded!);
     return result;
   }
 
@@ -3408,7 +3736,7 @@ export class Relater extends TypeComparer {
       target = getErasedSignature(c, target);
     }
     const saveState = this.signatureIntersectionState;
-    this.signatureIntersectionState = intersectionState;
+    this.signatureIntersectionState = intersectionState | 0;
     const result = compareSignaturesRelated(c, source, target, checkMode, reportErrors, this, c.reportUnreliableMapper);
     this.signatureIntersectionState = saveState;
     return result;
@@ -3882,18 +4210,30 @@ function visibilityToString(flags: ModifierFlags): string {
 
 export function getNormalizedType(c: Checker, t: Type, writing: boolean): Type {
   for (;;) {
+    const flags = t.flags;
+    const objectFlags = t.objectFlags;
     let n: Type;
-    if (isFreshLiteralType(t)) n = (t as LiteralType).regularType;
-    else if (isGenericTupleType(t)) n = getNormalizedTupleType(c, t, writing);
-    else if ((t.objectFlags & ObjectFlags.Reference) !== 0 && (t.flags & TypeFlags.Object) !== 0)
-      n =
-        (t as TypeReference).node !== undefined
-          ? createTypeReference(c, (t as TypeReference).target!, getTypeArguments(c, t))
-          : (getSingleBaseForNonAugmentingSubtype(c, t) ?? t);
-    else if ((t.flags & TypeFlags.UnionOrIntersection) !== 0) n = getNormalizedUnionOrIntersectionType(c, t, writing);
-    else if ((t.flags & TypeFlags.Substitution) !== 0)
+    if ((flags & TypeFlags.Freshable) !== 0 && isFreshLiteralType(t)) n = (t as LiteralType).regularType;
+    else if ((flags & TypeFlags.Object) !== 0) {
+      if ((objectFlags & ObjectFlags.Reference) === 0) return t;
+      if (isGenericTupleType(t)) n = getNormalizedTupleType(c, t, writing);
+      else if ((t as TypeReference).node !== undefined)
+        n = createTypeReference(c, (t as TypeReference).target!, getTypeArguments(c, t));
+      else {
+        if (
+          (objectFlags & (ObjectFlags.IdenticalBaseTypeCalculated | ObjectFlags.IdenticalBaseTypeExists)) ===
+          ObjectFlags.IdenticalBaseTypeCalculated
+        )
+          return t;
+        n = getSingleBaseForNonAugmentingSubtype(c, t) ?? t;
+      }
+    } else if ((flags & TypeFlags.Union) !== 0) {
+      if ((objectFlags & ObjectFlags.ContainsIntersections) === 0) return t;
+      n = getReducedType(c, t);
+    } else if ((flags & TypeFlags.Intersection) !== 0) n = getNormalizedUnionOrIntersectionType(c, t, writing);
+    else if ((flags & TypeFlags.Substitution) !== 0)
       n = writing ? (t as SubstitutionType).baseType : getSubstitutionIntersection(c, t);
-    else if ((t.flags & TypeFlags.Simplifiable) !== 0) n = getSimplifiedType(c, t, writing);
+    else if ((flags & TypeFlags.Simplifiable) !== 0) n = getSimplifiedType(c, t, writing);
     else return t;
     if (n === t) return n;
     t = n;
@@ -3904,11 +4244,14 @@ export function getNormalizedType(c: Checker, t: Type, writing: boolean): Type {
 export function getSingleBaseForNonAugmentingSubtype(c: Checker, t: Type): Type | undefined {
   if ((t.objectFlags & ObjectFlags.Reference) === 0 || (t.flags & TypeFlags.Object) === 0) return undefined;
   const reference = t as TypeReference;
-  if ((reference.target!.objectFlags & ObjectFlags.ClassOrInterface) === 0) return undefined;
-  const target = reference.target as InterfaceType;
-  const key = cachedTypeKey(CachedTypeKind.EquivalentBaseType, t.id);
+  const targetObj = reference.target!;
+  if ((targetObj.objectFlags & ObjectFlags.ClassOrInterface) === 0) return undefined;
+  const target = targetObj as InterfaceType;
   const side = sideOf(c, t);
-  if ((side.objectFlags & ObjectFlags.IdenticalBaseTypeCalculated) !== 0) return c.cachedTypesById.get(key);
+  if ((side.objectFlags & ObjectFlags.IdenticalBaseTypeCalculated) !== 0)
+    return (side.objectFlags & ObjectFlags.IdenticalBaseTypeExists) !== 0
+      ? c.cachedTypesById.get(cachedTypeKey(CachedTypeKind.EquivalentBaseType, t.id))
+      : undefined;
   side.objectFlags |= ObjectFlags.IdenticalBaseTypeCalculated;
   if ((target.objectFlags & ObjectFlags.Class) !== 0) {
     // Only base types named by simple qualified names; others may refer back to the class.
@@ -3936,7 +4279,8 @@ export function getSingleBaseForNonAugmentingSubtype(c: Checker, t: Type): Type 
         );
   if (typeArguments.length > typeParameters.length)
     instantiatedBase = getTypeWithThisArgument(c, instantiatedBase, typeArguments[typeArguments.length - 1]!, false);
-  c.cachedTypesById.set(key, instantiatedBase);
+  side.objectFlags |= ObjectFlags.IdenticalBaseTypeExists;
+  c.cachedTypesById.set(cachedTypeKey(CachedTypeKind.EquivalentBaseType, t.id), instantiatedBase);
   return instantiatedBase;
 }
 
@@ -4001,8 +4345,9 @@ export function isWeakType(c: Checker, t: Type): boolean {
 }
 
 function hasCommonProperties(c: Checker, source: Type, target: Type, isComparingJsxAttributes: boolean): boolean {
-  for (const prop of getPropertiesOfType(c, source))
-    if (isKnownProperty(c, target, prop.name, isComparingJsxAttributes)) return true;
+  const props = c.fastMode ? (getLazyPropertiesInOrder(c, source) ?? getPropertiesOfType(c, source)) : getPropertiesOfType(c, source);
+  for (let i = 0; i < props.length; i++)
+    if (isKnownProperty(c, target, props[i]!.name, isComparingJsxAttributes)) return true;
   return false;
 }
 
@@ -4015,7 +4360,9 @@ export function isKnownProperty(
 ): boolean {
   if ((targetType.flags & TypeFlags.Object) !== 0) {
     if (
-      getPropertyOfObjectType(c, targetType, name) !== undefined ||
+      (c.fastMode
+        ? hasPropertyOfObjectType(c, targetType, name)
+        : getPropertyOfObjectType(c, targetType, name) !== undefined) ||
       getApplicableIndexInfoForName(c, targetType, name) !== undefined ||
       (isLateBoundName(name) && getIndexInfoOfType(c, targetType, c.stringType) !== undefined) ||
       (isComparingJsxAttributes && name.includes('-'))
@@ -4205,10 +4552,16 @@ export function isDiscriminantProperty(c: Checker, t: Type, name: string): boole
 }
 
 import { isGenericType as isGenericTypeLocal } from './checker-type-operators.js';
+import { getKeyPropertyName, getConstituentTypeForKeyType } from './checker-narrowing.js';
+import { isFastMode } from './fast-mode.js';
 
-/** The constituent selected by a key property's unit type; not computed yet. */
-export function getMatchingUnionConstituentForType(_c: Checker, _unionType: UnionType, _t: Type): Type | undefined {
-  return undefined;
+/** The constituent selected by a key property's unit type, or undefined when the union has none. */
+export function getMatchingUnionConstituentForType(c: Checker, unionType: UnionType, t: Type): Type | undefined {
+  if (!c.fastMode) return undefined;
+  const keyPropertyName = getKeyPropertyName(c, unionType);
+  if (keyPropertyName === '') return undefined;
+  const propType = getTypeOfPropertyOfType(c, t, keyPropertyName);
+  return propType !== undefined ? getConstituentTypeForKeyType(c, unionType, propType) : undefined;
 }
 
 /** The constituent of the union `target` that `source` most likely meant, for error elaboration. */
@@ -4300,8 +4653,8 @@ function findBestTypeForObjectLiteral(c: Checker, source: Type, unionTarget: Typ
 function shouldReportUnmatchedPropertyError(c: Checker, source: Type, target: Type): boolean {
   const calls = getSignaturesOfStructuredType(c, source, SignatureKind.Call);
   const constructs = getSignaturesOfStructuredType(c, source, SignatureKind.Construct);
-  const properties = getPropertiesOfObjectType(c, source);
-  if ((calls.length !== 0 || constructs.length !== 0) && properties.length === 0)
+  const noProps = c.fastMode ? !hasPropertiesOfObjectType(c, source) : getPropertiesOfObjectType(c, source).length === 0;
+  if ((calls.length !== 0 || constructs.length !== 0) && noProps)
     return (
       (getSignaturesOfType(c, target, SignatureKind.Call).length !== 0 && calls.length !== 0) ||
       (getSignaturesOfType(c, target, SignatureKind.Construct).length !== 0 && constructs.length !== 0)
@@ -4320,6 +4673,37 @@ function isStaticPrivateIdentifierProperty(prop: Symbol): boolean {
   );
 }
 
+/**
+ * `getUnmatchedProperty` for an already-fetched `targetProperties` list (`matchDiscriminantProperties = false`),
+ * recording each found source property at its index so `propertiesRelatedTo` skips looking it up a second time.
+ */
+function getUnmatchedPropertyRecording(
+  c: Checker,
+  source: Type,
+  targetProperties: Symbol[],
+  requireOptionalProperties: boolean,
+  recorded: (Symbol | undefined)[],
+): Symbol | undefined {
+  for (let i = 0; i < targetProperties.length; i++) {
+    const targetProp = targetProperties[i]!;
+    if (
+      !requireOptionalProperties &&
+      ((targetProp.flags & SymbolFlags.Optional) !== 0 || (targetProp.checkFlags & CheckFlags.Partial) !== 0)
+    ) {
+      recorded.push(undefined);
+      continue;
+    }
+    if (isStaticPrivateIdentifierProperty(targetProp)) {
+      recorded.push(undefined);
+      continue;
+    }
+    const sourceProp = getPropertyOfType(c, source, targetProp.name);
+    if (sourceProp === undefined) return targetProp;
+    recorded.push(sourceProp);
+  }
+  return undefined;
+}
+
 export function getUnmatchedProperty(
   c: Checker,
   source: Type,
@@ -4327,6 +4711,39 @@ export function getUnmatchedProperty(
   requireOptionalProperties: boolean,
   matchDiscriminantProperties: boolean,
 ): Symbol | undefined {
+  if (c.fastMode) {
+    const lazyProps = getLazyPropertiesInOrder(c, target);
+    if (lazyProps !== undefined) {
+      for (let i = 0; i < lazyProps.length; i++) {
+        const tp = lazyProps[i]!;
+        if (
+          !requireOptionalProperties &&
+          ((tp.flags & SymbolFlags.Optional) !== 0 || (tp.checkFlags & CheckFlags.Partial) !== 0)
+        )
+          continue;
+        if (isStaticPrivateIdentifierProperty(tp)) continue;
+        if (!matchDiscriminantProperties) {
+          if (!hasPropertyOfType(c, source, tp.name)) return getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
+          continue;
+        }
+        const sourceProp = getPropertyOfType(c, source, tp.name);
+        const realTarget = getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp;
+        if (sourceProp === undefined) return realTarget;
+        const targetType = getTypeOfSymbol(c, realTarget);
+        if ((targetType.flags & TypeFlags.Unit) !== 0) {
+          const sourceType = getTypeOfSymbol(c, sourceProp);
+          if (
+            !(
+              (sourceType.flags & TypeFlags.Any) !== 0 ||
+              getRegularTypeOfLiteralType(c, sourceType) === getRegularTypeOfLiteralType(c, targetType)
+            )
+          )
+            return realTarget;
+        }
+      }
+      return undefined;
+    }
+  }
   for (const targetProp of getPropertiesOfType(c, target))
     if (isUnmatchedProperty(c, source, targetProp, requireOptionalProperties, matchDiscriminantProperties))
       return targetProp;
@@ -4341,12 +4758,12 @@ export function isUnmatchedProperty(
   requireOptionalProperties: boolean,
   matchDiscriminantProperties: boolean,
 ): boolean {
-  if (isStaticPrivateIdentifierProperty(targetProp)) return false;
   if (
     !requireOptionalProperties &&
     ((targetProp.flags & SymbolFlags.Optional) !== 0 || (targetProp.checkFlags & CheckFlags.Partial) !== 0)
   )
     return false;
+  if (isStaticPrivateIdentifierProperty(targetProp)) return false;
   const sourceProp = getPropertyOfType(c, source, targetProp.name);
   if (sourceProp === undefined) return true;
   if (!matchDiscriminantProperties) return false;
@@ -4366,14 +4783,39 @@ export function getUnmatchedProperties(
   target: Type,
   requireOptionalProperties: boolean,
 ): Symbol[] {
+  if (
+    !requireOptionalProperties &&
+    c.fastMode &&
+    (target.flags & TypeFlags.Object) !== 0 &&
+    resolvedPropertiesAreOptional(resolveStructuredTypeMembers(c, target))
+  )
+    return [];
   const result: Symbol[] = [];
+  if (c.fastMode) {
+    const lazyProps = getLazyPropertiesInOrder(c, target);
+    if (lazyProps !== undefined) {
+      for (let i = 0; i < lazyProps.length; i++) {
+        const tp = lazyProps[i]!;
+        if (
+          !requireOptionalProperties &&
+          ((tp.flags & SymbolFlags.Optional) !== 0 || (tp.checkFlags & CheckFlags.Partial) !== 0)
+        )
+          continue;
+        if (isStaticPrivateIdentifierProperty(tp)) continue;
+        if (!hasPropertyOfType(c, source, tp.name))
+          result.push(getPropertyOfTypeEx(c, target, tp.name, true, false) ?? tp);
+      }
+      return result;
+    }
+  }
   for (const targetProp of getPropertiesOfType(c, target)) {
-    if (isStaticPrivateIdentifierProperty(targetProp)) continue;
     if (
-      requireOptionalProperties ||
-      ((targetProp.flags & SymbolFlags.Optional) === 0 && (targetProp.checkFlags & CheckFlags.Partial) === 0)
+      !requireOptionalProperties &&
+      ((targetProp.flags & SymbolFlags.Optional) !== 0 || (targetProp.checkFlags & CheckFlags.Partial) !== 0)
     )
-      if (getPropertyOfType(c, source, targetProp.name) === undefined) result.push(targetProp);
+      continue;
+    if (isStaticPrivateIdentifierProperty(targetProp)) continue;
+    if (getPropertyOfType(c, source, targetProp.name) === undefined) result.push(targetProp);
   }
   return result;
 }
@@ -4536,7 +4978,7 @@ export function isDeeplyNestedType(
 export function isDeeplyNestedStackEntry(
   c: Checker,
   stack: readonly Type[],
-  identities: RecursionId[],
+  identities: Int32Array,
   start: number,
   end: number,
   maxDepth: number,
@@ -4550,7 +4992,7 @@ function isDeeplyNestedInRange(
   t: Type,
   isEntry: boolean,
   stack: readonly Type[],
-  identities: RecursionId[],
+  identities: Int32Array,
   start: number,
   end: number,
   maxDepth: number,
@@ -4558,28 +5000,49 @@ function isDeeplyNestedInRange(
   const target = getRecursionIdentityTarget(c, t);
   if ((target.flags & TypeFlags.Intersection) !== 0) {
     if (isEntry) identities[end - 1] = -1;
-    for (const u of typesOf(target))
-      if (isDeeplyNestedInRange(c, u, false, stack, identities, start, end, maxDepth)) return true;
+    const types = typesOf(target);
+    for (let i = 0; i < types.length; i++)
+      if (isDeeplyNestedInRange(c, types[i]!, false, stack, identities, start, end, maxDepth)) return true;
     return false;
   }
-  const identity = getRecursionIdentityFromTarget(target);
+  const identity = getRecursionIdentityFromTarget(target) | 0;
   if (isEntry) identities[end - 1] = identity;
   let count = 0;
   let lastTypeId = 0;
   for (let i = start; i < end; i++) {
-    const s = stack[i]!;
-    let known = identities[i]!;
+    let known = identities[i]! | 0;
     if (known === 0) {
+      const s = stack[i]!;
       const sourceTarget = getRecursionIdentityTarget(c, s);
-      known = (sourceTarget.flags & TypeFlags.Intersection) !== 0 ? -1 : getRecursionIdentityFromTarget(sourceTarget);
+      known =
+        (sourceTarget.flags & TypeFlags.Intersection) !== 0 ? -1 : getRecursionIdentityFromTarget(sourceTarget) | 0;
       identities[i] = known;
+      if (known >= 0 ? known === identity : hasMatchingRecursionIdentity(c, s, identity)) {
+        if (s.id >= lastTypeId) {
+          count++;
+          if (count >= maxDepth) return true;
+        }
+        lastTypeId = s.id;
+      }
+      continue;
     }
-    if (known >= 0 ? known === identity : hasMatchingRecursionIdentity(c, s, identity)) {
+    if (known >= 0) {
+      if (known !== identity) continue;
+      const s = stack[i]!;
       if (s.id >= lastTypeId) {
         count++;
         if (count >= maxDepth) return true;
       }
       lastTypeId = s.id;
+    } else {
+      const s = stack[i]!;
+      if (hasMatchingRecursionIdentity(c, s, identity)) {
+        if (s.id >= lastTypeId) {
+          count++;
+          if (count >= maxDepth) return true;
+        }
+        lastTypeId = s.id;
+      }
     }
   }
   return false;
@@ -4602,12 +5065,23 @@ function getRecursionIdentityTarget(c: Checker, t: Type): Type {
       (t.flags & TypeFlags.Object) !== 0
     ) {
       const target = getModifiersTypeFromMappedType(c, t as MappedType);
-      if (
-        target.symbol !== undefined ||
-        ((target.flags & TypeFlags.Intersection) !== 0 && typesOf(target).some((u) => u.symbol !== undefined))
-      ) {
+      if (target.symbol !== undefined) {
         t = target;
         continue;
+      }
+      if ((target.flags & TypeFlags.Intersection) !== 0) {
+        const members = typesOf(target);
+        let anySym = false;
+        for (let i = 0; i < members.length; i++) {
+          if (members[i]!.symbol !== undefined) {
+            anySym = true;
+            break;
+          }
+        }
+        if (anySym) {
+          t = target;
+          continue;
+        }
       }
     }
     return t;
@@ -4617,7 +5091,9 @@ function getRecursionIdentityTarget(c: Checker, t: Type): Type {
 function hasMatchingRecursionIdentity(c: Checker, t: Type, identity: RecursionId): boolean {
   const target = getRecursionIdentityTarget(c, t);
   if ((target.flags & TypeFlags.Intersection) !== 0) {
-    for (const u of typesOf(target)) if (hasMatchingRecursionIdentity(c, u, identity)) return true;
+    const types = typesOf(target);
+    for (let i = 0; i < types.length; i++)
+      if (hasMatchingRecursionIdentity(c, types[i]!, identity)) return true;
     return false;
   }
   return getRecursionIdentityFromTarget(target) === identity;
@@ -4650,15 +5126,15 @@ function getRecursionIdentityFromTarget(t: Type): RecursionId {
 }
 
 function nodeRecursionId(node: Node): RecursionId {
-  return getNodeId(node) * 4 + 1;
+  return (getNodeId(node) << 2) | 1;
 }
 
 function symbolRecursionId(symbol: Symbol): RecursionId {
-  return getSymbolId(symbol) * 4 + 2;
+  return (getSymbolId(symbol) << 2) | 2;
 }
 
 function typeRecursionId(t: Type): RecursionId {
-  return t.id * 4 + 3;
+  return (t.id << 2) | 3;
 }
 
 // ---- Variance
@@ -4766,7 +5242,7 @@ function storedVariances(links: SymbolLinks): VarianceFlags[] | undefined {
 }
 
 export function createMarkerType(c: Checker, symbol: Symbol, source: Type, target: Type): Type {
-  const mapper = new SimpleTypeMapper(source, target);
+  const mapper = c.getSimpleTypeMapper(source, target);
   const t = getDeclaredTypeOfSymbol(c, symbol);
   if (isErrorType(c, t)) return t;
   const typeArguments: Type[] = [];
@@ -4787,7 +5263,11 @@ import { getTypeAliasInstantiation } from './checker-type-nodes.js';
 
 export function getTypeParameterModifiers(tp: Type): ModifierFlags {
   let flags = 0;
-  if (tp.symbol !== undefined) for (const d of getDeclarations(tp.symbol)) flags |= getCombinedModifierFlags(d);
+  const sym = tp.symbol;
+  if (sym !== undefined) {
+    const n = declarationCount(sym);
+    for (let i = 0; i < n; i++) flags |= getCombinedModifierFlags(declarationAt(sym, i));
+  }
   return flags & (ModifierFlags.In | ModifierFlags.Out | ModifierFlags.Const);
 }
 

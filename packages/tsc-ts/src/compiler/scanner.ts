@@ -288,7 +288,7 @@ export class ScannerState {
     this.valueStart = valueStart | 0;
     this.valueEnd = valueEnd | 0;
     this.commentDirectiveCount = commentDirectiveCount;
-    this.skipJSDocLeadingAsterisks = skipJSDocLeadingAsterisks;
+    this.skipJSDocLeadingAsterisks = skipJSDocLeadingAsterisks | 0;
   }
 
   /** @internal Overwrites this snapshot with the scanner's current state, like `Scanner.mark`. */
@@ -307,17 +307,44 @@ export class ScannerState {
 }
 
 /**
- * `[A-Za-z0-9_$]`, for an int32 code unit. The scanner's hot loops test this inline rather than
- * calling `isWordCharacter`, whose parameter native builds keep as a double.
+ * ASCII character classification lookup tables for the scanner's hottest loops (replaces 5-6 range
+ * comparisons per code unit with a single byte load).
  */
-function isASCIIIdentifierPart(c: number): boolean {
-  return (
-    (c >= CharacterCodes.a && c <= CharacterCodes.z) ||
-    (c >= CharacterCodes.A && c <= CharacterCodes.Z) ||
-    (c >= CharacterCodes._0 && c <= CharacterCodes._9) ||
-    c === CharacterCodes._ ||
-    c === CharacterCodes.$
-  );
+const asciiIdentPart = new Uint8Array(128);
+const asciiJsxIdentPart = new Uint8Array(128);
+const asciiCommentPlain = new Uint8Array(128);
+const asciiJSDocText = new Uint8Array(128);
+{
+  for (let c = 0; c < 128; c++) {
+    asciiCommentPlain[c] = 1;
+    asciiJSDocText[c] = 1;
+  }
+  for (let c = CharacterCodes._0; c <= CharacterCodes._9; c++) {
+    asciiIdentPart[c] = 1;
+    asciiJsxIdentPart[c] = 1;
+  }
+  for (let c = CharacterCodes.A; c <= CharacterCodes.Z; c++) {
+    asciiIdentPart[c] = 1;
+    asciiJsxIdentPart[c] = 1;
+  }
+  for (let c = CharacterCodes.a; c <= CharacterCodes.z; c++) {
+    asciiIdentPart[c] = 1;
+    asciiJsxIdentPart[c] = 1;
+  }
+  asciiIdentPart[CharacterCodes._] = 1;
+  asciiIdentPart[CharacterCodes.$] = 1;
+  asciiJsxIdentPart[CharacterCodes._] = 1;
+  asciiJsxIdentPart[CharacterCodes.$] = 1;
+  asciiJsxIdentPart[CharacterCodes.minus] = 1;
+  asciiCommentPlain[CharacterCodes.asterisk] = 0;
+  asciiCommentPlain[CharacterCodes.at] = 0;
+  asciiCommentPlain[CharacterCodes.lineFeed] = 0;
+  asciiCommentPlain[CharacterCodes.carriageReturn] = 0;
+  asciiJSDocText[CharacterCodes.lineFeed] = 0;
+  asciiJSDocText[CharacterCodes.carriageReturn] = 0;
+  asciiJSDocText[CharacterCodes.backtick] = 0;
+  asciiJSDocText[CharacterCodes.openBrace] = 0;
+  asciiJSDocText[CharacterCodes.at] = 0;
 }
 
 /** FNV-1a over a range's code units. The identifier scan computes the same hash as it goes. */
@@ -335,22 +362,63 @@ function finishHash(hash: number): number {
  * Names for ranges of one text, keyed by their code units: equal identifiers share one
  * `IdentifierName`.
  */
+// Thread-local 1-slot buffer pools for Scanner's UTF-16 code units and IdentifierTable typed arrays.
+// Reusing these scratch TypedArrays across sequential files in a parse thread avoids thousands of
+// transient TypedArray allocations inside `arena()` scopes (which would otherwise stay pinned in RSS).
+const emptyCodeUnits = new Uint16Array(4);
+const maxPooledCodeUnits = 262144;
+let pooledChars: Uint16Array | undefined = undefined;
+let pooledCharsBuf: Buffer | undefined = undefined;
+
+const maxPooledIdentSlots = 4096;
+let pooledIdentSlots: Int32Array | undefined = undefined;
+let pooledIdentLengths: Int32Array | undefined = undefined;
+let pooledIdentRecorded: Uint8Array | undefined = undefined;
+
 class IdentifierTable {
   // Pairs of (entry index + 1, hash) per slot, (0, 0) when empty; linear probing.
   private slots: Int32Array;
   // Each entry's length in code units.
   private lengths: Int32Array;
   private names: IdentifierName[];
+  private texts: string[];
   private count: number;
   // Per entry: 1 once its name was recorded among the file's identifier texts (`markRecorded`).
   private recorded: Uint8Array;
 
   constructor() {
-    this.slots = new Int32Array(512);
-    this.lengths = new Int32Array(128);
+    if (pooledIdentSlots !== undefined) {
+      this.slots = pooledIdentSlots;
+      this.lengths = pooledIdentLengths!;
+      this.recorded = pooledIdentRecorded!;
+      pooledIdentSlots = undefined;
+      pooledIdentLengths = undefined;
+      pooledIdentRecorded = undefined;
+    } else {
+      this.slots = new Int32Array(512);
+      this.lengths = new Int32Array(128);
+      this.recorded = new Uint8Array(128);
+    }
     this.names = [];
+    this.texts = [];
     this.count = 0;
-    this.recorded = new Uint8Array(128);
+  }
+
+  /** Returns the typed-array scratch buffers to the 1-slot thread-local pool for the next file. */
+  release(): void {
+    const slots = this.slots;
+    if (slots.length <= maxPooledIdentSlots && (pooledIdentSlots === undefined || slots.length > pooledIdentSlots.length)) {
+      if (this.count !== 0) {
+        slots.fill(0);
+        this.recorded.fill(0, 0, this.count);
+      }
+      pooledIdentSlots = slots;
+      pooledIdentLengths = this.lengths;
+      pooledIdentRecorded = this.recorded;
+    }
+    this.names.length = 0;
+    this.texts.length = 0;
+    this.count = 0;
   }
 
   /** Empties the table for a new text. */
@@ -358,6 +426,7 @@ class IdentifierTable {
     if (this.count === 0) return;
     this.slots.fill(0);
     this.names.length = 0;
+    this.texts.length = 0;
     this.recorded.fill(0, 0, this.count);
     this.count = 0;
   }
@@ -369,6 +438,12 @@ class IdentifierTable {
    */
   markRecorded(entry: number, text: string): boolean {
     if (entry < 0 || this.names[entry]!.text !== text) return true;
+    if (this.recorded[entry] !== 0) return false;
+    this.recorded[entry] = 1;
+    return true;
+  }
+
+  markEntryRecorded(entry: number): boolean {
     if (this.recorded[entry] !== 0) return false;
     this.recorded[entry] = 1;
     return true;
@@ -390,30 +465,37 @@ class IdentifierTable {
     hash = hash | 0;
     const length = (end - start) | 0;
     const slots = this.slots;
+    const lengths = this.lengths;
+    const texts = this.texts;
     const mask = ((slots.length >> 1) - 1) | 0;
     let slot = hash & mask;
     for (;;) {
-      const entry = slots[(slot * 2) | 0] | 0;
+      const p = slot << 1;
+      const entry = slots[p] | 0;
       if (entry === 0) break;
-      if ((slots[(slot * 2 + 1) | 0] | 0) === hash && (this.lengths[(entry - 1) | 0] | 0) === length) {
-        if (text.startsWith(this.names[(entry - 1) | 0]!.text, start)) return (entry - 1) | 0;
+      if ((slots[p + 1] | 0) === hash) {
+        const idx = (entry - 1) | 0;
+        if ((lengths[idx] | 0) === length && text.startsWith(texts[idx]!, start)) return idx;
       }
       slot = (slot + 1) & mask;
     }
     const index = this.count | 0;
-    if (index === this.lengths.length) {
-      const lengths = new Int32Array(index * 2);
-      lengths.set(this.lengths);
-      this.lengths = lengths;
+    if (index === lengths.length) {
+      const nextLengths = new Int32Array(index * 2);
+      nextLengths.set(lengths);
+      this.lengths = nextLengths;
       const recorded = new Uint8Array(index * 2);
       recorded.set(this.recorded);
       this.recorded = recorded;
     }
     this.lengths[index] = length;
-    this.names.push(new IdentifierName(text.substring(start, end)));
+    const slice = text.substring(start, end);
+    texts.push(slice);
+    this.names.push(new IdentifierName(slice));
     this.count = (index + 1) | 0;
-    slots[(slot * 2) | 0] = (index + 1) | 0;
-    slots[(slot * 2 + 1) | 0] = hash;
+    const p = slot << 1;
+    slots[p] = (index + 1) | 0;
+    slots[p + 1] = hash;
     if (this.count * 2 > mask + 1) this.slots = rehash(slots);
     return index;
   }
@@ -421,16 +503,17 @@ class IdentifierTable {
 
 /** `IdentifierTable` slots in a table twice the size. */
 function rehash(old: Int32Array): Int32Array {
-  const slots = new Int32Array(old.length * 2);
-  const mask = slots.length / 2 - 1;
-  for (let i = 0; i < old.length; i += 2) {
-    const entry = old[i];
+  const slots = new Int32Array(old.length << 1);
+  const mask = ((slots.length >> 1) - 1) | 0;
+  for (let i = 0; i < old.length; i = (i + 2) | 0) {
+    const entry = old[i]! | 0;
     if (entry === 0) continue;
-    const hash = old[i + 1];
+    const hash = old[i + 1]! | 0;
     let slot = hash & mask;
-    while (slots[slot * 2] !== 0) slot = (slot + 1) & mask;
-    slots[slot * 2] = entry;
-    slots[slot * 2 + 1] = hash;
+    while ((slots[slot << 1]! | 0) !== 0) slot = (slot + 1) & mask;
+    const p = slot << 1;
+    slots[p] = entry;
+    slots[p + 1] = hash;
   }
   return slots;
 }
@@ -459,7 +542,9 @@ const enum TextKind {
 
 /** The UTF-16 code units of `text`, followed by zeros so the scanner can peek past the end. */
 function toCodeUnits(text: string): Uint16Array {
-  const chars = new Uint16Array(text.length + 4);
+  const len = text.length;
+  if (len === 0) return emptyCodeUnits;
+  const chars = new Uint16Array(len + 4);
   Buffer.from(chars.buffer).write(text, 'utf16le');
   return chars;
 }
@@ -566,6 +651,7 @@ export class Scanner {
   // The text's UTF-16 code units: indexing a typed array is much cheaper than
   // `charCodeAt` on large native strings.
   /** @internal */ chars: Uint16Array;
+  private charsBuf: Buffer | undefined;
   /** @internal */ end: number;
   private languageVariant: LanguageVariant;
   private scriptTarget: ScriptTarget;
@@ -613,6 +699,8 @@ export class Scanner {
   private lineFeedAt: number;
   private carriageReturnFrom: number;
   private carriageReturnAt: number;
+  private atSignFrom: number;
+  private atSignAt: number;
 
   /**
    * With `unitsOnDemand`, the code units of the text are copied only for the ranges passed to
@@ -622,9 +710,38 @@ export class Scanner {
     this.text = text;
     if (unitsOnDemand) {
       this.chars = new Uint16Array(text.length + 4);
+      this.charsBuf = undefined;
       this.loadedBlocks = new Uint8Array(((text.length + unitBlockSize - 1) / unitBlockSize) | 0);
     } else {
-      this.chars = toCodeUnits(text);
+      const len = text.length;
+      if (len === 0) {
+        this.chars = emptyCodeUnits;
+        this.charsBuf = undefined;
+      } else {
+        const needed = len + 4;
+        let chars: Uint16Array;
+        let buf: Buffer;
+        if (pooledChars !== undefined && pooledChars.length >= needed) {
+          chars = pooledChars;
+          buf = pooledCharsBuf!;
+          pooledChars = undefined;
+          pooledCharsBuf = undefined;
+        } else {
+          const cap =
+            pooledChars !== undefined && needed <= maxPooledCodeUnits ? Math.max(needed, pooledChars.length * 2) : needed;
+          pooledChars = undefined;
+          pooledCharsBuf = undefined;
+          chars = new Uint16Array(cap);
+          buf = Buffer.from(chars.buffer);
+        }
+        buf.write(text, 'utf16le');
+        chars[len] = 0;
+        chars[len + 1] = 0;
+        chars[len + 2] = 0;
+        chars[len + 3] = 0;
+        this.chars = chars;
+        this.charsBuf = buf;
+      }
       this.loadedBlocks = undefined;
     }
     this.end = text.length | 0;
@@ -654,12 +771,45 @@ export class Scanner {
     this.lineFeedAt = -1;
     this.carriageReturnFrom = -1;
     this.carriageReturnAt = -1;
+    this.atSignFrom = -1;
+    this.atSignAt = -1;
+  }
+
+  /** Releases pooled scratch buffers back to the thread-local pool once scanning finishes. */
+  release(): void {
+    const buf = this.charsBuf;
+    if (buf !== undefined) {
+      const chars = this.chars;
+      if (chars.length <= maxPooledCodeUnits && (pooledChars === undefined || chars.length > pooledChars.length)) {
+        pooledChars = chars;
+        pooledCharsBuf = buf;
+      }
+      this.charsBuf = undefined;
+    }
+    this.chars = emptyCodeUnits;
+    this.text = '';
+    this.end = 0;
+    this.identifiers.release();
+    this.onError = undefined;
   }
 
   /** Sets the text to scan and resets the token state. */
   setText(text: string): void {
     this.text = text;
-    this.chars = toCodeUnits(text);
+    const len = text.length;
+    if (len === 0) {
+      this.chars = emptyCodeUnits;
+      this.charsBuf = undefined;
+    } else if (this.charsBuf !== undefined && this.chars.length >= len + 4) {
+      this.charsBuf.write(text, 'utf16le');
+      this.chars[len] = 0;
+      this.chars[len + 1] = 0;
+      this.chars[len + 2] = 0;
+      this.chars[len + 3] = 0;
+    } else {
+      this.chars = toCodeUnits(text);
+      this.charsBuf = undefined;
+    }
     this.loadedBlocks = undefined;
     this.identifiers.clear();
     this.lastEntry = -1;
@@ -668,6 +818,8 @@ export class Scanner {
     this.lineFeedAt = -1;
     this.carriageReturnFrom = -1;
     this.carriageReturnAt = -1;
+    this.atSignFrom = -1;
+    this.atSignAt = -1;
     this.end = text.length | 0;
     this.pos = 0;
     this.fullStartPos = 0;
@@ -822,6 +974,29 @@ export class Scanner {
     const name = this.tokenName;
     if (name !== undefined && name.text === this.tokenValue) return name;
     return new IdentifierName(this.tokenValue);
+  }
+
+  /** Combined intern + record + name lookup for `Parser.createIdentifierWithDiagnostic`. */
+  takeIdentifierName(identifierTexts: string[]): IdentifierName {
+    const start = this.valueStart;
+    if (start >= 0) {
+      const end = this.valueEnd;
+      const hash =
+        start === this.hashStart && end === this.hashEnd ? this.valueHash : rangeHash(this.chars, start, end);
+      const entry = this.identifiers.intern(this.text, start, end, hash);
+      this.lastEntry = entry;
+      const name = this.identifiers.name(entry);
+      this.tokenName = name;
+      this.tokenValue = name.text;
+      this.valueStart = -1;
+      if (this.identifiers.markEntryRecorded(entry)) identifierTexts.push(name.text);
+      return name;
+    }
+    const text = this.tokenValue;
+    if (this.identifiers.markRecorded(this.lastEntry, text)) identifierTexts.push(text);
+    const name = this.tokenName;
+    if (name !== undefined && name.text === text) return name;
+    return new IdentifierName(text);
   }
 
   getCommentDirectives(): readonly CommentDirective[] {
@@ -986,10 +1161,28 @@ export class Scanner {
   scan(): SyntaxKind {
     // `chars` is zero-padded, so peeking a few units past the end is safe.
     const chars = this.chars;
-    this.fullStartPos = this.pos | 0;
-    this.tokenFlags = TokenFlags.None;
+    const kwSlots = keywordSlots;
+    const rawEnd = this.end | 0;
+    const charsLen = chars.length | 0;
+    const end = rawEnd < charsLen ? rawEnd : charsLen;
+    let pos = this.pos | 0;
+    this.fullStartPos = pos;
+    let flags = TokenFlags.None;
+    if (this.skipTrivia) {
+      for (; pos < end; pos++) {
+        const c = chars[pos] | 0;
+        if (c === CharacterCodes.space || c === CharacterCodes.tab) {
+        } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
+          flags |= TokenFlags.PrecedingLineBreak;
+        } else {
+          break;
+        }
+      }
+      this.pos = pos;
+    }
+    this.tokenFlags = flags;
     for (;;) {
-      const ch = this.pos < this.end ? chars[this.pos] | 0 : CharacterCodes.EOF;
+      const ch = this.pos < end ? chars[this.pos] | 0 : CharacterCodes.EOF;
       this.tokenStart = this.pos | 0;
       switch (ch) {
         case CharacterCodes.tab:
@@ -1326,6 +1519,37 @@ export class Scanner {
           return (this.token = SyntaxKind.PrivateIdentifier);
         default: {
           if (ch < 0) return (this.token = SyntaxKind.EndOfFile);
+          if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
+            const start = this.pos | 0;
+            let pos = (start + 1) | 0;
+            let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
+            for (; pos < end; pos++) {
+              const c = chars[pos] | 0;
+              const lo = (c | 32) - 97;
+              if ((lo < 0 || lo >= 26) && (c < 48 || c > 57) && c !== 95 && c !== 36) break;
+              hash = Math.imul(hash ^ c, 0x01000193);
+            }
+            const next = pos < end ? chars[pos] | 0 : CharacterCodes.EOF;
+            if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
+              this.pos = pos;
+              this.valueStart = start;
+              this.valueEnd = pos;
+              const finished = finishHash(hash);
+              this.valueHash = finished;
+              this.hashStart = start;
+              this.hashEnd = pos;
+              const length = (pos - start) | 0;
+              if (length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
+              const kind = kwSlots[Math.imul(finished, 1630) >>> 23] | 0;
+              if (kind === 0) return (this.token = SyntaxKind.Identifier);
+              if (kind < 0) return (this.token = getIdentifierToken(this.text.substring(start, pos)));
+              const word = tokenToText[kind]!;
+              return (this.token =
+                word.length === length && word.charCodeAt(0) === ch && this.text.startsWith(word, start)
+                  ? kind
+                  : SyntaxKind.Identifier);
+            }
+          }
           if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
           const codePoint = this.codePoint();
           if (codePoint === CharacterCodes.replacementCharacter) {
@@ -1424,6 +1648,16 @@ export class Scanner {
     return this.carriageReturnAt;
   }
 
+  /** Like `nextLineFeed`, for `@` in JSDoc comments: caches forward scan to avoid rescanning to EOF. */
+  private nextAtSign(pos: number): number {
+    if (pos >= this.atSignFrom && pos <= this.atSignAt) return this.atSignAt;
+    const text = this.text;
+    const at = text.indexOf('@', pos);
+    this.atSignFrom = pos;
+    this.atSignAt = at < 0 ? text.length : at;
+    return this.atSignAt;
+  }
+
   /** Scans `/* … *\/`; returns true if the comment is skipped as trivia. */
   private scanMultiLineComment(): boolean {
     const chars = this.chars;
@@ -1437,27 +1671,43 @@ export class Scanner {
     if (isJSDoc) flags |= TokenFlags.PrecedingJSDocComment;
     const kind = this.getTextKind();
     if (kind !== TextKind.Separators) {
-      // String searches for the closing `*/`, then for the line breaks and JSDoc tags in the comment,
-      // instead of a loop over code units; not in texts with line or paragraph separators.
-      const text = this.text;
-      const close = text.indexOf('*/', pos);
-      closed = close >= 0 && close + 2 <= end;
-      const bodyEnd = closed ? close : end;
-      if (pos < bodyEnd) {
-        const body = text.substring(pos, bodyEnd);
-        // A forward search first: most comments have no line break, and searching back is slower.
-        let lastBreak = body.indexOf('\n') >= 0 ? body.lastIndexOf('\n') : -1;
-        if (kind === TextKind.LFAndCR && body.indexOf('\r') >= 0)
-          lastBreak = Math.max(lastBreak, body.lastIndexOf('\r'));
-        if (lastBreak >= 0) {
-          lastLineStart = (pos + lastBreak + 1) | 0;
-          flags |= TokenFlags.PrecedingLineBreak;
-        }
-        if (isJSDoc)
-          for (let at = body.indexOf('@'); at >= 0; at = body.indexOf('@', at + 1))
-            flags = jsDocTagFlags(chars, pos + at + 1, end, flags);
+      // Jump straight to the closing `*/` with native memchr (`indexOf`), then check line breaks
+      // and (for JSDoc) `@` tags only within `[pos, stop)` using cached forward cursors.
+      const close = this.text.indexOf('*/', pos);
+      let stop: number;
+      if (close >= 0 && ((close + 2) | 0) <= end) {
+        stop = close | 0;
+        closed = true;
+      } else {
+        stop = end;
       }
-      pos = closed ? (close + 2) | 0 : end;
+      let firstBreak = this.nextLineFeed(pos);
+      if (kind === TextKind.LFAndCR) {
+        const cr = this.nextCarriageReturn(pos);
+        if (cr < firstBreak) firstBreak = cr;
+      }
+      if (firstBreak < stop) {
+        flags |= TokenFlags.PrecedingLineBreak;
+        let i = (stop - 1) | 0;
+        if (kind === TextKind.LFAndCR) {
+          while (i >= firstBreak) {
+            const c = chars[i] | 0;
+            if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) break;
+            i = (i - 1) | 0;
+          }
+        } else {
+          while (i >= firstBreak && (chars[i] | 0) !== CharacterCodes.lineFeed) i = (i - 1) | 0;
+        }
+        lastLineStart = (i + 1) | 0;
+      }
+      if (isJSDoc) {
+        let at = this.nextAtSign(pos);
+        while (at < stop) {
+          flags = jsDocTagFlags(chars, (at + 1) | 0, end, flags);
+          at = this.nextAtSign((at + 1) | 0);
+        }
+      }
+      pos = closed ? ((stop + 2) | 0) : end;
     } else {
       while (pos < end) {
         pos = skipCommentText(chars, pos, end) | 0;
@@ -1525,18 +1775,18 @@ export class Scanner {
     const text = this.text;
     const chars = this.chars;
     const start = this.pos;
-    this.pos = (this.pos + prefixLength) | 0;
-    const identifierStart = this.pos;
-    let ch = this.char();
+    const identifierStart = (start + prefixLength) | 0;
+    this.pos = identifierStart;
+    const end = this.end;
+    let ch = identifierStart < end ? chars[identifierStart] | 0 : CharacterCodes.EOF;
     if (variant === IdentifierVariant.JSX) {
-      if (isASCIILetter(ch) || ch === CharacterCodes._ || ch === CharacterCodes.$) {
+      if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
         // ASCII names, as the general loop below scans them.
-        let pos = (this.pos + 1) | 0;
-        const end = this.end;
+        let pos = identifierStart + 1;
         while (pos < end) {
           const c = chars[pos] | 0;
-          if (!isASCIIIdentifierPart(c) && c !== CharacterCodes.minus) break;
-          pos = (pos + 1) | 0;
+          if ((((c | 32) - 97) >>> 0) >= 26 && (((c - 48) >>> 0) >= 10) && c !== 95 && c !== 36 && c !== 45) break;
+          pos++;
         }
         const next = pos < end ? chars[pos] | 0 : CharacterCodes.EOF;
         if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
@@ -1545,19 +1795,18 @@ export class Scanner {
           return true;
         }
       }
-    } else if (isASCIILetter(ch) || ch === CharacterCodes._ || ch === CharacterCodes.$) {
+    } else if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
       // Fast path for ASCII identifiers, which also hashes the units for interning.
-      let pos = (this.pos + 1) | 0;
-      const end = this.end;
+      let pos = identifierStart + 1;
       // The FNV-1a offset basis, as in `rangeHash` (a literal: native builds load module constants).
       let hash = 0x811c9dc5 | 0;
-      for (let i = start; i < identifierStart; i = (i + 1) | 0) hash = Math.imul(hash ^ (chars[i] | 0), 0x01000193);
+      for (let i = start; i < identifierStart; i++) hash = Math.imul(hash ^ (chars[i] | 0), 0x01000193);
       hash = Math.imul(hash ^ ch, 0x01000193);
       while (pos < end) {
         const c = chars[pos] | 0;
-        if (!isASCIIIdentifierPart(c)) break;
+        if ((((c | 32) - 97) >>> 0) >= 26 && (((c - 48) >>> 0) >= 10) && c !== 95 && c !== 36) break;
         hash = Math.imul(hash ^ c, 0x01000193);
-        pos = (pos + 1) | 0;
+        pos++;
       }
       this.pos = pos;
       ch = pos < end ? chars[pos] | 0 : CharacterCodes.EOF;
@@ -1668,19 +1917,19 @@ export class Scanner {
     // Fast path: no escapes or line breaks before the closing quote.
     let pos = start;
     const end = this.end;
-    while (pos < end) {
+    for (; pos < end; pos++) {
       const ch = chars[pos] | 0;
-      if (ch === quote) {
-        this.setValueSlice(start, pos);
-        this.pos = (pos + 1) | 0;
-        return;
-      }
       if (
-        !jsxAttributeString &&
-        (ch === CharacterCodes.backslash || ch === CharacterCodes.lineFeed || ch === CharacterCodes.carriageReturn)
+        ch === quote ||
+        (!jsxAttributeString &&
+          (ch === CharacterCodes.backslash || ch === CharacterCodes.lineFeed || ch === CharacterCodes.carriageReturn))
       )
         break;
-      pos = (pos + 1) | 0;
+    }
+    if (pos < end && (chars[pos] | 0) === quote) {
+      this.setValueSlice(start, pos);
+      this.pos = (pos + 1) | 0;
+      return;
     }
     this.pos = pos;
     let result = '';
@@ -2552,25 +2801,22 @@ export class Scanner {
 
   /** Scans JSDoc comment text up to a line break, backtick, `{` or tag; falls back to `scanJSDocToken`. */
   scanJSDocCommentTextToken(inBackticks: boolean): SyntaxKind {
-    this.fullStartPos = this.pos | 0;
+    let pos = this.pos | 0;
+    const end = this.end | 0;
+    this.fullStartPos = pos;
     this.tokenFlags = TokenFlags.None;
-    if (this.pos >= this.end) return (this.token = SyntaxKind.EndOfFile);
-    this.tokenStart = this.pos | 0;
-    while (this.pos < this.end) {
+    if (pos >= end) return (this.token = SyntaxKind.EndOfFile);
+    this.tokenStart = pos;
+    const chars = this.chars;
+    const plain = asciiJSDocText;
+    while (pos < end) {
       // Fast path: an ASCII unit that ends no text run.
-      const unit = this.chars[this.pos] | 0;
-      if (
-        unit < 0x80 &&
-        unit !== CharacterCodes.lineFeed &&
-        unit !== CharacterCodes.carriageReturn &&
-        unit !== CharacterCodes.backtick &&
-        unit !== CharacterCodes.openBrace &&
-        unit !== CharacterCodes.at
-      ) {
-        this.pos = (this.pos + 1) | 0;
+      const unit = chars[pos] | 0;
+      if (unit < 128 && plain[unit] !== 0) {
+        pos = (pos + 1) | 0;
         continue;
       }
-      const ch = this.codePointAt(this.pos, this.end);
+      const ch = this.codePointAt(pos, end);
       if (isLineBreak(ch) || ch === CharacterCodes.backtick) break;
       const size = charSize(ch);
       if (!inBackticks) {
@@ -2578,15 +2824,16 @@ export class Scanner {
         // Outside backticks, `@` starts a tag after whitespace and before an identifier.
         if (
           ch === CharacterCodes.at &&
-          isWhiteSpaceSingleLine(this.codePointBefore(this.pos)) &&
-          isIdentifierStart(this.codePointAt((this.pos + size) | 0, this.end))
+          isWhiteSpaceSingleLine(this.codePointBefore(pos)) &&
+          isIdentifierStart(this.codePointAt((pos + size) | 0, end))
         )
           break;
       }
-      this.pos = (this.pos + size) | 0;
+      pos = (pos + size) | 0;
     }
-    if (this.pos === this.tokenStart) return this.scanJSDocToken();
-    this.setValueSlice(this.tokenStart, this.pos);
+    this.pos = pos;
+    if (pos === this.tokenStart) return this.scanJSDocToken();
+    this.setValueSlice(this.tokenStart, pos);
     return (this.token = SyntaxKind.JSDocCommentTextToken);
   }
 

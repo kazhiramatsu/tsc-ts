@@ -5,11 +5,13 @@
  */
 import { publish } from '@scriptc/threads';
 import { ExternalModuleIndicatorOptions, ParseOptions, ScriptKind, type SourceFile } from './ast.js';
+import { forgetNavigationFile } from './astnav.js';
 import { bindSourceFile } from './binder.js';
 import { forgetRangeScannerFile } from './binder-utilities.js';
 import { checkGrammarSourceFileInParseThread } from './checker-grammar.js';
 import { useThreadTextCaches } from './diagnostics.js';
 import { CompilerHost, FileLoader } from './file-loader.js';
+import { isFastMode } from './fast-mode.js';
 import { computeHash } from './incremental.js';
 import { type CompilerOptions, isIncremental } from './options.js';
 import type { FileSystem } from './file-system.js';
@@ -47,6 +49,11 @@ class PreparingHost extends CompilerHost {
   readMs = 0;
   parseMs = 0;
   bindMs = 0;
+  private lastT0 = 0;
+  private lastT1 = 0;
+  private lastT2 = 0;
+  private lastT3 = 0;
+  private lastTextLen = 0;
 
   getSourceFile(
     fileName: string,
@@ -55,6 +62,7 @@ class PreparingHost extends CompilerHost {
   ): SourceFile | undefined {
     // The file's text, tree and symbols are made in one scope of the host's, where it has one
     // (`ParallelParse.scope`): they all outlive the thread, and nothing of them is written later.
+    this.lastT3 = -1;
     const scope = parallelParse.scope;
     const file =
       scope === undefined
@@ -68,6 +76,16 @@ class PreparingHost extends CompilerHost {
             forgetLazyJSDocFile();
             return made;
           });
+    // `forgetNavigationFile()` resets the navigation scanner and allocates a fresh tokenCache Map,
+    // so it runs outside the arena scope to avoid freezing the newly created Map.
+    if (scope !== undefined) forgetNavigationFile();
+    // Log timeline events outside the arena scope so stderr stream state is never frozen.
+    if (timeline && this.lastT3 >= 0 && this.lastT3 - this.lastT0 >= 10) {
+      markAt(
+        this.lastT0,
+        `file read ${(this.lastT1 - this.lastT0).toFixed(1)} parse ${(this.lastT2 - this.lastT1).toFixed(1)} bind ${(this.lastT3 - this.lastT2).toFixed(1)} ${this.lastTextLen} ${fileName}`,
+      );
+    }
     if (file === undefined) return undefined;
     const version = this.computesVersions ? computeHash(file.text) : '';
     this.prepared.push(
@@ -104,6 +122,7 @@ class PreparingHost extends CompilerHost {
         scoped
           ? new ExternalModuleIndicatorOptions(externalModuleIndicatorOptions.jsx, externalModuleIndicatorOptions.force)
           : externalModuleIndicatorOptions,
+        this.lazyDtsMembers,
       ),
     );
     const t2 = timeline ? performance.now() : 0;
@@ -123,11 +142,11 @@ class PreparingHost extends CompilerHost {
       this.readMs += t1 - t0;
       this.parseMs += t2 - t1;
       this.bindMs += t3 - t2;
-      if (t3 - t0 >= 10)
-        markAt(
-          t0,
-          `file read ${(t1 - t0).toFixed(1)} parse ${(t2 - t1).toFixed(1)} bind ${(t3 - t2).toFixed(1)} ${text.length} ${fileName}`,
-        );
+      this.lastT0 = t0;
+      this.lastT1 = t1;
+      this.lastT2 = t2;
+      this.lastT3 = t3;
+      this.lastTextLen = text.length;
     }
     return file;
   }
@@ -138,6 +157,8 @@ export class ParseThread {
   private readonly loader: FileLoader;
   // The `package.json` lookups of earlier chunks, sent with them.
   private sentPackageJsons = 0;
+  // Minimum depth at which each added job key has already been sent to the main thread.
+  private readonly seenAddedDepth = new Map<string, number>();
 
   constructor(config: ParsedCommandLine, fs: FileSystem, currentDirectory: string, defaultLibraryPath: string) {
     this.host = new PreparingHost(fs, currentDirectory, defaultLibraryPath, config.options);
@@ -166,9 +187,19 @@ export class ParseThread {
         files[before]!.loaded = loaded;
     }
     this.host.prepared = [];
-    // The sizes of the files to load next, so the main thread hands out large ones first.
-    for (let k = 0; k < added.names.length; k++)
-      if (added.kinds[k] === LoadKind.File) added.sizes[k] = fileSize(added.names[k]!);
+    // Deduplicate added jobs already reported by this thread at <= depth, then stat only unique files.
+    const uniqueAdded = new LoadJobs();
+    const seen = this.seenAddedDepth;
+    for (let k = 0; k < added.names.length; k++) {
+      const kind = added.kinds[k]!;
+      const name = added.names[k]!;
+      const depth = added.depths[k]!;
+      const key = kind === LoadKind.Library ? 'lib:' + name : name;
+      const prev = seen.get(key);
+      if (prev !== undefined && prev <= depth) continue;
+      seen.set(key, depth);
+      uniqueAdded.push(kind, name, depth, kind === LoadKind.File ? fileSize(name) : 0);
+    }
     const end = performance.now();
     if (timeline) {
       const h = this.host;
@@ -190,7 +221,7 @@ export class ParseThread {
       packageJsons.directoryExists.push(info.directoryExists);
     }
     this.sentPackageJsons = infos.length;
-    const batch = publish(new PreparedBatch(files, added, end - start, packageJsons));
+    const batch = publish(new PreparedBatch(files, uniqueAdded, end - start, packageJsons));
     if (timeline) mark(`published ${(performance.now() - end).toFixed(1)}ms`);
     return batch;
   }

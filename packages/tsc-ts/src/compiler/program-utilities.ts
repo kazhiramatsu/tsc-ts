@@ -195,9 +195,15 @@ export class SourceFileMetadata {
 export const libFileMetadata = new SourceFileMetadata('', '', ModuleKind.CommonJS);
 
 export function getImpliedNodeFormatForFile(path: string, packageJsonType: string): ModuleKind {
-  if (fileExtensionIsOneOf(path, ['.d.mts', '.mts', '.mjs'])) return ModuleKind.ESNext;
-  if (fileExtensionIsOneOf(path, ['.d.cts', '.cts', '.cjs'])) return ModuleKind.CommonJS;
-  if (fileExtensionIsOneOf(path, ['.d.ts', '.ts', '.tsx', '.js', '.jsx'])) {
+  if (path.endsWith('.d.mts') || path.endsWith('.mts') || path.endsWith('.mjs')) return ModuleKind.ESNext;
+  if (path.endsWith('.d.cts') || path.endsWith('.cts') || path.endsWith('.cjs')) return ModuleKind.CommonJS;
+  if (
+    path.endsWith('.d.ts') ||
+    path.endsWith('.ts') ||
+    path.endsWith('.tsx') ||
+    path.endsWith('.js') ||
+    path.endsWith('.jsx')
+  ) {
     return packageJsonType === 'module' ? ModuleKind.ESNext : ModuleKind.CommonJS;
   }
   return ModuleKind.None;
@@ -212,13 +218,13 @@ export function getImpliedNodeFormatForEmit(
   if (ModuleKind.Node16 <= emitModuleKind && emitModuleKind <= ModuleKind.NodeNext) return metadata.impliedNodeFormat;
   if (
     metadata.impliedNodeFormat === ModuleKind.CommonJS &&
-    (metadata.packageJsonType === 'commonjs' || fileExtensionIsOneOf(fileName, ['.cjs', '.cts']))
+    (metadata.packageJsonType === 'commonjs' || fileName.endsWith('.cjs') || fileName.endsWith('.cts'))
   ) {
     return ModuleKind.CommonJS;
   }
   if (
     metadata.impliedNodeFormat === ModuleKind.ESNext &&
-    (metadata.packageJsonType === 'module' || fileExtensionIsOneOf(fileName, ['.mjs', '.mts']))
+    (metadata.packageJsonType === 'module' || fileName.endsWith('.mjs') || fileName.endsWith('.mts'))
   ) {
     return ModuleKind.ESNext;
   }

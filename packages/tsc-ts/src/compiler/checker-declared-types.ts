@@ -156,7 +156,8 @@ export function getDeclaredTypeOfClassOrInterface(c: Checker, symbol: Symbol): I
 }
 
 function isThislessInterface(c: Checker, symbol: Symbol): boolean {
-  for (const declaration of getDeclarations(symbol)) {
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const declaration = declarationAt(symbol, i);
     if (declaration.kind !== SyntaxKind.InterfaceDeclaration) continue;
     if ((declaration.flags & NodeFlags.ContainsThis) !== 0) return false;
     for (const node of getExtendsHeritageClauseElements(declaration)) {
@@ -206,8 +207,10 @@ export function getExtendsHeritageClauseElement(node: Node): Node | undefined {
 }
 
 export function getClassLikeDeclarationOfSymbol(symbol: Symbol): Node | undefined {
-  for (const d of getDeclarations(symbol))
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (d.kind === SyntaxKind.ClassDeclaration || d.kind === SyntaxKind.ClassExpression) return d;
+  }
   return undefined;
 }
 
@@ -215,7 +218,8 @@ function getOuterTypeParametersOfClassOrInterface(c: Checker, symbol: Symbol): T
   let declaration = symbol.valueDeclaration;
   if ((symbol.flags & (SymbolFlags.Class | SymbolFlags.Function)) === 0) {
     declaration = undefined;
-    for (const d of getDeclarations(symbol)) {
+    for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+      const d = declarationAt(symbol, i);
       if (d.kind === SyntaxKind.InterfaceDeclaration) {
         declaration = d;
         break;
@@ -312,11 +316,28 @@ export function getInferTypeParameters(c: Checker, node: Node): Type[] {
 }
 
 export function getLocalTypeParametersOfClassOrInterfaceOrTypeAlias(c: Checker, symbol: Symbol): Type[] {
-  return appendLocalTypeParameters(c, [], symbol);
+  let result: Type[] | undefined;
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const node = declarationAt(symbol, i);
+    if (
+      node.kind === SyntaxKind.InterfaceDeclaration ||
+      node.kind === SyntaxKind.ClassDeclaration ||
+      node.kind === SyntaxKind.ClassExpression ||
+      isTypeAlias(node)
+    ) {
+      const tpNodes = getTypeParameterNodes(node);
+      if (tpNodes !== undefined && tpNodes.length !== 0) {
+        if (result === undefined) result = [];
+        appendTypeParameters(c, result, tpNodes);
+      }
+    }
+  }
+  return result ?? emptyTypes;
 }
 
 function appendLocalTypeParameters(c: Checker, types: Type[], symbol: Symbol): Type[] {
-  for (const node of getDeclarations(symbol)) {
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const node = declarationAt(symbol, i);
     if (
       node.kind === SyntaxKind.InterfaceDeclaration ||
       node.kind === SyntaxKind.ClassDeclaration ||
@@ -350,11 +371,13 @@ export function getDeclaredTypeOfTypeAlias(c: Checker, symbol: Symbol): Type {
   if (links.declaredType !== undefined) return links.declaredType;
   if (!pushTypeResolution(c, symbol, TypeSystemPropertyName.DeclaredType)) return c.errorType;
   let declaration: Node | undefined;
-  for (const d of getDeclarations(symbol))
+  for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (d.kind === SyntaxKind.TypeAliasDeclaration || d.kind === SyntaxKind.JSTypeAliasDeclaration) {
       declaration = d;
       break;
     }
+  }
   const typeNode = declaration !== undefined ? getType(declaration) : undefined;
   let type = typeNode !== undefined ? getTypeFromTypeNode(c, typeNode) : c.errorType;
   if (popTypeResolution(c)) {
@@ -381,7 +404,8 @@ export function getDeclaredTypeOfEnum(c: Checker, symbol: Symbol): Type {
   const links = c.symbolLinks(symbol);
   if (links.declaredType !== undefined) return links.declaredType;
   const memberTypes: Type[] = [];
-  for (const declaration of getDeclarations(symbol)) {
+  for (let di = 0, dn = declarationCount(symbol); di < dn; di++) {
+    const declaration = declarationAt(symbol, di);
     if (declaration.kind !== SyntaxKind.EnumDeclaration) continue;
     for (
       let childIndex = 0, childList = (declaration as EnumDeclaration).members;
@@ -577,12 +601,22 @@ export function getBaseTypes(c: Checker, t: Type): Type[] {
       if ((t.symbol!.flags & SymbolFlags.Class) !== 0) resolveBaseTypesOfClass(c, t as InterfaceType);
       if ((t.symbol!.flags & SymbolFlags.Interface) !== 0) resolveBaseTypesOfInterface(c, t as InterfaceType);
     }
-    if (!popTypeResolution(c))
-      for (const declaration of getDeclarations(t.symbol!))
+    if (!popTypeResolution(c)) {
+      const sym = t.symbol!;
+      for (let i = 0, n = declarationCount(sym); i < n; i++) {
+        const declaration = declarationAt(sym, i);
         if (declaration.kind === SyntaxKind.ClassDeclaration || declaration.kind === SyntaxKind.InterfaceDeclaration)
           reportCircularBaseType(c, declaration, t);
+      }
+    }
     // Circular defaults may leave members partially resolved; reset them.
     membersHolder(c, t).objectFlags &= ~ObjectFlags.MembersResolved;
+    c.augmentMemberNames = undefined;
+    c.augmentFirstMask = -1;
+    c.augmentLastMask = -1;
+    c.globalObjectMemberNames = undefined;
+    c.objectFirstMask = -1;
+    c.objectLastMask = -1;
     data.baseTypesResolved = true;
   }
   return data.resolvedBaseTypes;
@@ -676,7 +710,9 @@ function isInJS(node: Node): boolean {
 }
 
 function resolveBaseTypesOfInterface(c: Checker, t: InterfaceType): void {
-  for (const declaration of getDeclarations(t.symbol!)) {
+  const sym = t.symbol!;
+  for (let i = 0, n = declarationCount(sym); i < n; i++) {
+    const declaration = declarationAt(sym, i);
     if (declaration.kind !== SyntaxKind.InterfaceDeclaration) continue;
     for (const node of getExtendsHeritageClauseElements(declaration)) {
       const baseType = getReducedType(c, getTypeFromTypeNode(c, node));
@@ -828,12 +864,15 @@ export function hasNonCircularBaseConstraint(c: Checker, t: Type): boolean {
 }
 
 export function getConstraintDeclaration(t: Type): Node | undefined {
-  if (t.symbol !== undefined)
-    for (const d of getDeclarations(t.symbol))
+  const sym = t.symbol;
+  if (sym !== undefined)
+    for (let i = 0, n = declarationCount(sym); i < n; i++) {
+      const d = declarationAt(sym, i);
       if (d.kind === SyntaxKind.TypeParameter) {
         const constraint = (d as TypeParameterDeclaration).constraint;
         if (constraint !== undefined) return constraint;
       }
+    }
   return undefined;
 }
 
@@ -880,8 +919,10 @@ export function getResolvedTypeParameterDefault(c: Checker, t: TypeParameter): T
       // Block recursion while resolving.
       side.resolvedDefaultType = c.resolvingDefaultType;
       let defaultType: Type = c.noConstraintType;
-      if (t.symbol !== undefined)
-        for (const d of getDeclarations(t.symbol))
+      const sym = t.symbol;
+      if (sym !== undefined)
+        for (let i = 0, n = declarationCount(sym); i < n; i++) {
+          const d = declarationAt(sym, i);
           if (d.kind === SyntaxKind.TypeParameter) {
             const node = (d as TypeParameterDeclaration).defaultType;
             if (node !== undefined) {
@@ -889,6 +930,7 @@ export function getResolvedTypeParameterDefault(c: Checker, t: TypeParameter): T
               break;
             }
           }
+        }
       if (side.resolvedDefaultType === c.resolvingDefaultType) side.resolvedDefaultType = defaultType;
     }
   } else if (side.resolvedDefaultType === c.resolvingDefaultType) side.resolvedDefaultType = c.circularConstraintType;

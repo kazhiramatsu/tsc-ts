@@ -22,6 +22,7 @@ import {
 import {
   createTypeFromGenericGlobalType,
   createTypeReference,
+  createTypeReference1,
   filterType,
   getIntersectionType,
   getTypeArguments,
@@ -44,7 +45,7 @@ import {
   isArrayLikeType,
 } from './checker-members.js';
 import { getTypeOfSymbol } from './checker-symbol-types.js';
-import { getCachedGlobalType, getGlobalTypeAliasSymbol, getGlobalValueSymbol } from './checker-symbols.js';
+import { getCachedGlobalType, getGlobalTypeAliasSymbol, getGlobalValueSymbol, getMembersOfSymbol } from './checker-symbols.js';
 import {
   getMinArgumentCount,
   getReturnTypeOfSignature,
@@ -700,11 +701,11 @@ function getIterationTypesOfMethod(
     const globalIteratorType = getGlobalIteratorType(c, isAsync);
     const isGeneratorMethod =
       globalGeneratorType.symbol !== undefined &&
-      globalGeneratorType.symbol.members?.get(methodName) === methodType!.symbol;
+      getMembersOfSymbol(c, globalGeneratorType.symbol).get(methodName) === methodType!.symbol;
     const isIteratorMethod =
       !isGeneratorMethod &&
       globalIteratorType.symbol !== undefined &&
-      globalIteratorType.symbol.members?.get(methodName) === methodType!.symbol;
+      getMembersOfSymbol(c, globalIteratorType.symbol).get(methodName) === methodType!.symbol;
     if (isGeneratorMethod || isIteratorMethod) {
       const typeParameters = (
         (isGeneratorMethod ? globalGeneratorType : globalIteratorType) as InterfaceType
@@ -1160,14 +1161,14 @@ export function createPromiseType(c: Checker, promisedType: Type): Type {
   if (globalPromiseType === c.emptyGenericType) return c.unknownType;
   // A promise of a promise is a promise of its awaited type; `Awaited<T>` unwraps to `T` for inference.
   promisedType = getAwaitedTypeNoAlias(c, unwrapAwaitedType(c, promisedType)) ?? c.unknownType;
-  return createTypeReference(c, globalPromiseType, [promisedType]);
+  return createTypeReference1(c, globalPromiseType, promisedType);
 }
 
 export function createPromiseLikeType(c: Checker, promisedType: Type): Type {
   const globalPromiseLikeType = getGlobalPromiseLikeType(c);
   if (globalPromiseLikeType === c.emptyGenericType) return c.unknownType;
   promisedType = getAwaitedTypeNoAlias(c, unwrapAwaitedType(c, promisedType)) ?? c.unknownType;
-  return createTypeReference(c, globalPromiseLikeType, [promisedType]);
+  return createTypeReference1(c, globalPromiseLikeType, promisedType);
 }
 
 /** `Promise<T>` for an async function's body, reporting a missing global `Promise`. */

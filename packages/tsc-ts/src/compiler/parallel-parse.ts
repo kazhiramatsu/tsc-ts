@@ -124,6 +124,7 @@ export class PackageJsonLookups {
  */
 export type LoadMessage = {
   readonly stop: boolean;
+  readonly recycle?: boolean;
   readonly kinds: number[];
   readonly names: string[];
   readonly depths: number[];
@@ -162,6 +163,8 @@ export class ParallelParse {
    * collector's as always (TSC_TS_ARENA=0 for that under any host).
    */
   scope: (<T>(work: () => T) => T) | undefined = undefined;
+  /** Hands finished parse workers to the checker pool for OS-thread reuse instead of exiting them. */
+  recycle: ((workers: Worker[]) => void) | undefined = undefined;
 }
 
 export const parallelParse = new ParallelParse();
@@ -317,12 +320,31 @@ export class ParseQueue {
     this.lastLargeBytes = 0;
     const libraries = this.libraries;
     if (this.libraryHead < libraries.names.length) {
-      const k = this.libraryHead++;
+      const first = this.libraryHead;
+      const firstName = libraries.names[first]!;
+      if (largeLibraries.has(firstName) || firstName === 'lib.es5.d.ts') {
+        this.libraryHead = first + 1;
+        return {
+          stop: false,
+          kinds: [libraries.kinds[first]!],
+          names: [firstName],
+          depths: [libraries.depths[first]!],
+        };
+      }
+      const libLeft = libraries.names.length - first;
+      const most = Math.min(8, Math.max(4, Math.ceil(libLeft / threads)));
+      let end = first + 1;
+      while (end < libraries.names.length && end - first < most) {
+        const nextName = libraries.names[end]!;
+        if (largeLibraries.has(nextName) || nextName === 'lib.es5.d.ts') break;
+        end++;
+      }
+      this.libraryHead = end;
       return {
         stop: false,
-        kinds: [libraries.kinds[k]!],
-        names: [libraries.names[k]!],
-        depths: [libraries.depths[k]!],
+        kinds: libraries.kinds.slice(first, end),
+        names: libraries.names.slice(first, end),
+        depths: libraries.depths.slice(first, end),
       };
     }
     const large = this.large;
@@ -339,7 +361,11 @@ export class ParseQueue {
     const queue = this.others;
     const left = queue.names.length - this.head;
     if (left <= 0) return undefined;
-    const most = full ? maxChunk : Math.min(maxChunk, Math.max(1, Math.floor(left / threads)));
+    const most = full
+      ? maxChunk
+      : left >= 4
+        ? Math.min(maxChunk, Math.max(2, Math.ceil(left / threads)))
+        : 1;
     const start = this.head;
     let end = start;
     let bytes = 0;
@@ -425,6 +451,16 @@ export class ParseSession {
    * a thread returns, once its files are available and the next chunk is out.
    */
   onIdle: ((batch: PreparedBatch) => void) | undefined = undefined;
+  /** Called when parse enters its final tail (`queue.left() === 0 && busy <= 5`) while main is idle. Return false to retry on the next batch. */
+  onTail: (() => boolean | void) | undefined = undefined;
+  private tailNotified = false;
+
+  /** Number of live parse workers that will be recycled into checker workers on `finish()`. */
+  aliveCount(): number {
+    let n = 0;
+    for (let i = 0; i < this.alive.length; i++) if (this.alive[i]!) n++;
+    return n;
+  }
 
   /**
    * Starts `count` parse threads for a program with `options`, with or without root files
@@ -548,7 +584,8 @@ export class ParseSession {
   hint(fileName: string): void {
     const size = this.queue.push(LoadKind.Root, getNormalizedAbsolutePath(fileName, this.currentDirectory), 0);
     this.rootBytes += size;
-    if (!this.startedThreads && (size >= largeFile || this.rootBytes >= spawnOnBytes)) this.spawnThreads();
+    if (!this.startedThreads && (size >= 65536 || this.rootBytes >= 16 * 1024 || this.queue.queued() >= 6))
+      this.spawnThreads();
     this.dispatch();
   }
 
@@ -596,6 +633,16 @@ export class ParseSession {
     }
     this.dispatch();
     if (!this.finished && this.onIdle !== undefined) this.onIdle(batch);
+    if (
+      !this.finished &&
+      !this.matching &&
+      !this.tailNotified &&
+      this.onTail !== undefined &&
+      this.queue.left() === 0 &&
+      this.busy <= 5
+    ) {
+      if (this.onTail() !== false) this.tailNotified = true;
+    }
   }
 
   // oxfmt-ignore
@@ -626,6 +673,11 @@ export class ParseSession {
       // them returns a chunk before the config is read.
       this.queueOnThreads(maxQueuedWhileMatching, true);
       return;
+    }
+    // Keep one extra full chunk pipelined on busy threads while plenty of work remains, hiding
+    // main-thread wakeup and dispatch round-trip latency between chunks.
+    if (queue.left() >= this.count * 4) {
+      this.queueOnThreads(2, true);
     }
     // Every thread is idle (or failed) and nothing is left to hand out: what is not prepared now is
     // parsed by the program's FileLoader.
@@ -703,8 +755,24 @@ export class ParseSession {
   private finish(): void { // scriptc-allow SC6107 a record from worker data is read as a class property
 
     this.finished = true;
-    const stop: LoadMessage = { stop: true, kinds: [], names: [], depths: [] };
-    for (let i = 0; i < this.workers.length; i++) if (this.alive[i]!) this.workers[i]!.postMessage(stop);
+    const recycle = parallelParse.recycle;
+    if (recycle !== undefined) {
+      const standby: LoadMessage = { stop: false, recycle: true, kinds: [], names: [], depths: [] };
+      const kept: Worker[] = [];
+      for (let i = 0; i < this.workers.length; i++) {
+        if (!this.alive[i]!) continue;
+        const w = this.workers[i]!;
+        w.removeAllListeners('message');
+        w.removeAllListeners('error');
+        w.removeAllListeners('exit');
+        w.postMessage(standby);
+        kept.push(w);
+      }
+      if (kept.length > 0) recycle(kept);
+    } else {
+      const stop: LoadMessage = { stop: true, kinds: [], names: [], depths: [] };
+      for (let i = 0; i < this.workers.length; i++) if (this.alive[i]!) this.workers[i]!.postMessage(stop);
+    }
     // Each thread's listeners hold this session. Without its references to the threads, the session
     // and the loader its `onIdle` holds are freed when the threads exit, instead of staying as a
     // cycle until a full cycle collection on the main thread finds it.

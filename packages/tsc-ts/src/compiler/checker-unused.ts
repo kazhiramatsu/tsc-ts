@@ -60,7 +60,7 @@ import type { Type } from './checker-types.js';
 import { getLiteralTypeFromPropertyName } from './checker-type-operators.js';
 import { getPropertyOfType } from './checker-members.js';
 import { getPropertyNameFromType, isTypeUsableAsPropertyName } from './checker-utilities.js';
-import { CheckFlags, getDeclarations, getSymbolId, type Symbol, SymbolFlags } from './symbol.js';
+import { CheckFlags, getDeclarations, getSymbolId, InstantiatedSymbol, type Symbol, SymbolFlags } from './symbol.js';
 
 // ---- References
 
@@ -185,14 +185,18 @@ export function markPropertyAsReferenced(
       containingMethod = containingMethod.parent;
     if (containingMethod !== undefined && getSymbol(containingMethod) === prop) return;
   }
-  const target = (prop.checkFlags & CheckFlags.Instantiated) !== 0 ? c.symbolTargets.get(getSymbolId(prop))! : prop;
+  const target =
+    prop instanceof InstantiatedSymbol
+      ? prop.instTarget
+      : (prop.checkFlags & CheckFlags.Instantiated) !== 0
+        ? c.symbolTargets.get(getSymbolId(prop))!
+        : prop;
   const id = getSymbolId(target);
   const prev = c.symbolReferenceKinds.get(id);
-  if (prev !== SymbolFlags.All) {
-    c.symbolReferenceKinds.set(id, prev | SymbolFlags.All);
-    const sharedRef = c.sharedRefKinds;
-    if (sharedRef !== undefined && id < sharedRef.length) Atomics.or(sharedRef, id, SymbolFlags.All);
-  }
+  if (prev !== SymbolFlags.All) c.symbolReferenceKinds.set(id, prev | SymbolFlags.All);
+  const sharedRef = c.recordSharedRefKinds ?? c.sharedRefKinds;
+  if (sharedRef !== undefined && id < sharedRef.length && sharedRef[id]! !== SymbolFlags.All)
+    Atomics.or(sharedRef, id, SymbolFlags.All);
 }
 
 /** Marks the property a destructuring name selects from `objectType` as referenced. */

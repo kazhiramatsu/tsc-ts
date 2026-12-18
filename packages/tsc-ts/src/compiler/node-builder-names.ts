@@ -93,6 +93,7 @@ import {
   escapeInternalSymbolName,
   getDeclarations,
   getSymbolId,
+  InstantiatedSymbol,
   InternalSymbolName,
   type Symbol,
   SymbolFlags,
@@ -664,7 +665,8 @@ function lookupInstantiatedTypeArgumentNodes(b: NodeBuilder, chain: Symbol[], in
   if ((nextSymbol.checkFlags & CheckFlags.Instantiated) === 0) return undefined;
   const target = (symbol.flags & SymbolFlags.Alias) !== 0 ? resolveAlias(b.c, symbol) : symbol;
   let params = b.getTypeParametersOfClassOrInterface(target);
-  const mapper = b.c.symbolMappers.get(getSymbolId(nextSymbol));
+  const mapper =
+    nextSymbol instanceof InstantiatedSymbol ? nextSymbol.instMapper : b.c.symbolMappers.get(getSymbolId(nextSymbol));
   if (mapper !== undefined) {
     const mapped: Type[] = [];
     for (const p of params) mapped.push(mapper.map(p));

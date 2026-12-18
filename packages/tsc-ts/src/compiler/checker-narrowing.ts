@@ -41,6 +41,7 @@ import {
   cachedTypeKey,
   cachedTypePairKey,
   type LiteralType,
+  type MappedType,
   type Type,
   TypeFlags,
   type UnionType,
@@ -55,7 +56,7 @@ import {
   TypePredicate,
   TypePredicateKind,
 } from './checker-types.js';
-import { getSymbolId, CheckFlags, InternalSymbolName, SymbolFlags, type Symbol } from './symbol.js';
+import { getSymbolId, CheckFlags, InstantiatedSymbol, InternalSymbolName, SymbolFlags, type Symbol } from './symbol.js';
 import { getNodeId } from './ast.js';
 import {
   TypeFacts,
@@ -78,6 +79,7 @@ import {
   getWidenedLiteralType,
   isEmptyAnonymousObjectType,
   isFreshLiteralType,
+  isGenericTupleType,
   isLiteralType,
   isPatternLiteralType,
   isUnitType,
@@ -125,7 +127,12 @@ import { instantiateType, isNodeDescendantOf } from './instantiation.js';
 import { IterationUse, checkIteratedTypeOrElementType } from './checker-iteration.js';
 import { checkSuperExpression } from './checker-super.js';
 import { getSymbolNameForPrivateIdentifier } from './binder.js';
-import { isNoInferType, isTypeAssignableToKindEx } from './checker-type-operators.js';
+import {
+  getTemplateTypeFromMappedType,
+  isNoInferType,
+  isTypeAssignableToKindEx,
+  mappedTypeTarget,
+} from './checker-type-operators.js';
 import { getRegularTypeOfObjectLiteral } from './checker-literals.js';
 import { checkRightHandSideOfForOf } from './checker-statements.js';
 import {
@@ -667,6 +674,16 @@ export function getFlowTypeOfReferenceAt(
 ): Type {
   if (c.flowAnalysisDisabled && isInFlowAnalysisStop(c, reference)) return c.errorType;
   if (flowNode === undefined) return declaredType;
+  if (
+    flowNode.flags === FlowFlags.Start &&
+    (flowNode.node === undefined || flowNode.node === flowContainer) &&
+    (initialType.objectFlags & ObjectFlags.EvolvingArray) === 0 &&
+    initialType !== c.unreachableNeverType &&
+    (reference.parent === undefined || reference.parent.kind !== SyntaxKind.NonNullExpression)
+  ) {
+    c.flowInvocationCount++;
+    return initialType;
+  }
   let f: FlowState;
   const stateDepth = c.flowStateDepth;
   if (stateDepth < c.flowStates.length) {
@@ -750,6 +767,17 @@ function complete(f: FlowState, t: Type): Type {
 }
 
 export function getTypeAtFlowNode(c: Checker, f: FlowState, start: FlowNode): Type {
+  if (
+    start.flags === FlowFlags.Start &&
+    (start.node === undefined || start.node === f.flowContainer) &&
+    f.depth < 2000
+  ) {
+    f.steps++;
+    const nextDepth = f.depth + 1;
+    if (nextDepth > f.maxDepth) f.maxDepth = nextDepth;
+    f.incomplete = false;
+    return f.initialType;
+  }
   if (f.depth === 2000) {
     c.flowAnalysisDisabled = true;
     c.flowAnalysisDisabledBody = getContainingFlowBody(f.reference);
@@ -2526,6 +2554,76 @@ export function getConstituentTypeForKeyType(c: Checker, t: UnionType, keyType: 
   return result !== c.unknownType ? result : undefined;
 }
 
+import { isFastMode } from './fast-mode.js';
+
+/**
+ * Reports whether `prop` has a unit type without resolving pure methods (function types) or
+ * instantiating instantiated/mapped properties whose uninstantiated type already rules out a unit type.
+ */
+function isPropertyOfUnitType(c: Checker, prop: Symbol): boolean {
+  if (!c.fastMode) return isUnitType(getTypeOfSymbol(c, prop));
+  if (
+    (prop.flags & (SymbolFlags.Method | SymbolFlags.Accessor | SymbolFlags.Variable | SymbolFlags.Property)) ===
+    SymbolFlags.Method
+  )
+    return false;
+  if (prop instanceof InstantiatedSymbol) {
+    if (prop.instType === undefined) {
+      const uninstantiated = getTypeOfSymbol(c, prop.instTarget);
+      const parts = (uninstantiated.flags & TypeFlags.Union) !== 0 ? typesOf(uninstantiated) : undefined;
+      if (parts !== undefined) {
+        for (const part of parts)
+          if (
+            (part.flags & TypeFlags.Object) !== 0 &&
+            (part.objectFlags & ObjectFlags.Mapped) === 0 &&
+            !isGenericTupleType(part)
+          )
+            return false;
+      } else if (
+        (uninstantiated.flags & TypeFlags.Object) !== 0 &&
+        (uninstantiated.objectFlags & ObjectFlags.Mapped) === 0 &&
+        !isGenericTupleType(uninstantiated)
+      ) {
+        return false;
+      }
+    }
+    return isUnitType(getTypeOfSymbol(c, prop));
+  }
+  const checkFlags = prop.checkFlags;
+  if ((checkFlags & (CheckFlags.Instantiated | CheckFlags.Mapped)) !== 0) {
+    const id = getSymbolId(prop);
+    if (c.symbolTypes.get(id) === undefined) {
+      let uninstantiated: Type | undefined;
+      if ((checkFlags & CheckFlags.Instantiated) !== 0) {
+        const target = c.symbolTargets.get(id);
+        if (target !== undefined) uninstantiated = getTypeOfSymbol(c, target);
+      } else {
+        const mapped = c.symbolContainingTypes.get(id) as MappedType | undefined;
+        if (mapped !== undefined) uninstantiated = getTemplateTypeFromMappedType(c, mappedTypeTarget(mapped));
+      }
+      if (uninstantiated !== undefined) {
+        const parts = (uninstantiated.flags & TypeFlags.Union) !== 0 ? typesOf(uninstantiated) : undefined;
+        if (parts !== undefined) {
+          for (const part of parts)
+            if (
+              (part.flags & TypeFlags.Object) !== 0 &&
+              (part.objectFlags & ObjectFlags.Mapped) === 0 &&
+              !isGenericTupleType(part)
+            )
+              return false;
+        } else if (
+          (uninstantiated.flags & TypeFlags.Object) !== 0 &&
+          (uninstantiated.objectFlags & ObjectFlags.Mapped) === 0 &&
+          !isGenericTupleType(uninstantiated)
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+  return isUnitType(getTypeOfSymbol(c, prop));
+}
+
 /** Computes the key property of `t` and its constituents by key into `side`, the holder of its state. */
 function computeKeyPropertyNameAndMap(c: Checker, t: UnionType, side: UnionType): void {
   side.keyPropertyName = InternalSymbolName.Missing;
@@ -2538,7 +2636,7 @@ function computeKeyPropertyNameAndMap(c: Checker, t: UnionType, side: UnionType)
     if (keyPropertyName !== '') break;
     if ((u.flags & (TypeFlags.Object | TypeFlags.InstantiableNonPrimitive)) === 0) continue;
     for (const p of getPropertiesOfType(c, u)) {
-      if (isUnitType(getTypeOfSymbol(c, p))) {
+      if (isPropertyOfUnitType(c, p)) {
         keyPropertyName = p.name;
         break;
       }

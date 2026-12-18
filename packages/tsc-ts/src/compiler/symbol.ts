@@ -1,6 +1,7 @@
 // Symbols: what the binder declares for each named entity, and the tables that hold them.
 import type { ProgramLifetime } from '@scriptc/types';
 import type { Node } from './ast.js';
+import type { Type, TypeMapper } from './checker-types.js';
 import type { __String, Symbol as PublicSymbol } from '../library/types.js';
 
 export const enum SymbolFlags {
@@ -158,6 +159,8 @@ export class SymbolRareFields implements ProgramLifetime {
   declarations: Node[] | undefined = undefined;
   /** The value declaration where it is not the first declaration (`Symbol.valueDeclaration`). */
   valueDeclaration: Node | undefined = undefined;
+  /** Instantiated write type of an `InstantiatedSymbol` with distinct getter/setter types. */
+  instWriteType: Type | undefined = undefined;
 }
 
 /**
@@ -180,7 +183,7 @@ export class Symbol implements ProgramLifetime {
    */
   declaration: Node | undefined;
   parent: Symbol | undefined;
-  private rareFields: SymbolRareFields | undefined;
+  protected rareFields: SymbolRareFields | undefined;
   /** Assigned on first use by `getSymbolId`, or at creation while threads share the program; 0 until then. */
   id: number;
 
@@ -233,7 +236,7 @@ export class Symbol implements ProgramLifetime {
     if (node !== undefined || group !== undefined) this.rareFieldsOrNew().valueDeclaration = node;
   }
 
-  private rareFieldsOrNew(): SymbolRareFields {
+  protected rareFieldsOrNew(): SymbolRareFields {
     let group = this.rareFields;
     if (group === undefined) {
       group = new SymbolRareFields();
@@ -331,6 +334,33 @@ export class Symbol implements ProgramLifetime {
   combinedLocalAndExportSymbolFlags(): SymbolFlags {
     const exportSymbol = this.exportSymbol;
     return exportSymbol === undefined ? this.flags : this.flags | exportSymbol.flags;
+  }
+}
+
+/**
+ * A transient instantiated symbol created by the checker (`newInstantiatedSymbol`).
+ * Stores its target, mapper, resolved read type, and resolved setter write type inline
+ * instead of in three separate `LinkTable` side tables, cutting both memory and lookups.
+ */
+export class InstantiatedSymbol extends Symbol {
+  readonly instTarget: Symbol;
+  readonly instMapper: TypeMapper;
+  instType: Type | undefined;
+
+  constructor(flags: SymbolFlags, name: string, target: Symbol, mapper: TypeMapper) {
+    super(flags, name);
+    this.instTarget = target;
+    this.instMapper = mapper;
+    this.instType = undefined;
+  }
+
+  get instWriteType(): Type | undefined {
+    const group = this.rareFields;
+    return group === undefined ? undefined : group.instWriteType;
+  }
+
+  set instWriteType(type: Type | undefined) {
+    if (type !== undefined || this.rareFields !== undefined) this.rareFieldsOrNew().instWriteType = type;
   }
 }
 

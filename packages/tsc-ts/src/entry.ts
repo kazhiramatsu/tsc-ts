@@ -32,6 +32,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
   apiServer: ApiServer | undefined,
   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
   scope: (<T>(work: () => T) => T) | undefined = undefined,
+  prewarm: boolean = false,
 ): void {
 
   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
@@ -48,7 +49,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
   };
 
   if (!isMainThread) {
-    startThreads(spawnThread, drivers, args, together, scope);
+    startThreads(spawnThread, drivers, args, together, scope, prewarm);
     runThread(workerData as ThreadData, drivers);
     return;
   }
@@ -76,7 +77,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
       process.env.TSC_TS_FAST = '1';
     }
   }
-  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope);
+  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope, prewarm);
   const status = doctor
     ? runDoctor(args.slice(1))
     : serves

@@ -109,6 +109,10 @@ export class ProgramCheckerHost extends CheckerHost {
     return this.program.mergedGlobals;
   }
 
+  override cachesLibGlobals(): boolean {
+    return !this.program.isShared();
+  }
+
   getImpliedNodeFormatForEmit(file: SourceFile): ModuleKind {
     return this.program.getImpliedNodeFormatForEmit(file);
   }

@@ -2220,7 +2220,7 @@ export function getExportsOfModuleWorker(c: Checker, moduleSymbol: Symbol): Symb
 /** A name re-exported by several `export *` declarations. */
 class ExportCollision {
   readonly specifierText: string;
-  readonly exportsWithDuplicate: Node[] = [];
+  exportsWithDuplicate: Node[] | undefined = undefined;
 
   constructor(specifierText: string) {
     this.specifierText = specifierText;
@@ -2263,9 +2263,9 @@ class ExportCollector {
       }
       for (const [id, collision] of lookupTable) {
         // A module that exports the name itself resolves the ambiguity.
-        if (id === InternalSymbolName.ExportEquals || collision.exportsWithDuplicate.length === 0 || symbols.has(id))
-          continue;
-        for (const node of collision.exportsWithDuplicate)
+        const dups = collision.exportsWithDuplicate;
+        if (id === InternalSymbolName.ExportEquals || dups === undefined || symbols.has(id)) continue;
+        for (const node of dups)
           this.c.error(
             node,
             Diagnostics.Module_0_has_already_exported_a_member_named_1_Consider_explicitly_re_exporting_to_resolve_the_ambiguity,
@@ -2289,21 +2289,30 @@ class ExportCollector {
     exportNode: Node | undefined,
   ): void {
     if (source === undefined) return;
+    let specifierText: string | undefined;
     for (const [id, sourceSymbol] of source) {
       if (id === InternalSymbolName.Default) continue;
       const targetSymbol = target.get(id);
       if (targetSymbol === undefined) {
         target.set(id, sourceSymbol);
         if (lookupTable !== undefined && exportNode !== undefined) {
-          const specifier = (exportNode as ExportDeclaration).moduleSpecifier!;
-          lookupTable.set(id, new ExportCollision(getSourceTextOfNode(getSourceFileOfNode(specifier), specifier)));
+          if (specifierText === undefined) {
+            const specifier = (exportNode as ExportDeclaration).moduleSpecifier!;
+            specifierText = getSourceTextOfNode(getSourceFileOfNode(specifier), specifier);
+          }
+          lookupTable.set(id, new ExportCollision(specifierText));
         }
       } else if (
         lookupTable !== undefined &&
         exportNode !== undefined &&
         resolveSymbol(this.c, targetSymbol) !== resolveSymbol(this.c, sourceSymbol)
-      )
-        lookupTable.get(id)?.exportsWithDuplicate.push(exportNode);
+      ) {
+        const collision = lookupTable.get(id);
+        if (collision !== undefined) {
+          if (collision.exportsWithDuplicate === undefined) collision.exportsWithDuplicate = [exportNode];
+          else collision.exportsWithDuplicate.push(exportNode);
+        }
+      }
     }
   }
 }

@@ -88,6 +88,120 @@ export function checkerAssociation(program: Program, requested: number): Checker
 }
 
 /**
+ * Locality-aware FENNEL assignment (`--fast` mode): groups checked files by their shallowest
+ * directory subtree whose checked weight is at most `1/4` of an average checker load, then places
+ * those directory-subtree groups by descending weight with FENNEL (`penaltyMultiplier = 1`) over
+ * inter-group import edges. Keeps feature folders and packages on one checker to minimize
+ * duplicated type resolution across checkers.
+ */
+export function localityCheckerAssociation(
+  program: Program,
+  requested: number,
+  checkedOrder: readonly number[],
+): CheckerAssociation {
+  const files = program.getSourceFiles();
+  const count = Math.max(Math.min(requested, checkedOrder.length, maxCheckers), 1);
+  const checkers = new Int32Array(files.length);
+  if (count <= 1 || checkedOrder.length === 0) return { count: 1, checkers };
+
+  const baseWeights = new Float64Array(files.length);
+  const importCounts = new Int32Array(files.length);
+  let totalBaseWeight = 0;
+  let totalImports = 0;
+  for (let k = 0; k < checkedOrder.length; k++) {
+    const i = checkedOrder[k]!;
+    const file = files[i]!;
+    const w = Math.max(file.nodeCount + Math.floor(utf8Length(file.text) / textWeightDivisor), 1);
+    baseWeights[i] = w;
+    importCounts[i] = file.imports.length;
+    totalBaseWeight += w;
+    totalImports += file.imports.length;
+  }
+  const importWeight = totalImports > 0 ? Math.max(Math.floor(totalBaseWeight / totalImports), 1) : 0;
+  const fileWeights = new Float64Array(files.length);
+  let totalWeight = 0;
+  for (let k = 0; k < checkedOrder.length; k++) {
+    const i = checkedOrder[k]!;
+    const w = baseWeights[i]! + importCounts[i]! * importWeight;
+    fileWeights[i] = w;
+    totalWeight += w;
+  }
+
+  const order = checkedOrder.slice().sort((a, b) => {
+    const pa = files[a]!.path;
+    const pb = files[b]!.path;
+    return pa < pb ? -1 : pa > pb ? 1 : a - b;
+  });
+
+  const threshold = Math.floor(totalWeight / (count * 4));
+  const subtreeWeights = new Map<string, number>();
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k]!;
+    const path = files[i]!.path;
+    const w = fileWeights[i]!;
+    for (let pos = path.indexOf('/'); pos >= 0; pos = path.indexOf('/', pos + 1)) {
+      const dir = path.slice(0, pos);
+      subtreeWeights.set(dir, (subtreeWeights.get(dir) ?? 0) + w);
+    }
+  }
+
+  const groupIds = new Map<string, number>();
+  const groupOfFile = new Int32Array(files.length).fill(-1);
+  const groupWeights: number[] = [];
+  const checkedIndices = new Map<string, number>();
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k]!;
+    const path = files[i]!.path;
+    checkedIndices.set(path, i);
+    let key = path;
+    for (let pos = path.indexOf('/'); pos >= 0; pos = path.indexOf('/', pos + 1)) {
+      const dir = path.slice(0, pos);
+      if (subtreeWeights.get(dir)! <= threshold) {
+        key = dir;
+        break;
+      }
+    }
+    let g = groupIds.get(key);
+    if (g === undefined) {
+      g = groupWeights.length;
+      groupIds.set(key, g);
+      groupWeights.push(0);
+    }
+    groupOfFile[i] = g;
+    groupWeights[g] = groupWeights[g]! + fileWeights[i]!;
+  }
+
+  const groupAdj: number[][] = [];
+  for (let g = 0; g < groupWeights.length; g++) groupAdj.push([]);
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k]!;
+    const gi = groupOfFile[i]!;
+    for (const resolved of program.resolvedModulesOf(files[i]!)) {
+      if (resolved.resolvedFileName === '') continue;
+      const imported = program.getSourceFileForResolvedModule(resolved.resolvedFileName);
+      if (imported === undefined) continue;
+      const j = checkedIndices.get(imported.path);
+      if (j === undefined || j === i) continue;
+      const gj = groupOfFile[j]!;
+      if (gj >= 0 && gj !== gi) {
+        groupAdj[gi]!.push(gj);
+        groupAdj[gj]!.push(gi);
+      }
+    }
+  }
+
+  const groupOrder: number[] = [];
+  for (let g = 0; g < groupWeights.length; g++) groupOrder.push(g);
+  groupOrder.sort((a, b) => groupWeights[b]! - groupWeights[a]! || a - b);
+  const groupAssoc = associateInOrder(groupWeights, groupAdj, groupOrder, count, 1);
+  for (let k = 0; k < order.length; k++) {
+    const i = order[k]!;
+    checkers[i] = groupAssoc[groupOfFile[i]!]!;
+  }
+  return { count, checkers };
+}
+
+/**
  * Whether all declaration work is at most half of one average checker's load: source-dominated
  * programs such as VS Code then place source files first, and declaration-heavy ones such as MUI
  * docs, TypeScript and XState keep program order for locality.

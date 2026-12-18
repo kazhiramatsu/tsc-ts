@@ -1,6 +1,7 @@
 // Type operators: `keyof`, indexed access, mapped, conditional, substitution and string mapping
 // types, and genericity tests.
 import { sideOf } from './side-state.js';
+import { isFastMode } from './fast-mode.js';
 import { getTypeOfPropertyOfContextualType } from './checker-contextual.js';
 import { checkDeprecatedIndexedAccess } from './checker-deprecation.js';
 import { isSelfTypeAccess, markPropertyAsReferenced } from './checker-unused.js';
@@ -38,6 +39,8 @@ import {
   ElementFlags,
   IndexFlags,
   IndexInfo,
+  emptyIndexInfos,
+  emptySignatures,
   type IndexType,
   ConditionalResultKey,
   DistributedConditional,
@@ -46,7 +49,9 @@ import {
   type LiteralType,
   type MappedType,
   ObjectFlags,
+  PendingMembers,
   StringMappingType,
+  type StructuredType,
   type SubstitutionType,
   type TemplateLiteralType,
   type Type,
@@ -56,6 +61,7 @@ import {
   type TypeParameter,
   SimpleTypeMapper,
   type TupleType,
+  type UnionOrIntersectionType,
   type UnionType,
   appendTypeMapping,
   prependTypeMapping,
@@ -81,6 +87,7 @@ import {
   getElementTypes,
   getIntersectionType,
   getIntersectionTypeEx,
+  getNumberLiteralType,
   getRegularTypeOfLiteralType,
   getStringLiteralType,
   getTemplateLiteralType,
@@ -118,7 +125,9 @@ import {
   getDeclarationModifierFlagsFromSymbol,
   getIndexInfoOfType,
   getPropertyOfObjectType,
+  getPropertyOfUnionOrIntersectionType,
   getIndexInfosOfType,
+  getLazyPropertiesInOrder,
   getPropertiesOfType,
   getPropertyOfType,
   getReducedApparentType,
@@ -126,11 +135,18 @@ import {
   getBaseConstraintOfType,
   getIndexTypeOfType,
   hasPropertiesOfType,
+  hasPropertyOfObjectType,
+  hasPropertyOfTypeEx,
+  hasResolvedProperties,
   keepPropertiesOnly,
+  resolvedPropertiesAreOptional,
+  resolveStructuredTypeMembers,
+  setPendingStructuredTypeMembers,
 } from './checker-members.js';
 import {
   getLateBoundSymbol,
   getSymbolOfDeclaration,
+  isReservedMemberName,
   popTypeResolution,
   pushTypeResolution,
   TypeSystemPropertyName,
@@ -334,9 +350,22 @@ function getIndexTypeForGenericType(c: Checker, t: Type, indexFlags: IndexFlags)
   return indexType;
 }
 
+const LiteralPropsAll = TypeFlags.StringLike | TypeFlags.NumberLike | TypeFlags.ESSymbolLike;
+const LiteralPropsNoIndex = TypeFlags.StringLiteral | TypeFlags.NumberLike | TypeFlags.ESSymbolLike;
+
 export function getLiteralTypeFromProperties(c: Checker, t: Type, include: TypeFlags, includeOrigin: boolean): Type {
-  const key = 'props' + t.id + ':' + include + (includeOrigin ? 'o' : '');
-  const cached = c.cachedTypes.get(key);
+  let idKey = -1;
+  if (include === LiteralPropsAll) {
+    idKey = cachedTypeKey(
+      includeOrigin ? CachedTypeKind.LiteralFromPropertiesAllOrigin : CachedTypeKind.LiteralFromPropertiesAll,
+      t.id,
+    );
+  } else if (!includeOrigin) {
+    if (include === TypeFlags.StringLike) idKey = cachedTypeKey(CachedTypeKind.LiteralFromPropertiesStr, t.id);
+    else if (include === LiteralPropsNoIndex) idKey = cachedTypeKey(CachedTypeKind.LiteralFromPropertiesStrOrigin, t.id);
+  }
+  const key = idKey >= 0 ? '' : 'props' + t.id + ':' + include + (includeOrigin ? 'o' : '');
+  const cached = idKey >= 0 ? c.cachedTypesById.get(idKey) : c.cachedTypes.get(key);
   if (cached !== undefined) return cached;
   const origin =
     (includeOrigin && (t.objectFlags & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference)) !== 0) ||
@@ -344,14 +373,16 @@ export function getLiteralTypeFromProperties(c: Checker, t: Type, include: TypeF
       ? newIndexType(c, t, IndexFlags.None)
       : undefined;
   const types: Type[] = [];
-  for (const prop of getPropertiesOfType(c, t)) types.push(getLiteralTypeFromProperty(c, prop, include, false));
+  const props = c.fastMode ? (getLazyPropertiesInOrder(c, t) ?? getPropertiesOfType(c, t)) : getPropertiesOfType(c, t);
+  for (let i = 0; i < props.length; i++) types.push(getLiteralTypeFromProperty(c, props[i]!, include, false));
   for (const info of getIndexInfosOfType(c, t))
     if (info !== c.enumNumberIndexInfo && isKeyTypeIncluded(info.keyType, include))
       types.push(
         info.keyType === c.stringType && (include & TypeFlags.Number) !== 0 ? c.stringOrNumberType : info.keyType,
       );
   const result = getUnionTypeEx(c, types, UnionReduction.Literal, undefined, origin);
-  c.cachedTypes.set(key, result);
+  if (idKey >= 0) c.cachedTypesById.set(idKey, result);
+  else c.cachedTypes.set(key, result);
   return result;
 }
 
@@ -463,7 +494,8 @@ function forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType(
   stringsOnly: boolean,
   cb: (keyType: Type) => void,
 ): void {
-  for (const prop of getPropertiesOfType(c, t)) cb(getLiteralTypeFromProperty(c, prop, include, false));
+  const props = c.fastMode ? (getLazyPropertiesInOrder(c, t) ?? getPropertiesOfType(c, t)) : getPropertiesOfType(c, t);
+  for (let i = 0; i < props.length; i++) cb(getLiteralTypeFromProperty(c, props[i]!, include, false));
   if ((t.flags & TypeFlags.Any) !== 0) cb(c.stringType);
   else
     for (const info of getIndexInfosOfType(c, t))
@@ -568,6 +600,45 @@ export function getIndexedAccessTypeOrUndefined(
   return getIndexedAccessTypeOrUndefinedEx(c, objectType, indexType, accessFlags, undefined, undefined);
 }
 
+function parseSmallTupleIndex(s: string): number {
+  const len = s.length;
+  if (len === 0 || len > 5) return -1;
+  const c0 = s.charCodeAt(0);
+  if (c0 < 48 || c0 > 57) return -1;
+  if (len > 1 && c0 === 48) return -1;
+  let n = c0 - 48;
+  for (let i = 1; i < len; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch < 48 || ch > 57) return -1;
+    n = n * 10 + (ch - 48);
+  }
+  return n;
+}
+
+/** Fast fixed-tuple indexed access (`T[0]`, `T["0"]`, `T["length"]`) without resolving tuple members (`--fast`). */
+export function tryFastTupleIndexedAccess(c: Checker, objectType: Type, indexType: Type): Type | undefined {
+  const flags = indexType.flags;
+  if ((flags & TypeFlags.NumberLiteral) !== 0) {
+    const f = (indexType as LiteralType).numberValue;
+    const idx = f | 0;
+    if (idx >= 0 && idx === f) {
+      const typeArgs = getTypeArguments(c, objectType);
+      if (idx < typeArgs.length) return typeArgs[idx]!;
+    }
+    return undefined;
+  }
+  if ((flags & TypeFlags.StringLiteral) !== 0) {
+    const s = (indexType as LiteralType).stringValue;
+    if (s === 'length') return getNumberLiteralType(c, getTypeArguments(c, objectType).length);
+    const idx = parseSmallTupleIndex(s);
+    if (idx >= 0) {
+      const typeArgs = getTypeArguments(c, objectType);
+      if (idx < typeArgs.length) return typeArgs[idx]!;
+    }
+  }
+  return undefined;
+}
+
 export function getIndexedAccessTypeOrUndefinedEx(
   c: Checker,
   objectType: Type,
@@ -577,6 +648,18 @@ export function getIndexedAccessTypeOrUndefinedEx(
   alias: TypeAlias | undefined,
 ): Type | undefined {
   if (objectType === c.wildcardType || indexType === c.wildcardType) return c.wildcardType;
+  if (
+    c.fastMode &&
+    accessNode === undefined &&
+    alias === undefined &&
+    accessFlags === AccessFlags.None &&
+    !c.noUncheckedIndexedAccess &&
+    isTupleType(objectType) &&
+    (tupleTargetOf(objectType).combinedFlags & (ElementFlags.Optional | ElementFlags.Variable)) === 0
+  ) {
+    const fast = tryFastTupleIndexedAccess(c, objectType, indexType);
+    if (fast !== undefined) return fast;
+  }
   objectType = getReducedType(c, objectType);
   // A type with only a string index signature always yields that signature's type.
   if (
@@ -592,6 +675,16 @@ export function getIndexedAccessTypeOrUndefinedEx(
     if ((objectType.flags & TypeFlags.AnyOrUnknown) !== 0) return objectType;
     const persistent = accessFlags & AccessFlags.Persistent;
     // Deferred accesses are keyed by the flags that persist on the type, not the transient ones.
+    if (alias === undefined && objectType.id < 4194304 && indexType.id < 4194304 && persistent < 16) {
+      const numKey = (objectType.id * 4194304 + indexType.id) * 16 + persistent;
+      let t = c.indexedAccessTypesById.get(numKey);
+      if (t === undefined) {
+        t = newIndexedAccessType(c, objectType, indexType, persistent);
+        if (c.indexedAccessKeyFlags !== undefined) c.indexedAccessKeyFlags.set(t, accessFlags);
+        c.indexedAccessTypesById.set(numKey, t);
+      }
+      return t;
+    }
     const key = objectType.id + ',' + indexType.id + ',' + persistent + aliasKey(alias);
     let t = c.indexedAccessTypes.get(key);
     if (t === undefined) {
@@ -605,6 +698,72 @@ export function getIndexedAccessTypeOrUndefinedEx(
   // `boolean` stays whole for better errors.
   const apparentObjectType = getReducedApparentType(c, objectType);
   if ((indexType.flags & TypeFlags.Union) !== 0 && (indexType.flags & TypeFlags.Boolean) === 0) {
+    if (
+      c.fastMode &&
+      accessNode === undefined &&
+      alias === undefined &&
+      c.flowTypeCache === undefined &&
+      c.varianceStack.length === 0 &&
+      c.unresolvedPropertySearches === undefined &&
+      (accessFlags & ~4095) === 0
+    ) {
+      const k1 = objectType.id;
+      const k2 = indexType.id * 4096 + accessFlags;
+      let byIndex = c.indexedAccessUnionMemo.get(k1);
+      if (byIndex !== undefined) {
+        const cached = byIndex.get(k2);
+        if (cached !== undefined) return cached === null ? undefined : cached;
+      }
+      const saveDepth = c.instantiationDepth;
+      const saveTypes = c.typeCount;
+      const saveInst = c.instantiationCount;
+      const saveTotalInst = c.totalInstantiations;
+      const saveReports = c.reports;
+      const saveCycles = c.resolutionCycleCount;
+      const propTypes: Type[] = [];
+      let missing = false;
+      for (const t of typesOf(indexType)) {
+        const propType = getPropertyTypeForIndexType(
+          c,
+          objectType,
+          apparentObjectType,
+          t,
+          indexType,
+          undefined,
+          accessFlags,
+        );
+        if (propType !== undefined) propTypes.push(propType);
+        else {
+          missing = true;
+          break;
+        }
+      }
+      const result: Type | undefined = missing
+        ? undefined
+        : (accessFlags & AccessFlags.Writing) !== 0
+          ? getIntersectionTypeEx(c, propTypes, IntersectionFlags.None, undefined)
+          : getUnionTypeEx(c, propTypes, UnionReduction.Literal, undefined, undefined);
+      const createdOther =
+        c.typeCount !== saveTypes &&
+        !(c.typeCount === saveTypes + 1 && result !== undefined && result.id === c.typeCount);
+      if (
+        saveDepth === 0 &&
+        !createdOther &&
+        c.instantiationCount === saveInst &&
+        c.totalInstantiations === saveTotalInst &&
+        c.reports === saveReports &&
+        c.resolutionCycleCount === saveCycles &&
+        c.flowTypeCache === undefined &&
+        result !== c.errorType
+      ) {
+        if (byIndex === undefined) {
+          byIndex = new Map<number, Type | null>();
+          c.indexedAccessUnionMemo.set(k1, byIndex);
+        }
+        byIndex.set(k2, result === undefined ? null : result);
+      }
+      return result;
+    }
     const propTypes: Type[] = [];
     let wasMissingProp = false;
     for (const t of typesOf(indexType)) {
@@ -1144,7 +1303,7 @@ export function isMappedTypeGenericIndexedAccess(c: Checker, t: Type): boolean {
 
 /** For `{ [P in K]: E }[X]`, E with P replaced by X. */
 export function substituteIndexedMappedType(c: Checker, objectType: MappedType, index: Type): Type {
-  const mapper = new SimpleTypeMapper(getTypeParameterFromMappedType(c, objectType), index);
+  const mapper = c.getSimpleTypeMapper(getTypeParameterFromMappedType(c, objectType), index);
   const templateMapper = combineTypeMappers(c, objectType.mapper, mapper);
   const instantiatedTemplateType = instantiateType(
     c,
@@ -1228,11 +1387,84 @@ function getSimplifiedConditionalType(c: Checker, t: ConditionalType, writing: b
   return result;
 }
 
+function actualTypeVariableWithoutInterning(t: Type): Type | undefined {
+  if ((t.flags & TypeFlags.Substitution) !== 0)
+    return actualTypeVariableWithoutInterning((t as SubstitutionType).baseType);
+  if ((t.flags & TypeFlags.IndexedAccess) !== 0) {
+    const access = t as IndexedAccessType;
+    if (
+      actualTypeVariableWithoutInterning(access.objectType) !== access.objectType ||
+      actualTypeVariableWithoutInterning(access.indexType) !== access.indexType
+    )
+      return undefined;
+  }
+  return getNonDistributedTypeParameter(t);
+}
+
+function getTrueTypeFromConditionalTypeRaw(c: Checker, t: ConditionalType, rawTrue: Type | undefined): Type {
+  const side = sideOf(c, t);
+  if (side.resolvedTrueType !== undefined) return side.resolvedTrueType;
+  if (rawTrue !== undefined) {
+    const inst = instantiateType(c, rawTrue, t.mapper);
+    side.resolvedTrueType = inst;
+    return inst;
+  }
+  return getTrueTypeFromConditionalType(c, t);
+}
+
 function getSimplifiedConditionalTypeWorker(c: Checker, t: ConditionalType, writing: boolean): Type {
   const checkType = t.checkType;
   const extendsType = t.extendsType;
-  const trueType = getTrueTypeFromConditionalType(c, t);
-  const falseType = getFalseTypeFromConditionalType(c, t);
+  let trueType: Type;
+  let falseType: Type;
+  if (c.fastMode) {
+    const side = sideOf(c, t);
+    const resolvedTrue = side.resolvedTrueType;
+    const resolvedFalse = side.resolvedFalseType;
+    if (resolvedTrue !== undefined && resolvedFalse !== undefined) {
+      trueType = resolvedTrue;
+      falseType = resolvedFalse;
+    } else {
+      const actualCheck = actualTypeVariableWithoutInterning(checkType);
+      if (actualCheck === undefined) {
+        trueType = getTrueTypeFromConditionalType(c, t);
+        falseType = getFalseTypeFromConditionalType(c, t);
+      } else {
+        const node = conditionalNode(t.root);
+        let rawTrue: Type | undefined;
+        if ((actualCheck.flags & TypeFlags.Object) === 0) {
+          let trueIsObject = false;
+          if (resolvedTrue !== undefined) {
+            trueIsObject = (resolvedTrue.flags & TypeFlags.Object) !== 0;
+          } else {
+            rawTrue = getTypeFromTypeNode(c, node.trueType);
+            trueIsObject =
+              (rawTrue.flags & TypeFlags.Object) !== 0 &&
+              (rawTrue.objectFlags & (ObjectFlags.Anonymous | ObjectFlags.ClassOrInterface)) !== 0 &&
+              (rawTrue.objectFlags & ObjectFlags.ReverseMapped) === 0;
+          }
+          if (trueIsObject) {
+            if (resolvedFalse === undefined) getTypeFromTypeNode(c, node.falseType);
+            return t;
+          }
+        }
+        if (resolvedFalse === undefined && skipTypeParentheses(node.falseType).kind === SyntaxKind.NeverKeyword) {
+          trueType = getTrueTypeFromConditionalTypeRaw(c, t, rawTrue);
+          falseType = getFalseTypeFromConditionalType(c, t);
+        } else {
+          falseType = getFalseTypeFromConditionalType(c, t);
+          if ((falseType.flags & TypeFlags.Never) === 0) {
+            const actualFalse = actualTypeVariableWithoutInterning(falseType);
+            if (actualFalse !== undefined && actualFalse !== actualCheck) return t;
+          }
+          trueType = getTrueTypeFromConditionalTypeRaw(c, t, rawTrue);
+        }
+      }
+    }
+  } else {
+    trueType = getTrueTypeFromConditionalType(c, t);
+    falseType = getFalseTypeFromConditionalType(c, t);
+  }
   if (
     (falseType.flags & TypeFlags.Never) !== 0 &&
     getActualTypeVariable(c, trueType) === getActualTypeVariable(c, checkType)
@@ -1381,17 +1613,16 @@ export const enum IntrinsicTypeKind {
 }
 
 export function intrinsicTypeKind(name: string): IntrinsicTypeKind {
-  switch (name) {
-    case 'Uppercase':
-      return IntrinsicTypeKind.Uppercase;
-    case 'Lowercase':
-      return IntrinsicTypeKind.Lowercase;
-    case 'Capitalize':
-      return IntrinsicTypeKind.Capitalize;
-    case 'Uncapitalize':
-      return IntrinsicTypeKind.Uncapitalize;
-    case 'NoInfer':
-      return IntrinsicTypeKind.NoInfer;
+  const len = name.length;
+  if (len === 9) {
+    if (name === 'Uppercase') return IntrinsicTypeKind.Uppercase;
+    if (name === 'Lowercase') return IntrinsicTypeKind.Lowercase;
+  } else if (len === 10) {
+    if (name === 'Capitalize') return IntrinsicTypeKind.Capitalize;
+  } else if (len === 12) {
+    if (name === 'Uncapitalize') return IntrinsicTypeKind.Uncapitalize;
+  } else if (len === 7) {
+    if (name === 'NoInfer') return IntrinsicTypeKind.NoInfer;
   }
   return IntrinsicTypeKind.Unknown;
 }
@@ -1403,11 +1634,29 @@ export function applyStringMapping(symbol: Symbol, s: string): string {
     case IntrinsicTypeKind.Lowercase:
       return s.toLowerCase();
     case IntrinsicTypeKind.Capitalize: {
-      const size = s.length > 1 && s.charCodeAt(0) >= 0xd800 && s.charCodeAt(0) <= 0xdbff ? 2 : 1;
+      if (s.length === 0) return s;
+      const c = s.charCodeAt(0);
+      if (c < 0x80) {
+        if (c >= 0x61 && c <= 0x7a) {
+          const head = String.fromCharCode(c - 32);
+          return s.length === 1 ? head : head + s.slice(1);
+        }
+        return s;
+      }
+      const size = s.length > 1 && c >= 0xd800 && c <= 0xdbff ? 2 : 1;
       return s.substring(0, size).toUpperCase() + s.substring(size);
     }
     case IntrinsicTypeKind.Uncapitalize: {
-      const size = s.length > 1 && s.charCodeAt(0) >= 0xd800 && s.charCodeAt(0) <= 0xdbff ? 2 : 1;
+      if (s.length === 0) return s;
+      const c = s.charCodeAt(0);
+      if (c < 0x80) {
+        if (c >= 0x41 && c <= 0x5a) {
+          const head = String.fromCharCode(c + 32);
+          return s.length === 1 ? head : head + s.slice(1);
+        }
+        return s;
+      }
+      const size = s.length > 1 && c >= 0xd800 && c <= 0xdbff ? 2 : 1;
       return s.substring(0, size).toLowerCase() + s.substring(size);
     }
   }
@@ -1417,8 +1666,42 @@ export function applyStringMapping(symbol: Symbol, s: string): string {
 export function getStringMappingType(c: Checker, symbol: Symbol, t: Type): Type {
   if ((t.flags & (TypeFlags.Union | TypeFlags.Never)) !== 0)
     return mapType(c, t, (u) => getStringMappingType(c, symbol, u));
-  if ((t.flags & TypeFlags.StringLiteral) !== 0)
-    return getStringLiteralType(c, applyStringMapping(symbol, (t as LiteralType).stringValue));
+  if ((t.flags & TypeFlags.StringLiteral) !== 0) {
+    const kind = intrinsicTypeKind(symbol.name);
+    let cache: Map<Type, LiteralType> | undefined;
+    if (kind === IntrinsicTypeKind.Capitalize) {
+      cache = c.capitalizeLiteralTypes;
+      if (cache !== undefined) {
+        const hit = cache.get(t);
+        if (hit !== undefined) return hit;
+      } else c.capitalizeLiteralTypes = cache = new Map<Type, LiteralType>();
+    } else if (kind === IntrinsicTypeKind.Uncapitalize) {
+      cache = c.uncapitalizeLiteralTypes;
+      if (cache !== undefined) {
+        const hit = cache.get(t);
+        if (hit !== undefined) return hit;
+      } else c.uncapitalizeLiteralTypes = cache = new Map<Type, LiteralType>();
+    } else if (kind === IntrinsicTypeKind.Uppercase) {
+      cache = c.uppercaseLiteralTypes;
+      if (cache !== undefined) {
+        const hit = cache.get(t);
+        if (hit !== undefined) return hit;
+      } else c.uppercaseLiteralTypes = cache = new Map<Type, LiteralType>();
+    } else if (kind === IntrinsicTypeKind.Lowercase) {
+      cache = c.lowercaseLiteralTypes;
+      if (cache !== undefined) {
+        const hit = cache.get(t);
+        if (hit !== undefined) return hit;
+      } else c.lowercaseLiteralTypes = cache = new Map<Type, LiteralType>();
+    }
+    const lit = t as LiteralType;
+    const orig = lit.stringValue;
+    const mapped = applyStringMapping(symbol, orig);
+    const res =
+      mapped === orig && (t.flags & TypeFlags.EnumLiteral) === 0 ? lit.regularType : getStringLiteralType(c, mapped);
+    if (cache !== undefined) cache.set(t, res);
+    return res;
+  }
   if ((t.flags & TypeFlags.TemplateLiteral) !== 0) {
     const template = t as TemplateLiteralType;
     const [texts, types] = applyTemplateStringMapping(c, symbol, template.texts, template.types);
@@ -1639,11 +1922,448 @@ export function getMappedTypeNameTypeKind(c: Checker, t: MappedType): MappedType
     : MappedTypeNameTypeKind.Remapping;
 }
 
+function createMappedPropSymbol(
+  c: Checker,
+  t: MappedType,
+  propName: string,
+  keyType: Type,
+  propNameType: Type,
+  modifiersProp: Symbol | undefined,
+  templateModifiers: MappedTypeModifiers,
+  shouldLinkPropDeclarations: boolean,
+): Symbol {
+  const isOptional =
+    (templateModifiers & MappedTypeModifiers.IncludeOptional) !== 0 ||
+    ((templateModifiers & MappedTypeModifiers.ExcludeOptional) === 0 &&
+      modifiersProp !== undefined &&
+      (modifiersProp.flags & SymbolFlags.Optional) !== 0);
+  const isReadonly =
+    (templateModifiers & MappedTypeModifiers.IncludeReadonly) !== 0 ||
+    ((templateModifiers & MappedTypeModifiers.ExcludeReadonly) === 0 &&
+      modifiersProp !== undefined &&
+      isReadonlySymbol(c, modifiersProp));
+  const stripOptional =
+    c.strictNullChecks &&
+    !isOptional &&
+    modifiersProp !== undefined &&
+    (modifiersProp.flags & SymbolFlags.Optional) !== 0;
+  const lateFlag = modifiersProp !== undefined ? modifiersProp.checkFlags & CheckFlags.Late : 0;
+  const prop = c.newSymbol(SymbolFlags.Property | (isOptional ? SymbolFlags.Optional : 0), propName);
+  prop.checkFlags =
+    lateFlag |
+    CheckFlags.Mapped |
+    (isReadonly ? CheckFlags.Readonly : 0) |
+    (stripOptional ? CheckFlags.StripOptional : 0);
+  const symbolId = getSymbolId(prop);
+  c.symbolContainingTypes.set(symbolId, t);
+  c.symbolNameTypes.set(symbolId, propNameType);
+  c.symbolKeyTypes.set(symbolId, keyType);
+  if (modifiersProp !== undefined) {
+    c.symbolSyntheticOrigins.set(symbolId, modifiersProp);
+    if (shouldLinkPropDeclarations) copyDeclarations(prop, modifiersProp);
+  }
+  return prop;
+}
+
+/**
+ * Lazy members table for homomorphic mapped types without key remapping (`--fast` mode):
+ * single-property lookups create only the requested mapped symbol instead of materializing all
+ * properties of the source type upfront.
+ */
+class PendingHomomorphicMappedMembers extends PendingMembers {
+  private firstProp: Symbol | undefined = undefined;
+  private cached: Map<string, Symbol> | undefined = undefined;
+  private materialized = false;
+
+  constructor(
+    private readonly c: Checker,
+    private readonly mappedType: MappedType,
+    private readonly reducedModifiersType: Type,
+    private readonly templateModifiers: MappedTypeModifiers,
+    private readonly shouldLinkPropDeclarations: boolean,
+  ) {
+    super();
+  }
+
+  private getCached(name: string): Symbol | undefined {
+    const first = this.firstProp;
+    if (first !== undefined && first.name === name) return first;
+    return this.cached?.get(name);
+  }
+
+  private putCached(name: string, sym: Symbol): void {
+    if (this.firstProp === undefined) {
+      this.firstProp = sym;
+      return;
+    }
+    let map = this.cached;
+    if (map === undefined) {
+      map = new Map<string, Symbol>();
+      map.set(this.firstProp.name, this.firstProp);
+      this.cached = map;
+    }
+    map.set(name, sym);
+  }
+
+  get(name: string): Symbol | undefined {
+    if (isReservedMemberName(name)) return undefined;
+    const hit = this.getCached(name);
+    if (hit !== undefined) return hit;
+    const c = this.c;
+    const reduced = this.reducedModifiersType;
+    const modifiersProp =
+      (reduced.flags & TypeFlags.Object) !== 0
+        ? getPropertyOfObjectType(c, reduced, name)
+        : getPropertyOfUnionOrIntersectionType(c, reduced as UnionOrIntersectionType, name, true);
+    if (modifiersProp === undefined) return undefined;
+    const keyType = getLiteralTypeFromProperty(c, modifiersProp, TypeFlags.StringOrNumberLiteralOrUnique, false);
+    if (!isTypeUsableAsPropertyName(keyType) || getPropertyNameFromType(keyType) !== name) return undefined;
+    const sym = createMappedPropSymbol(
+      c,
+      this.mappedType,
+      name,
+      keyType,
+      keyType,
+      modifiersProp,
+      this.templateModifiers,
+      this.shouldLinkPropDeclarations,
+    );
+    this.putCached(name, sym);
+    return sym;
+  }
+
+  has(name: string): number {
+    if (isReservedMemberName(name)) return 0;
+    if (this.getCached(name) !== undefined) return 1;
+    if (isLateBoundName(name)) return -1;
+    const reduced = this.reducedModifiersType;
+    if ((reduced.flags & TypeFlags.Object) !== 0) {
+      return hasPropertyOfObjectType(this.c, reduced, name) ? 1 : 0;
+    }
+    return hasPropertyOfTypeEx(this.c, reduced, name, true) ? 1 : 0;
+  }
+
+  private buildMembers(holder: StructuredType, keepOnly: boolean): void {
+    if (this.materialized) return;
+    this.materialized = true;
+    const c = this.c;
+    const members = new Map<string, Symbol>();
+    for (const modifiersProp of getPropertiesOfType(c, this.reducedModifiersType)) {
+      const keyType = getLiteralTypeFromProperty(c, modifiersProp, TypeFlags.StringOrNumberLiteralOrUnique, false);
+      if (!isTypeUsableAsPropertyName(keyType)) continue;
+      const propName = getPropertyNameFromType(keyType);
+      const existing = members.get(propName);
+      if (existing !== undefined) {
+        const id = getSymbolId(existing);
+        c.symbolNameTypes.set(id, getUnionType(c, [c.symbolNameTypes.get(id)!, keyType]));
+        c.symbolKeyTypes.set(id, getUnionType(c, [c.symbolKeyTypes.get(id)!, keyType]));
+        continue;
+      }
+      const sym =
+        this.getCached(propName) ??
+        createMappedPropSymbol(
+          c,
+          this.mappedType,
+          propName,
+          keyType,
+          keyType,
+          modifiersProp,
+          this.templateModifiers,
+          this.shouldLinkPropDeclarations,
+        );
+      members.set(propName, sym);
+    }
+    holder.pendingMembers = undefined;
+    setStructuredTypeMembers(c, holder, members, [], [], holder.indexInfos);
+    if (keepOnly) keepPropertiesOnly(c, holder, members);
+  }
+
+  materialize(t: StructuredType): void {
+    this.buildMembers(t, true);
+  }
+
+  materializeTable(t: StructuredType): void {
+    this.buildMembers(t, false);
+  }
+
+  hasOwnProperties(): number {
+    if (this.materialized) return -1;
+    const reduced = this.reducedModifiersType;
+    if ((reduced.flags & TypeFlags.Object) !== 0) {
+      if (!hasResolvedProperties(resolveStructuredTypeMembers(this.c, reduced))) return 0;
+    }
+    return -1;
+  }
+
+  ownPropertiesAreOptional(): number {
+    if (this.materialized) return -1;
+    if ((this.templateModifiers & MappedTypeModifiers.IncludeOptional) !== 0) return 1;
+    const reduced = this.reducedModifiersType;
+    if ((this.templateModifiers & MappedTypeModifiers.ExcludeOptional) !== 0) {
+      if ((reduced.flags & TypeFlags.Object) !== 0 && !hasResolvedProperties(resolveStructuredTypeMembers(this.c, reduced)))
+        return 1;
+      return -1;
+    }
+    if ((reduced.flags & TypeFlags.Object) !== 0) {
+      return resolvedPropertiesAreOptional(resolveStructuredTypeMembers(this.c, reduced)) ? 1 : 0;
+    }
+    return -1;
+  }
+}
+
+/**
+ * Lazy members table for non-homomorphic mapped types with a large literal-key union (`--fast` mode):
+ * keeps only the `propName -> keyType` map and creates mapped symbols on demand.
+ */
+class PendingKeyMappedMembers extends PendingMembers {
+  private firstProp: Symbol | undefined = undefined;
+  private cached: Map<string, Symbol> | undefined = undefined;
+  private materialized = false;
+
+  constructor(
+    private readonly c: Checker,
+    private readonly mappedType: MappedType,
+    private readonly modifiersType: Type,
+    private readonly templateModifiers: MappedTypeModifiers,
+    private readonly shouldLinkPropDeclarations: boolean,
+    private readonly keyTypes: Map<string, Type>,
+  ) {
+    super();
+  }
+
+  private getCached(name: string): Symbol | undefined {
+    const first = this.firstProp;
+    if (first !== undefined && first.name === name) return first;
+    return this.cached?.get(name);
+  }
+
+  private putCached(name: string, sym: Symbol): void {
+    if (this.firstProp === undefined) {
+      this.firstProp = sym;
+      return;
+    }
+    let map = this.cached;
+    if (map === undefined) {
+      map = new Map<string, Symbol>();
+      map.set(this.firstProp.name, this.firstProp);
+      this.cached = map;
+    }
+    map.set(name, sym);
+  }
+
+  get(name: string): Symbol | undefined {
+    const hit = this.getCached(name);
+    if (hit !== undefined) return hit;
+    const keyType = this.keyTypes.get(name);
+    if (keyType === undefined) return undefined;
+    const c = this.c;
+    const modifiersProp = getPropertyOfType(c, this.modifiersType, name);
+    const sym = createMappedPropSymbol(
+      c,
+      this.mappedType,
+      name,
+      keyType,
+      keyType,
+      modifiersProp,
+      this.templateModifiers,
+      this.shouldLinkPropDeclarations,
+    );
+    this.putCached(name, sym);
+    return sym;
+  }
+
+  has(name: string): number {
+    return this.keyTypes.has(name) ? 1 : 0;
+  }
+
+  private buildMembers(holder: StructuredType, keepOnly: boolean): void {
+    if (this.materialized) return;
+    this.materialized = true;
+    const c = this.c;
+    const members = new Map<string, Symbol>();
+    for (const [propName, keyType] of this.keyTypes) {
+      const sym =
+        this.getCached(propName) ??
+        createMappedPropSymbol(
+          c,
+          this.mappedType,
+          propName,
+          keyType,
+          keyType,
+          getPropertyOfType(c, this.modifiersType, propName),
+          this.templateModifiers,
+          this.shouldLinkPropDeclarations,
+        );
+      members.set(propName, sym);
+    }
+    holder.pendingMembers = undefined;
+    setStructuredTypeMembers(c, holder, members, [], [], holder.indexInfos);
+    if (keepOnly) keepPropertiesOnly(c, holder, members);
+  }
+
+  materialize(t: StructuredType): void {
+    this.buildMembers(t, true);
+  }
+
+  materializeTable(t: StructuredType): void {
+    this.buildMembers(t, false);
+  }
+
+  hasOwnProperties(): number {
+    return this.materialized ? -1 : this.keyTypes.size !== 0 ? 1 : 0;
+  }
+
+  ownPropertiesAreOptional(): number {
+    if (this.materialized) return -1;
+    if (this.keyTypes.size === 0) return 1;
+    if ((this.templateModifiers & MappedTypeModifiers.IncludeOptional) !== 0) return 1;
+    if ((this.templateModifiers & MappedTypeModifiers.ExcludeOptional) !== 0) return 0;
+    return -1;
+  }
+}
+
+function addMappedIndexInfoForKey(
+  c: Checker,
+  t: MappedType,
+  typeParameter: TypeParameter,
+  templateType: Type,
+  modifiersType: Type,
+  templateModifiers: MappedTypeModifiers,
+  indexInfos: IndexInfo[],
+  keyType: Type,
+  propNameType: Type,
+): IndexInfo[] {
+  const indexKeyType =
+    (propNameType.flags & (TypeFlags.Any | TypeFlags.String)) !== 0
+      ? c.stringType
+      : (propNameType.flags & (TypeFlags.Number | TypeFlags.Enum)) !== 0
+        ? c.numberType
+        : propNameType;
+  const propType = instantiateType(c, templateType, appendTypeMapping(t.mapper, typeParameter, keyType));
+  const modifiersIndexInfo = getApplicableIndexInfo(c, modifiersType, propNameType);
+  const isReadonly =
+    (templateModifiers & MappedTypeModifiers.IncludeReadonly) !== 0 ||
+    ((templateModifiers & MappedTypeModifiers.ExcludeReadonly) === 0 &&
+      modifiersIndexInfo !== undefined &&
+      modifiersIndexInfo.isReadonly);
+  return appendIndexInfo(
+    c,
+    indexInfos === emptyIndexInfos ? [] : indexInfos,
+    new IndexInfo(indexKeyType, propType, isReadonly, undefined, []),
+    true,
+  );
+}
+
+function addMappedMemberForPropName(
+  c: Checker,
+  t: MappedType,
+  typeParameter: TypeParameter,
+  templateType: Type,
+  modifiersType: Type,
+  templateModifiers: MappedTypeModifiers,
+  shouldLinkPropDeclarations: boolean,
+  members: Map<string, Symbol>,
+  indexInfos: IndexInfo[],
+  keyType: Type,
+  propNameType: Type,
+): IndexInfo[] {
+  if (isTypeUsableAsPropertyName(propNameType)) {
+    const propName = getPropertyNameFromType(propNameType);
+    const existing = members.get(propName);
+    if (existing !== undefined) {
+      // Same-valued string enum members from different enums share a property.
+      const id = getSymbolId(existing);
+      c.symbolNameTypes.set(id, getUnionType(c, [c.symbolNameTypes.get(id)!, propNameType]));
+      c.symbolKeyTypes.set(id, getUnionType(c, [c.symbolKeyTypes.get(id)!, keyType]));
+      return indexInfos;
+    }
+    const modifiersProp = isTypeUsableAsPropertyName(keyType)
+      ? getPropertyOfType(c, modifiersType, getPropertyNameFromType(keyType))
+      : undefined;
+    const prop = createMappedPropSymbol(
+      c,
+      t,
+      propName,
+      keyType,
+      propNameType,
+      modifiersProp,
+      templateModifiers,
+      shouldLinkPropDeclarations,
+    );
+    members.set(propName, prop);
+    return indexInfos;
+  }
+  if (isValidIndexKeyType(c, propNameType) || (propNameType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0) {
+    return addMappedIndexInfoForKey(
+      c,
+      t,
+      typeParameter,
+      templateType,
+      modifiersType,
+      templateModifiers,
+      indexInfos,
+      keyType,
+      propNameType,
+    );
+  }
+  return indexInfos;
+}
+
+function addMappedMemberForKey(
+  c: Checker,
+  t: MappedType,
+  typeParameter: TypeParameter,
+  nameType: Type | undefined,
+  templateType: Type,
+  modifiersType: Type,
+  templateModifiers: MappedTypeModifiers,
+  shouldLinkPropDeclarations: boolean,
+  members: Map<string, Symbol>,
+  indexInfos: IndexInfo[],
+  keyType: Type,
+): IndexInfo[] {
+  const propNameType =
+    nameType !== undefined
+      ? instantiateType(c, nameType, appendTypeMapping(t.mapper, typeParameter, keyType))
+      : keyType;
+  if ((propNameType.flags & TypeFlags.Union) !== 0) {
+    const list = typesOf(propNameType);
+    for (let i = 0; i < list.length; i++) {
+      indexInfos = addMappedMemberForPropName(
+        c,
+        t,
+        typeParameter,
+        templateType,
+        modifiersType,
+        templateModifiers,
+        shouldLinkPropDeclarations,
+        members,
+        indexInfos,
+        keyType,
+        list[i]!,
+      );
+    }
+    return indexInfos;
+  }
+  return addMappedMemberForPropName(
+    c,
+    t,
+    typeParameter,
+    templateType,
+    modifiersType,
+    templateModifiers,
+    shouldLinkPropDeclarations,
+    members,
+    indexInfos,
+    keyType,
+    propNameType,
+  );
+}
+
 export function resolveMappedTypeMembers(c: Checker, t: MappedType): void {
-  const members = new Map<string, Symbol>();
-  let indexInfos: IndexInfo[] = [];
+  let indexInfos: IndexInfo[] = emptyIndexInfos;
   // Recursive references see an empty object type.
-  setStructuredTypeMembers(c, t, undefined, [], [], []);
+  setStructuredTypeMembers(c, t, undefined, emptySignatures, emptySignatures, emptyIndexInfos);
   const typeParameter = getTypeParameterFromMappedType(c, t);
   const constraintType = getConstraintTypeFromMappedType(c, t);
   const mappedType = mappedTypeTarget(t);
@@ -1652,90 +2372,174 @@ export function resolveMappedTypeMembers(c: Checker, t: MappedType): void {
   const templateType = getTemplateTypeFromMappedType(c, mappedType);
   const modifiersType = getApparentType(c, getModifiersTypeFromMappedType(c, t));
   const templateModifiers = getMappedTypeModifiers(t);
-  const addForPropName = (keyType: Type, propNameType: Type): void => {
-    if (isTypeUsableAsPropertyName(propNameType)) {
-      const propName = getPropertyNameFromType(propNameType);
-      const existing = members.get(propName);
-      if (existing !== undefined) {
-        // Same-valued string enum members from different enums share a property.
-        const id = getSymbolId(existing);
-        c.symbolNameTypes.set(id, getUnionType(c, [c.symbolNameTypes.get(id)!, propNameType]));
-        c.symbolKeyTypes.set(id, getUnionType(c, [c.symbolKeyTypes.get(id)!, keyType]));
+  const isHomomorphic = isMappedTypeWithKeyofConstraintDeclaration(c, t);
+  if (c.fastMode && nameType === undefined) {
+    if (isHomomorphic) {
+      const reduced = getReducedApparentType(c, modifiersType);
+      if ((reduced.flags & (TypeFlags.Object | TypeFlags.Intersection)) !== 0) {
+        for (const info of getIndexInfosOfType(c, modifiersType)) {
+          if (
+            !isTypeUsableAsPropertyName(info.keyType) &&
+            (isValidIndexKeyType(c, info.keyType) || (info.keyType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
+          )
+            indexInfos = addMappedIndexInfoForKey(
+              c,
+              t,
+              typeParameter,
+              templateType,
+              modifiersType,
+              templateModifiers,
+              indexInfos,
+              info.keyType,
+              info.keyType,
+            );
+        }
+        setPendingStructuredTypeMembers(
+          c,
+          t,
+          new PendingHomomorphicMappedMembers(c, t, reduced, templateModifiers, shouldLinkPropDeclarations),
+          emptySignatures,
+          emptySignatures,
+          indexInfos,
+        );
         return;
       }
-      const modifiersProp = isTypeUsableAsPropertyName(keyType)
-        ? getPropertyOfType(c, modifiersType, getPropertyNameFromType(keyType))
-        : undefined;
-      const isOptional =
-        (templateModifiers & MappedTypeModifiers.IncludeOptional) !== 0 ||
-        ((templateModifiers & MappedTypeModifiers.ExcludeOptional) === 0 &&
-          modifiersProp !== undefined &&
-          (modifiersProp.flags & SymbolFlags.Optional) !== 0);
-      const isReadonly =
-        (templateModifiers & MappedTypeModifiers.IncludeReadonly) !== 0 ||
-        ((templateModifiers & MappedTypeModifiers.ExcludeReadonly) === 0 &&
-          modifiersProp !== undefined &&
-          isReadonlySymbol(c, modifiersProp));
-      const stripOptional =
-        c.strictNullChecks &&
-        !isOptional &&
-        modifiersProp !== undefined &&
-        (modifiersProp.flags & SymbolFlags.Optional) !== 0;
-      const lateFlag = modifiersProp !== undefined ? modifiersProp.checkFlags & CheckFlags.Late : 0;
-      const prop = c.newSymbol(SymbolFlags.Property | (isOptional ? SymbolFlags.Optional : 0), propName);
-      prop.checkFlags =
-        lateFlag |
-        CheckFlags.Mapped |
-        (isReadonly ? CheckFlags.Readonly : 0) |
-        (stripOptional ? CheckFlags.StripOptional : 0);
-      const symbolId = getSymbolId(prop);
-      c.symbolContainingTypes.set(symbolId, t);
-      c.symbolNameTypes.set(symbolId, propNameType);
-      c.symbolKeyTypes.set(symbolId, keyType);
-      if (modifiersProp !== undefined) {
-        c.symbolSyntheticOrigins.set(symbolId, modifiersProp);
-        if (shouldLinkPropDeclarations) copyDeclarations(prop, modifiersProp);
+    } else {
+      const lowerBound = getLowerBoundOfKeyType(c, constraintType);
+      if ((lowerBound.flags & TypeFlags.Union) !== 0 && typesOf(lowerBound).length > 4) {
+        const keyTypes = new Map<string, Type>();
+        let hasDuplicate = false;
+        const unionTypes = typesOf(lowerBound);
+        for (let i = 0; i < unionTypes.length; i++) {
+          const u = unionTypes[i]!;
+          if (isTypeUsableAsPropertyName(u)) {
+            const propName = getPropertyNameFromType(u);
+            if (keyTypes.has(propName)) {
+              hasDuplicate = true;
+              break;
+            }
+            keyTypes.set(propName, u);
+          }
+        }
+        if (!hasDuplicate && keyTypes.size > 4) {
+          for (let i = 0; i < unionTypes.length; i++) {
+            const u = unionTypes[i]!;
+            if (
+              !isTypeUsableAsPropertyName(u) &&
+              (isValidIndexKeyType(c, u) || (u.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0)
+            )
+              indexInfos = addMappedIndexInfoForKey(
+                c,
+                t,
+                typeParameter,
+                templateType,
+                modifiersType,
+                templateModifiers,
+                indexInfos,
+                u,
+                u,
+              );
+          }
+          setPendingStructuredTypeMembers(
+            c,
+            t,
+            new PendingKeyMappedMembers(c, t, modifiersType, templateModifiers, shouldLinkPropDeclarations, keyTypes),
+            emptySignatures,
+            emptySignatures,
+            indexInfos,
+          );
+          return;
+        }
       }
-      members.set(propName, prop);
-    } else if (isValidIndexKeyType(c, propNameType) || (propNameType.flags & (TypeFlags.Any | TypeFlags.Enum)) !== 0) {
-      const indexKeyType =
-        (propNameType.flags & (TypeFlags.Any | TypeFlags.String)) !== 0
-          ? c.stringType
-          : (propNameType.flags & (TypeFlags.Number | TypeFlags.Enum)) !== 0
-            ? c.numberType
-            : propNameType;
-      const propType = instantiateType(c, templateType, appendTypeMapping(t.mapper, typeParameter, keyType));
-      const modifiersIndexInfo = getApplicableIndexInfo(c, modifiersType, propNameType);
-      const isReadonly =
-        (templateModifiers & MappedTypeModifiers.IncludeReadonly) !== 0 ||
-        ((templateModifiers & MappedTypeModifiers.ExcludeReadonly) === 0 &&
-          modifiersIndexInfo !== undefined &&
-          modifiersIndexInfo.isReadonly);
-      indexInfos = appendIndexInfo(
+    }
+  }
+  const members = new Map<string, Symbol>();
+  if (isHomomorphic) {
+    const props = c.fastMode
+      ? (getLazyPropertiesInOrder(c, modifiersType) ?? getPropertiesOfType(c, modifiersType))
+      : getPropertiesOfType(c, modifiersType);
+    for (let i = 0; i < props.length; i++) {
+      indexInfos = addMappedMemberForKey(
         c,
+        t,
+        typeParameter,
+        nameType,
+        templateType,
+        modifiersType,
+        templateModifiers,
+        shouldLinkPropDeclarations,
+        members,
         indexInfos,
-        new IndexInfo(indexKeyType, propType, isReadonly, undefined, []),
-        true,
+        getLiteralTypeFromProperty(c, props[i]!, TypeFlags.StringOrNumberLiteralOrUnique, false),
       );
     }
-  };
-  const add = (keyType: Type): void => {
-    const propNameType =
-      nameType !== undefined
-        ? instantiateType(c, nameType, appendTypeMapping(t.mapper, typeParameter, keyType))
-        : keyType;
-    forEachType(propNameType, (u) => addForPropName(keyType, u));
-  };
-  if (isMappedTypeWithKeyofConstraintDeclaration(c, t))
-    forEachMappedTypePropertyKeyTypeAndIndexSignatureKeyType(
-      c,
-      modifiersType,
-      TypeFlags.StringOrNumberLiteralOrUnique,
-      false,
-      add,
-    );
-  else forEachType(getLowerBoundOfKeyType(c, constraintType), add);
-  setStructuredTypeMembers(c, t, members, [], [], indexInfos);
+    if ((modifiersType.flags & TypeFlags.Any) !== 0) {
+      indexInfos = addMappedMemberForKey(
+        c,
+        t,
+        typeParameter,
+        nameType,
+        templateType,
+        modifiersType,
+        templateModifiers,
+        shouldLinkPropDeclarations,
+        members,
+        indexInfos,
+        c.stringType,
+      );
+    } else {
+      for (const info of getIndexInfosOfType(c, modifiersType)) {
+        indexInfos = addMappedMemberForKey(
+          c,
+          t,
+          typeParameter,
+          nameType,
+          templateType,
+          modifiersType,
+          templateModifiers,
+          shouldLinkPropDeclarations,
+          members,
+          indexInfos,
+          info.keyType,
+        );
+      }
+    }
+  } else {
+    const lower = getLowerBoundOfKeyType(c, constraintType);
+    if ((lower.flags & TypeFlags.Union) !== 0) {
+      const list = typesOf(lower);
+      for (let i = 0; i < list.length; i++) {
+        indexInfos = addMappedMemberForKey(
+          c,
+          t,
+          typeParameter,
+          nameType,
+          templateType,
+          modifiersType,
+          templateModifiers,
+          shouldLinkPropDeclarations,
+          members,
+          indexInfos,
+          list[i]!,
+        );
+      }
+    } else {
+      indexInfos = addMappedMemberForKey(
+        c,
+        t,
+        typeParameter,
+        nameType,
+        templateType,
+        modifiersType,
+        templateModifiers,
+        shouldLinkPropDeclarations,
+        members,
+        indexInfos,
+        lower,
+      );
+    }
+  }
+  setStructuredTypeMembers(c, t, members, emptySignatures, emptySignatures, indexInfos);
   keepPropertiesOnly(c, t, members);
 }
 
@@ -1782,61 +2586,106 @@ function everyArrayOrTupleType(c: Checker, types: Type[]): boolean {
   return true;
 }
 
-/** Instantiates homomorphic mapped type `t` for each constituent its type variable becomes. */
-function homomorphicMappedTypeInstantiator(
+/** Instantiates homomorphic mapped type `t` for one non-union constituent `s`. */
+function instantiateHomomorphicMappedConstituent(
   c: Checker,
   t: MappedType,
   typeParameters: readonly Type[],
   typeVariable: Type,
   mapper: TypeMapper,
-): (s: Type) => Type {
-  const instantiateConstituent = (s: Type): Type => {
+  s: Type,
+): Type {
+  if (
+    (s.flags &
+      (TypeFlags.AnyOrUnknown | TypeFlags.InstantiableNonPrimitive | TypeFlags.Object | TypeFlags.Intersection)) ===
+      0 ||
+    s === c.wildcardType ||
+    isErrorType(c, s)
+  )
+    return s;
+  if (mappedNameTypeNode(t) === undefined) {
     if (
-      (s.flags &
-        (TypeFlags.AnyOrUnknown | TypeFlags.InstantiableNonPrimitive | TypeFlags.Object | TypeFlags.Intersection)) ===
-        0 ||
-      s === c.wildcardType ||
-      isErrorType(c, s)
+      isArrayType(c, s) ||
+      ((s.flags & TypeFlags.Any) !== 0 &&
+        findResolutionCycleStartIndex(c, typeVariable, TypeSystemPropertyName.ResolvedBaseConstraint) < 0 &&
+        hasArrayOrTupleConstraint(c, typeVariable))
     )
-      return s;
-    if (mappedNameTypeNode(t) === undefined) {
-      if (
-        isArrayType(c, s) ||
-        ((s.flags & TypeFlags.Any) !== 0 &&
-          findResolutionCycleStartIndex(c, typeVariable, TypeSystemPropertyName.ResolvedBaseConstraint) < 0 &&
-          hasArrayOrTupleConstraint(c, typeVariable))
-      )
-        return instantiateMappedArrayType(c, s, t, prependTypeMapping(typeVariable, s, mapper));
-      if (isTupleType(s)) return instantiateMappedTupleType(c, s, t, typeVariable, mapper);
-      if ((s.flags & TypeFlags.Intersection) !== 0 && everyArrayOrTupleType(c, typesOf(s))) {
-        const types: Type[] = [];
-        for (const u of typesOf(s)) types.push(instantiateConstituent(u));
-        return getIntersectionType(c, types);
-      }
+      return instantiateMappedArrayType(c, s, t, prependTypeMapping(typeVariable, s, mapper));
+    if (isTupleType(s)) return instantiateMappedTupleType(c, s, t, typeVariable, mapper);
+    if ((s.flags & TypeFlags.Intersection) !== 0 && everyArrayOrTupleType(c, typesOf(s))) {
+      const src = typesOf(s);
+      const types = c.freeTypeLists.pop() ?? [];
+      for (let i = 0; i < src.length; i++)
+        types.push(instantiateHomomorphicMappedConstituent(c, t, typeParameters, typeVariable, mapper, src[i]!));
+      const res = getIntersectionType(c, types);
+      types.length = 0;
+      c.freeTypeLists.push(types);
+      return res;
     }
-    const constituentMapper = prependTypeMapping(typeVariable, s, mapper);
-    if (constituentMapper.map(typeVariable) !== s)
-      // The merged mapper maps the type variable to the mapping of `s`, so the result differs from the
-      // one this constituent's key names; it is not cached.
-      return instantiateAnonymousType(c, t, constituentMapper, undefined);
-    // Constituents of a homomorphic mapped type are cached under the key the enclosing instantiation
-    // computes, so instantiating the same constituent again yields the same type instead of a duplicate.
-    const mapped = typeParameters.map((tp) => constituentMapper.map(tp));
-    const mappedAlias = instantiateTypeAlias(c, t.alias, constituentMapper);
-    const generic = sideOf(c, t);
-    let instantiations = generic.instantiations;
-    if (instantiations === undefined) {
-      instantiations = new TypeListCache<Type>();
-      generic.instantiations = instantiations;
+  }
+  const constituentMapper = prependTypeMapping(typeVariable, s, mapper);
+  if (constituentMapper.map(typeVariable) !== s)
+    // The merged mapper maps the type variable to the mapping of `s`, so the result differs from the
+    // one this constituent's key names; it is not cached.
+    return instantiateAnonymousType(c, t, constituentMapper, undefined);
+  // Constituents of a homomorphic mapped type are cached under the key the enclosing instantiation
+  // computes, so instantiating the same constituent again yields the same type instead of a duplicate.
+  const mapped = c.freeTypeLists.pop() ?? [];
+  for (let i = 0; i < typeParameters.length; i++) mapped.push(constituentMapper.map(typeParameters[i]!));
+  const mappedAlias = instantiateTypeAlias(c, t.alias, constituentMapper);
+  const generic = sideOf(c, t);
+  let instantiations = generic.instantiations;
+  if (instantiations === undefined) {
+    instantiations = new TypeListCache<Type>();
+    generic.instantiations = instantiations;
+  }
+  const hash = typeListHash(mapped, mappedAlias, 0);
+  const cached = instantiations.get(hash, mapped, mappedAlias, 0);
+  if (cached !== undefined) {
+    mapped.length = 0;
+    c.freeTypeLists.push(mapped);
+    return cached;
+  }
+  const result = instantiateAnonymousType(c, t, constituentMapper, mappedAlias);
+  instantiations.set(hash, mapped, mappedAlias, 0, result);
+  return result;
+}
+
+function mapHomomorphicMappedUnion(
+  c: Checker,
+  type: Type,
+  t: MappedType,
+  typeParameters: readonly Type[],
+  typeVariable: Type,
+  mapper: TypeMapper,
+): Type {
+  if ((type.flags & TypeFlags.Never) !== 0) return type;
+  if ((type.flags & TypeFlags.Union) === 0)
+    return instantiateHomomorphicMappedConstituent(c, t, typeParameters, typeVariable, mapper, type);
+  const union = type as UnionType;
+  const origin = union.origin;
+  const types =
+    origin !== undefined && (origin.flags & TypeFlags.Union) !== 0 ? (origin as UnionType).types : union.types;
+  let mapped: Type[] | undefined;
+  for (let i = 0; i < types.length; i++) {
+    const s = types[i]!;
+    const m =
+      (s.flags & TypeFlags.Union) !== 0
+        ? mapHomomorphicMappedUnion(c, s, t, typeParameters, typeVariable, mapper)
+        : instantiateHomomorphicMappedConstituent(c, t, typeParameters, typeVariable, mapper, s);
+    if (mapped !== undefined) {
+      mapped.push(m);
+    } else if (m !== s) {
+      mapped = c.freeTypeLists.pop() ?? [];
+      for (let j = 0; j < i; j++) mapped.push(types[j]!);
+      mapped.push(m);
     }
-    const hash = typeListHash(mapped, mappedAlias, 0);
-    const cached = instantiations.get(hash, mapped, mappedAlias, 0);
-    if (cached !== undefined) return cached;
-    const result = instantiateAnonymousType(c, t, constituentMapper, mappedAlias);
-    instantiations.set(hash, mapped, mappedAlias, 0, result);
-    return result;
-  };
-  return instantiateConstituent;
+  }
+  if (mapped === undefined) return type;
+  const res = getUnionTypeEx(c, mapped, UnionReduction.Literal, undefined, undefined);
+  mapped.length = 0;
+  c.freeTypeLists.push(mapped);
+  return res;
 }
 
 export function instantiateMappedType(
@@ -1850,13 +2699,20 @@ export function instantiateMappedType(
   const typeVariable = getHomomorphicTypeVariable(c, t);
   if (typeVariable !== undefined) {
     const mappedTypeVariable = instantiateType(c, typeVariable, mapper);
-    if (typeVariable.id !== mappedTypeVariable.id)
-      return mapTypeWithAlias(
-        c,
-        getReducedType(c, mappedTypeVariable),
-        homomorphicMappedTypeInstantiator(c, t, typeParameters, typeVariable, mapper),
-        alias,
-      );
+    if (typeVariable.id !== mappedTypeVariable.id) {
+      const reduced = getReducedType(c, mappedTypeVariable);
+      if ((reduced.flags & TypeFlags.Union) !== 0 && alias !== undefined) {
+        const members = (reduced as UnionType).types;
+        const mapped = c.freeTypeLists.pop() ?? [];
+        for (let i = 0; i < members.length; i++)
+          mapped.push(instantiateHomomorphicMappedConstituent(c, t, typeParameters, typeVariable, mapper, members[i]!));
+        const res = getUnionTypeEx(c, mapped, UnionReduction.Literal, alias, undefined);
+        mapped.length = 0;
+        c.freeTypeLists.push(mapped);
+        return res;
+      }
+      return mapHomomorphicMappedUnion(c, reduced, t, typeParameters, typeVariable, mapper);
+    }
   }
   if (instantiateType(c, getConstraintTypeFromMappedType(c, t), mapper) === c.wildcardType) return c.wildcardType;
   return instantiateAnonymousType(c, t, mapper, alias);
@@ -2027,6 +2883,27 @@ function conditionalNode(root: ConditionalRoot): ConditionalTypeNode {
   return root.node as ConditionalTypeNode;
 }
 
+export function getConditionalTypeInstantiationCombined(
+  c: Checker,
+  t: ConditionalType,
+  m1: TypeMapper | undefined,
+  m2: TypeMapper,
+  forConstraint: boolean,
+  alias: TypeAlias | undefined,
+): Type {
+  if (m1 === undefined) return getConditionalTypeInstantiation(c, t, m2, forConstraint, alias);
+  const root = t.root;
+  const outer = root.outerTypeParameters;
+  if (outer.length === 0) return t;
+  const typeArguments = c.freeTypeLists.pop() ?? [];
+  for (let i = 0; i < outer.length; i++) {
+    const tp = outer[i]!;
+    const t1 = getMappedType(tp, m1);
+    typeArguments.push(t1 !== tp ? instantiateType(c, t1, m2) : getMappedType(tp, m2));
+  }
+  return getConditionalTypeInstantiationWithArgs(c, root, typeArguments, forConstraint, alias);
+}
+
 export function getConditionalTypeInstantiation(
   c: Checker,
   t: ConditionalType,
@@ -2035,9 +2912,20 @@ export function getConditionalTypeInstantiation(
   alias: TypeAlias | undefined,
 ): Type {
   const root = t.root;
-  if (root.outerTypeParameters.length === 0) return t;
+  const outer = root.outerTypeParameters;
+  if (outer.length === 0) return t;
   const typeArguments = c.freeTypeLists.pop() ?? [];
-  for (const tp of root.outerTypeParameters) typeArguments.push(mapper.map(tp));
+  for (let i = 0; i < outer.length; i++) typeArguments.push(mapper.map(outer[i]!));
+  return getConditionalTypeInstantiationWithArgs(c, root, typeArguments, forConstraint, alias);
+}
+
+function getConditionalTypeInstantiationWithArgs(
+  c: Checker,
+  root: ConditionalRoot,
+  typeArguments: Type[],
+  forConstraint: boolean,
+  alias: TypeAlias | undefined,
+): Type {
   const tag = forConstraint ? 1 : 0;
   const hash = typeListHash(typeArguments, alias, tag);
   let result = root.instantiations.get(hash, typeArguments, alias, tag);

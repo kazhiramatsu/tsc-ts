@@ -88,6 +88,7 @@ import {
   checkModuleDeclaration,
   checkTypeAliasDeclaration,
   checkTypeArgumentConstraintsOfReference,
+  runDeferredTypeArgumentChecks,
   checkTypeParameter,
   checkTypeParameterDeferred,
   checkTypeParameters,
@@ -165,6 +166,7 @@ export function checkSourceFile(c: Checker, file: SourceFile, checkUnused = fals
 
 function checkSourceFileWorker(c: Checker, file: SourceFile): void {
   c.fileBeingChecked = file;
+  if (c.deferredTypeArgChecks.size !== 0) runDeferredTypeArgumentChecks(c, file);
   // A huge file's statements are taken from a board other checkers take them from too (shared-statements.ts).
   const shared = c.sharedStatements;
   if (shared === undefined || !checkOwnStatements(c, shared, file, getStatements(file)!))

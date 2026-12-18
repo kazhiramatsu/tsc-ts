@@ -16,6 +16,7 @@ import {
   type Node,
 } from './ast.js';
 import { Diagnostics, type DiagnosticMessage, type MessageWithArgs, messageWithArgs } from './diagnostics.js';
+import { isFastMode } from './fast-mode.js';
 import { FileIncludeKind, FileIncludeReason, IncludeProcessor, ProcessingDiagnostic } from './file-include.js';
 import type { FileSystem } from './file-system.js';
 import { ModuleResolutionHost, Resolver, getAutomaticTypeDirectiveNames } from './module-resolution.js';
@@ -140,6 +141,8 @@ export class CompilerHost extends ModuleResolutionHost {
    * before it parses it; a host that walks the grammar of the parsed file reads it (parse-thread.ts).
    */
   loadingSourceFileMetadata: SourceFileMetadata | undefined = undefined;
+  /** Whether `.d.ts` interface/type-literal member bodies are parsed on demand (`--fast` + `skipLibCheck`). */
+  lazyDtsMembers = false;
 
   /** Parses a file, or returns `undefined` if it can't be read. */
   getSourceFile(
@@ -155,7 +158,11 @@ export class CompilerHost extends ModuleResolutionHost {
     // A file without a known extension (with allowNonTsExtensions) parses as TypeScript.
     const kind = getScriptKindFromFileName(fileName);
     const scriptKind = kind === ScriptKind.Unknown ? ScriptKind.TS : kind;
-    return parseSourceFile(fileName, text, new ParseOptions(path, scriptKind, externalModuleIndicatorOptions));
+    return parseSourceFile(
+      fileName,
+      text,
+      new ParseOptions(path, scriptKind, externalModuleIndicatorOptions, this.lazyDtsMembers),
+    );
   }
 
   /** The config of a referenced project, or `undefined` if it can't be read. */
@@ -600,9 +607,10 @@ function lazyDefaultLibrarySourceFile(
   options: ExternalModuleIndicatorOptions,
 ): SourceFile {
   const file = new SourceFile(fileName, path, text, options, new NodeList(0, 0, []), new Token(SyntaxKind.EndOfFile));
-  file.end = text.length;
-  file.endOfFileToken.pos = text.length;
-  file.endOfFileToken.end = text.length;
+  const len = text.length | 0;
+  file.end = len;
+  file.endOfFileToken.pos = len;
+  file.endOfFileToken.end = len;
   file.scriptKind = ScriptKind.TS;
   file.isDeclarationFile = true;
   file.identifierCount = domIdentifierCount;
@@ -651,8 +659,10 @@ export class FileLoader {
   private readonly subTasksAhead = new Map<string, SubTasksAhead>();
   /** Whether the work of the root tasks is queued (`startRootTasks`). */
   private rootTasksStarted = false;
-  /** Set while `walkAhead` runs: the walk stops at work that would parse a file not prepared yet. */
+  /** Set while `walkAhead` runs: the walk defers work that would parse a file not prepared yet. */
   private walkingAhead = false;
+  /** Work deferred during `walkAhead`, keyed by the unprepared file name it is waiting for. */
+  private readonly waitingByFile = new Map<string, ParseWork[]>();
   /**
    * Whether a file that parse threads prepared is loaded from what its thread found (its metadata
    * and resolutions). If not, only the parsed and bound file is taken, and this loader looks up the
@@ -679,6 +689,7 @@ export class FileLoader {
     this.lazyDefaultLibraries = lazyDefaultLibraries;
     const options = config.options;
     this.options = options;
+    host.lazyDtsMembers = isFastMode() && options.skipLibCheck === true && process.env.TSC_TS_LAZY_DTS === '1';
     this.defaultLibraryPath = getNormalizedAbsolutePath(host.defaultLibraryPath, host.currentDirectory);
     this.supportedExtensions = getSupportedExtensions(options);
     this.supportedExtensionsWithJson = getSupportedExtensionsWithJsonIfResolveJsonModule(options);
@@ -737,6 +748,15 @@ export class FileLoader {
     this.takeAhead(files);
     if (!this.rootTasksStarted && this.rootFilesAdded < this.config.fileNames.length) return;
     this.startRootTasks();
+    if (this.waitingByFile.size > 0) {
+      for (const prepared of files) {
+        const waiting = this.waitingByFile.get(prepared.fileName);
+        if (waiting !== undefined) {
+          this.waitingByFile.delete(prepared.fileName);
+          for (let i = waiting.length - 1; i >= 0; i--) this.work.push(waiting[i]!);
+        }
+      }
+    }
     this.walkingAhead = true;
     this.walk();
     this.walkingAhead = false;
@@ -745,6 +765,12 @@ export class FileLoader {
   load(): ProcessedFiles {
     this.addRootFiles(this.config.fileNames.length);
     this.startRootTasks();
+    if (this.waitingByFile.size > 0) {
+      for (const waiting of this.waitingByFile.values()) {
+        for (let i = waiting.length - 1; i >= 0; i--) this.work.push(waiting[i]!);
+      }
+      this.waitingByFile.clear();
+    }
     mark('loader roots added');
     this.walk();
     this.maybeParseLazyDefaultLibrary();
@@ -794,14 +820,23 @@ export class FileLoader {
     if (this.rootTasksStarted) return;
     this.rootTasksStarted = true;
     this.addLastRootTasks();
-    this.start(this.rootTasks, 0);
+    this.start(this.rootTasks, 0, true);
   }
 
   private walk(): void {
+    if (!this.walkingAhead) {
+      for (let work = this.work.pop(); work !== undefined; work = this.work.pop()) this.run(work);
+      return;
+    }
     for (let work = this.work.pop(); work !== undefined; work = this.work.pop()) {
-      if (this.walkingAhead && !this.elides(work) && this.parsesUnprepared(work.tasks[work.index], work.data)) {
-        this.work.push(work);
-        return;
+      if (!this.elides(work)) {
+        const missing = this.firstUnprepared(work.tasks[work.index], work.data);
+        if (missing !== undefined) {
+          let list = this.waitingByFile.get(missing);
+          if (list === undefined) this.waitingByFile.set(missing, (list = []));
+          list.push(work);
+          continue;
+        }
       }
       this.run(work);
     }
@@ -818,6 +853,7 @@ export class FileLoader {
     this.taskData.length = 0;
     this.taskDataByPath.clear();
     this.work.length = 0;
+    this.waitingByFile.clear();
     this.subTasksAhead.clear();
     this.referenceTasks.clear();
     this.paths.clear();
@@ -1123,9 +1159,39 @@ export class FileLoader {
 
   // ---- Loading
 
-  private start(tasks: ParseTask[], depth: number): void {
+  private start(tasks: ParseTask[], depth: number, reversePush = false): void {
     const taskData = this.taskData;
-    for (let i = 0; i < tasks.length; i++) {
+    const len = tasks.length;
+    if (reversePush) {
+      // Register data.first in forward order (preserving exact casing/identity precedence),
+      // then push onto the LIFO work stack in reverse so walkAhead pops root files first
+      // (already prepared by parse threads) and AutomaticTypes/libs last instead of stalling.
+      const datas: ParseTaskData[] = [];
+      const loadeds: boolean[] = [];
+      for (let i = 0; i < len; i++) {
+        const task = tasks[i]!;
+        let k = task.dataIndex;
+        if (k < 0) {
+          if (task.path === '') task.path = this.toPath(task.normalizedFilePath);
+          k = this.dataIndexOf(task.path);
+          task.dataIndex = k;
+        }
+        const data = taskData[k]!;
+        const loaded = data.queued;
+        if (!loaded) {
+          data.queued = true;
+          data.first = task;
+          data.tasks.set(task.normalizedFilePath, task);
+        }
+        datas.push(data);
+        loadeds.push(loaded);
+      }
+      for (let i = len - 1; i >= 0; i--) {
+        this.work.push(new ParseWork(tasks, i, datas[i]!, loadeds[i]!, depth));
+      }
+      return;
+    }
+    for (let i = 0; i < len; i++) {
       const task = tasks[i];
       // Sub-tasks built ahead have their paths and tasks.
       let k = task.dataIndex;
@@ -1140,6 +1206,15 @@ export class FileLoader {
         data.queued = true;
         data.first = task;
         data.tasks.set(task.normalizedFilePath, task);
+      } else if (
+        data.settled &&
+        data.first !== undefined &&
+        data.first.normalizedFilePath === task.normalizedFilePath &&
+        (data.packageId !== undefined || task.packageId === undefined) &&
+        (task.increaseDepth ? depth + 1 : depth) >= data.lowestDepth
+      ) {
+        task.loadedTask = data.first;
+        continue;
       }
       this.work.push(new ParseWork(tasks, i, data, loaded, depth));
     }
@@ -1214,14 +1289,16 @@ export class FileLoader {
   }
 
   /**
-   * Whether running the work of `task` (of `data`'s path) may parse a file that parse threads have not
-   * prepared yet: a task of the path not loaded yet, or `task`, a new casing.
+   * The first file name that running the work of `task` (of `data`'s path) would parse without a
+   * prepared file from parse threads, or `undefined` when all required files are prepared.
    */
-  private parsesUnprepared(task: ParseTask, data: ParseTaskData): boolean {
-    if (!data.tasks.has(task.normalizedFilePath) && !isPrepared(task.normalizedFilePath)) return true;
+  private firstUnprepared(task: ParseTask, data: ParseTaskData): string | undefined {
+    if (!data.tasks.has(task.normalizedFilePath) && !isPrepared(task.normalizedFilePath))
+      return task.normalizedFilePath;
     for (const other of data.tasks.values())
-      if (!other.loaded && !other.isForAutomaticTypeDirective && !isPrepared(other.normalizedFilePath)) return true;
-    return false;
+      if (!other.loaded && !other.isForAutomaticTypeDirective && !isPrepared(other.normalizedFilePath))
+        return other.normalizedFilePath;
+    return undefined;
   }
 
   private loadTask(task: ParseTask): void {
@@ -1344,7 +1421,11 @@ export class FileLoader {
     const options = this.lazyDomOptions;
     if (task === undefined || text === undefined || options === undefined) return;
     if (!this.needsLazyDefaultLibrary()) return;
-    task.file = parseSourceFile(task.normalizedFilePath, text, new ParseOptions(task.path, ScriptKind.TS, options));
+    task.file = parseSourceFile(
+      task.normalizedFilePath,
+      text,
+      new ParseOptions(task.path, ScriptKind.TS, options, this.host.lazyDtsMembers),
+    );
   }
 
   /** Whether a file that is not a shipped library uses or declares a name lib.dom.d.ts provides. */
@@ -1353,7 +1434,9 @@ export class FileLoader {
     const shipped = new Set<string>();
     for (const file of this.parsedLibraries) addGlobalNames(file, shipped);
     for (const name of dom) shipped.add(name);
+    const lazyDts = this.host.lazyDtsMembers;
     for (const file of this.nonLibraryFiles) {
+      if (lazyDts && file.isDeclarationFile) return true;
       if (file.libReferenceDirectives.length > 0) return true;
       // `import.meta` reaches members the default libraries add to the core `ImportMeta` interface
       // (lib.dom.d.ts declares `url` and `resolve`), without naming the interface. The parser sets

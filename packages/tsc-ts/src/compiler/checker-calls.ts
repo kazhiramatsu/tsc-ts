@@ -31,6 +31,8 @@ import {
   emptyNodeList,
 } from './ast.js';
 
+const emptyCallNodes: readonly Node[] = [];
+
 /** The arguments of a call as a list: the parsed list itself, or the nodes synthesized for it. */
 function argumentList(nodes: readonly Node[]): NodeList {
   return nodes.length === 0 ? emptyNodeList : new NodeList(-1, -1, nodes);
@@ -949,7 +951,7 @@ class CallState {
   isSingleNonGenericCandidate = false;
   /** The call is resolved while its own resolution is in progress. */
   recursiveResolution = false;
-  candidatesForArgumentError: Signature[] = [];
+  candidatesForArgumentError: Signature[] | undefined = undefined;
   candidateForArgumentArityError: Signature | undefined = undefined;
   candidateForTypeArgumentError: Signature | undefined = undefined;
 
@@ -962,11 +964,11 @@ class CallState {
 }
 
 function getCallTypeArguments(node: Node): readonly Node[] {
-  if (node.kind === SyntaxKind.JsxOpeningFragment || node.kind === SyntaxKind.Decorator) return [];
+  if (node.kind === SyntaxKind.JsxOpeningFragment || node.kind === SyntaxKind.Decorator) return emptyCallNodes;
   if (node.kind === SyntaxKind.CallExpression && (node as CallExpression).expression.kind === SyntaxKind.SuperKeyword)
-    return [];
+    return emptyCallNodes;
   const list = getTypeArgumentList(node);
-  return list !== undefined ? list.nodes : [];
+  return list !== undefined ? list.nodes : emptyCallNodes;
 }
 
 export function resolveCall(
@@ -978,8 +980,39 @@ export function resolveCall(
   headMessage: DiagnosticMessage | undefined,
 ): Signature {
   const typeArguments = getCallTypeArguments(node);
-  for (const t of typeArguments) checkSourceElement(c, t);
-  const candidates = reorderCandidates(c, signatures, callChainFlags);
+  for (let i = 0; i < typeArguments.length; i++) checkSourceElement(c, typeArguments[i]!);
+  if (signatures.length === 0) return c.unknownSignature;
+  // Fast path: single non-generic signature without call-chain flags or explicit type arguments.
+  // Avoids reorderCandidates, CallState, and candidatesForArgumentError allocations on the ~80% hit path.
+  if (signatures.length === 1 && callChainFlags === 0) {
+    const candidate = signatures[0]!;
+    if (candidate.typeParameters.length === 0 && typeArguments.length === 0) {
+      const args = getEffectiveCallArguments(c, node);
+      const callResolutionDepth = c.callResolutionDepth;
+      const callResolutionStack = c.callResolutionStack;
+      if (callResolutionDepth < callResolutionStack.length) callResolutionStack[callResolutionDepth] = node;
+      else callResolutionStack.push(node);
+      c.callResolutionDepth = callResolutionDepth + 1;
+      let argError = false;
+      if (hasCorrectArity(c, node, args, candidate)) {
+        if (isSignatureApplicable(c, node, args, candidate, c.assignableRelation, CheckMode.Normal, false, undefined)) {
+          c.callResolutionDepth = callResolutionDepth;
+          return candidate;
+        }
+        argError = true;
+      }
+      c.callResolutionDepth = callResolutionDepth;
+      const s = new CallState(node, typeArguments, args, signatures);
+      s.isSingleNonGenericCandidate = true;
+      if (argError) s.candidatesForArgumentError = [candidate];
+      const result = getCandidateForOverloadFailure(c, node, s.candidates, s.args, checkMode);
+      c.resolvedSignatures.set(node.id, result);
+      reportCallResolutionErrors(c, s, signatures, headMessage);
+      return result;
+    }
+  }
+  const candidates =
+    signatures.length === 1 && callChainFlags === 0 ? signatures : reorderCandidates(c, signatures, callChainFlags);
   if (candidates.length === 0) return c.unknownSignature;
   const s = new CallState(node, typeArguments, getEffectiveCallArguments(c, node), candidates);
   // Context-sensitive arguments are excluded from a first inference and applicability pass, then
@@ -1068,7 +1101,7 @@ function getOptionalCallSignature(c: Checker, signature: Signature, callChainFla
 }
 
 function chooseOverload(c: Checker, s: CallState, relation: Relation): Signature | undefined {
-  s.candidatesForArgumentError = [];
+  s.candidatesForArgumentError = undefined;
   s.candidateForArgumentArityError = undefined;
   s.candidateForTypeArgumentError = undefined;
   if (s.isSingleNonGenericCandidate) {
@@ -1131,7 +1164,8 @@ function chooseOverload(c: Checker, s: CallState, relation: Relation): Signature
       }
     } else checkCandidate = candidate;
     if (!isSignatureApplicable(c, s.node, s.args, checkCandidate, relation, s.argCheckMode, false, undefined)) {
-      s.candidatesForArgumentError.push(checkCandidate);
+      if (s.candidatesForArgumentError === undefined) s.candidatesForArgumentError = [checkCandidate];
+      else s.candidatesForArgumentError.push(checkCandidate);
       continue;
     }
     if (s.argCheckMode !== CheckMode.Normal) {
@@ -1153,11 +1187,11 @@ function chooseOverload(c: Checker, s: CallState, relation: Relation): Signature
         }
       }
       if (!isSignatureApplicable(c, s.node, s.args, checkCandidate, relation, s.argCheckMode, false, undefined)) {
-        s.candidatesForArgumentError.push(checkCandidate);
+        if (s.candidatesForArgumentError === undefined) s.candidatesForArgumentError = [checkCandidate];
+        else s.candidatesForArgumentError.push(checkCandidate);
         continue;
       }
     }
-    s.candidates[candidateIndex] = checkCandidate;
     return checkCandidate;
   }
   return undefined;
@@ -1600,7 +1634,6 @@ function pickLongestCandidateSignature(
     );
     instantiated = createSignatureInstantiation(c, candidate, typeArgumentTypes);
   }
-  candidates[bestIndex] = instantiated;
   return instantiated;
 }
 
@@ -1723,17 +1756,18 @@ function reportCallResolutionErrors(
   signatures: Signature[],
   headMessage: DiagnosticMessage | undefined,
 ): void {
-  if (s.candidatesForArgumentError.length !== 0) {
-    const last = s.candidatesForArgumentError[s.candidatesForArgumentError.length - 1]!;
+  const errCandidates = s.candidatesForArgumentError;
+  if (errCandidates !== undefined && errCandidates.length !== 0) {
+    const last = errCandidates[errCandidates.length - 1]!;
     const diagnostics: Diagnostic[] = [];
     isSignatureApplicable(c, s.node, s.args, last, c.assignableRelation, CheckMode.Normal, true, diagnostics);
     for (let diagnostic of diagnostics) {
-      if (s.candidatesForArgumentError.length > 1) {
+      if (errCandidates.length > 1) {
         diagnostic = chainDiagnostic(diagnostic, Diagnostics.The_last_overload_gave_the_following_error);
         diagnostic = chainDiagnostic(diagnostic, Diagnostics.No_overload_matches_this_call);
       }
       if (headMessage !== undefined) diagnostic = chainDiagnostic(diagnostic, headMessage);
-      if (last.declaration !== undefined && s.candidatesForArgumentError.length > 1)
+      if (last.declaration !== undefined && errCandidates.length > 1)
         diagnostic.addRelatedInfo(
           createDiagnosticForNode(last.declaration, Diagnostics.The_last_overload_is_declared_here, []),
         );
@@ -1775,7 +1809,7 @@ function addImplementationSuccessElaboration(
   const localState = new CallState(s.node, s.typeArguments, s.args, [candidate]);
   localState.argCheckMode = s.argCheckMode;
   localState.isSingleNonGenericCandidate = candidate.typeParameters.length === 0;
-  localState.candidatesForArgumentError = s.candidatesForArgumentError.slice();
+  localState.candidatesForArgumentError = s.candidatesForArgumentError?.slice();
   localState.candidateForArgumentArityError = s.candidateForArgumentArityError;
   localState.candidateForTypeArgumentError = s.candidateForTypeArgumentError;
   if (chooseOverload(c, localState, c.assignableRelation) !== undefined)

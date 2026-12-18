@@ -46,7 +46,13 @@ export interface ThreadDrivers {
 export type ThreadSpawn = (data: ThreadData, together?: boolean) => Worker;
 
 /** The `workerData` of a thread of tsc-ts. */
-export type ThreadData = CheckerThreadData | EmitThreadData | ParseThreadData | ReferenceThreadData;
+export type ThreadData = CheckerThreadData | CheckWaitThreadData | EmitThreadData | ParseThreadData | ReferenceThreadData;
+
+export interface CheckWaitThreadData {
+  readonly kind: 'check-wait';
+  readonly args: readonly string[];
+  readonly totalChars: number;
+}
 
 export interface CheckerThreadData {
   readonly kind: 'check';
@@ -108,6 +114,7 @@ export function startThreads(
   args: readonly string[],
   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
   scope: (<T>(work: () => T) => T) | undefined = undefined,
+  prewarm: boolean = false,
 ): void {
   parallelCheck.writer = drivers.outputWriter();
   // Where the threads of one kind can be started together (`together`), the parse threads and the
@@ -116,6 +123,74 @@ export function startThreads(
   parallelParse.together = together;
   if (process.env.TSC_TS_ARENA !== '0') parallelParse.scope = scope;
   const unstarted = together !== undefined;
+  const warmCheckers: Worker[] = [];
+  if (prewarm && sharesPublishedGraphs) {
+    parallelParse.recycle = (workers) => {
+      for (const w of workers) {
+        w.unref();
+        warmCheckers.push(w);
+      }
+    };
+    parallelCheck.prewarm = (count, totalChars) => {
+      const need = count - warmCheckers.length;
+      if (need <= 0) return;
+      const batch: Worker[] = [];
+      for (let i = 0; i < need; i++) {
+        batch.push(spawn({ kind: 'check-wait', args, totalChars }, unstarted));
+      }
+      if (together !== undefined) together(batch);
+      for (const w of batch) {
+        w.unref();
+        warmCheckers.push(w);
+      }
+    };
+    parallelCheck.takeWarm = (
+      program,
+      index,
+      counter,
+      order,
+      nodeIds,
+      symbolIds,
+      reserved,
+      emits,
+      emitKinds,
+      checking,
+      units,
+      globalsInFileDiagnostics,
+      sharing,
+      statements,
+    ) => {
+      const worker = warmCheckers.pop();
+      if (worker === undefined) return undefined;
+      worker.ref();
+      worker.postMessage({
+        kind: 'check',
+        program,
+        args,
+        index,
+        counter,
+        order,
+        nodeIds,
+        symbolIds,
+        reserved,
+        emits,
+        emitKinds,
+        checking,
+        units,
+        globalsInFileDiagnostics,
+        reportFormat: formattedReports.format,
+        sharing,
+        statements,
+      });
+      return worker;
+    };
+    parallelCheck.drainWarm = () => {
+      while (warmCheckers.length > 0) {
+        const w = warmCheckers.pop()!;
+        w.postMessage(null);
+      }
+    };
+  }
   parallelCheck.spawn = (
     program,
     index,
@@ -187,7 +262,26 @@ export function runThread(data: ThreadData, drivers: ThreadDrivers): void {
     case 'check':
       runCheckerThread(data, drivers);
       break;
+    case 'check-wait':
+      runCheckWaitThread(data, drivers);
+      break;
   }
+}
+
+/** A pre-warmed checker thread waiting for its CheckerThreadData via postMessage. */
+// oxfmt-ignore
+function runCheckWaitThread(data: CheckWaitThreadData, drivers: ThreadDrivers): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+  const fastArg = parseFastArg(data.args);
+  if (fastArg !== undefined) setFastMode(fastArg);
+  const port = parentPort!;
+  // oxfmt-ignore
+  port.on('message', (message: unknown) => { // scriptc-allow SC6107 the value crosses the worker boundary untyped
+    if (message === null || message === undefined) {
+      port.close();
+      return;
+    }
+    runCheckerThread(message as CheckerThreadData, drivers);
+  });
 }
 
 /** A reference thread (incremental.ts): compares the references of the program's files with its old state. */
@@ -301,14 +395,28 @@ function runParseThread(job: ParseThreadData, drivers: ThreadDrivers): void { //
   shareSymbolIds(new Int32Array(job.counter, 4, 1));
   assignSymbolIdsAtCreation();
   // The command line comes from the main thread: native worker threads don't inherit process.argv.
-  const thread = drivers.parseThreadOfCommandLine(job.args, job.configFileName);
+  let thread = drivers.parseThreadOfCommandLine(job.args, job.configFileName);
   mark('project read');
+  let standby = false;
   const port = parentPort!;
 // oxfmt-ignore
   port.on('message', (message: unknown) => { // scriptc-allow SC6107 the value crosses the worker boundary untyped
 
+    if (standby) {
+      if (message === null || message === undefined) {
+        port.close();
+        return;
+      }
+      runCheckerThread(message as CheckerThreadData, drivers);
+      return;
+    }
     const chunk = message as LoadMessage;
-    if (chunk.stop) {
+    if (chunk.recycle) {
+      thread = undefined;
+      shareNodeIds(undefined);
+      shareSymbolIds(undefined);
+      standby = true;
+    } else if (chunk.stop) {
       port.close();
     }
     // The main thread read the project, so this one can too; if not, the program's FileLoader

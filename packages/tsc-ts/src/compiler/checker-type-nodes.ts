@@ -132,23 +132,28 @@ export function getTypeFromTypeNode(c: Checker, node: Node): Type {
 function getConditionalFlowTypeOfType(c: Checker, t: Type, start: Node): Type {
   let constraints: Type[] | undefined;
   let covariant = true;
+  const tFlags = t.flags;
+  const isTypeVar = (tFlags & TypeFlags.TypeVariable) !== 0;
+  const isTypeParam = (tFlags & TypeFlags.TypeParameter) !== 0;
   for (let node: Node | undefined = start; node !== undefined && !isStatementLike(node); node = node.parent) {
     const parent: Node | undefined = node.parent;
     if (parent === undefined) break;
+    const pk = parent.kind;
     // Only parameter positions flip variance; `keyof` is mostly used invariantly in indexed accesses.
-    if (parent.kind === SyntaxKind.Parameter) covariant = !covariant;
-    // Type variables always substitute, as even contravariant positions may rely on their constraints.
-    if (
-      (covariant || (t.flags & TypeFlags.TypeVariable) !== 0) &&
-      parent.kind === SyntaxKind.ConditionalType &&
+    if (pk === SyntaxKind.Parameter) {
+      covariant = !covariant;
+    } else if (
+      pk === SyntaxKind.ConditionalType &&
+      (covariant || isTypeVar) &&
       node === (parent as ConditionalTypeNode).trueType
     ) {
+      // Type variables always substitute, as even contravariant positions may rely on their constraints.
       const conditional = parent as ConditionalTypeNode;
       const constraint = getImpliedConstraint(c, t, conditional.checkType, conditional.extendsType);
       if (constraint !== undefined) (constraints ??= []).push(constraint);
     } else if (
-      (t.flags & TypeFlags.TypeParameter) !== 0 &&
-      parent.kind === SyntaxKind.MappedType &&
+      pk === SyntaxKind.MappedType &&
+      isTypeParam &&
       (parent as MappedTypeNode).nameType === undefined &&
       node === (parent as MappedTypeNode).type
     ) {

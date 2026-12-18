@@ -55,17 +55,41 @@ function hasWildcard(text: string): boolean {
  * file calls answer from (garnet's `__garnet_node.prefetchDirs`): the walk below then reads them from memory,
  * in the same order.
  */
-const hostPrefetch: ((directories: string[]) => void) | undefined = (
-  globalThis as { __garnet_node?: { prefetchDirs?: (directories: string[]) => void } }
+const hostPrefetch: ((directories: string[], maxDepth?: number, skipDirs?: string[]) => void) | undefined = (
+  globalThis as { __garnet_node?: { prefetchDirs?: (directories: string[], maxDepth?: number, skipDirs?: string[]) => void } }
 ).__garnet_node?.prefetchDirs;
 
 /** A directory the host refuses to read ahead (a name it cannot pass on) is read by the walk, which answers for it. */
-function prefetchDirectories(directories: string[]): void {
+function prefetchDirectories(directories: string[], maxDepth?: number, skipDirs?: string[]): void {
   try {
-    hostPrefetch!(directories);
+    hostPrefetch!(directories, maxDepth, skipDirs);
   } catch {
     // Read by the walk.
   }
+}
+
+/** Extracts directory paths or trailing basenames from tsconfig excludes so prefetch skips excluded subtrees. */
+function prefetchSkipDirs(absolutePath: string, excludes: readonly string[]): string[] | undefined {
+  if (excludes.length === 0) return undefined;
+  const skips: string[] = [];
+  for (let i = 0; i < excludes.length; i++) {
+    let raw = normalizePath(excludes[i]!);
+    while (raw.endsWith('/**') || raw.endsWith('/*')) raw = raw.slice(0, raw.lastIndexOf('/'));
+    while (raw.length > 1 && raw.endsWith('/')) raw = raw.slice(0, -1);
+    if (raw.length === 0) continue;
+    if (!hasWildcard(raw)) {
+      const lastSlash = raw.lastIndexOf('/');
+      const tail = lastSlash >= 0 ? raw.slice(lastSlash + 1) : raw;
+      if (tail.indexOf('.') < 0) skips.push(combinePaths(absolutePath, raw));
+    } else {
+      const lastSlash = raw.lastIndexOf('/');
+      if (lastSlash >= 0) {
+        const tail = raw.slice(lastSlash + 1);
+        if (tail.length > 0 && !hasWildcard(tail) && tail.indexOf('.') < 0) skips.push(tail);
+      }
+    }
+  }
+  return skips.length > 0 ? skips : undefined;
 }
 
 /** Files under `path` with one of `extensions` matched by `includes` and not `excludes`, grouped by the first matching include. */
@@ -91,10 +115,10 @@ export function readDirectory(
     onMatch,
   );
   const basePaths = getBasePaths(path, includes, caseSensitive);
-  if (hostPrefetch !== undefined && basePaths.length >= 4) {
+  if (hostPrefetch !== undefined && basePaths.length >= 1) {
     const roots: string[] = [];
     for (const basePath of basePaths) roots.push(combinePaths(currentDirectory, basePath));
-    prefetchDirectories(roots);
+    prefetchDirectories(roots, 8, prefetchSkipDirs(absolutePath, excludes));
   }
   for (const basePath of basePaths) {
     visitor.visit(basePath, combinePaths(currentDirectory, basePath), depth, '');
@@ -591,6 +615,7 @@ function isPackageFolder(text: string, start: number, end: number): boolean {
 class GlobMatcher {
   readonly includes: GlobPattern[] = [];
   private readonly excludes: GlobPattern[] = [];
+  readonly hasExcludes: boolean;
   /** Include specs were given, even if none compiled. */
   private readonly hadIncludes: boolean;
 
@@ -602,6 +627,7 @@ class GlobMatcher {
     usage: MatchUsage,
   ) {
     this.hadIncludes = includeSpecs.length > 0;
+    this.hasExcludes = excludeSpecs.length > 0;
     for (const spec of includeSpecs) {
       const pattern = GlobPattern.compile(spec, basePath, usage, caseSensitive);
       if (pattern !== undefined) this.includes.push(pattern);
@@ -678,8 +704,9 @@ class GlobVisitor {
     }
 
     const directories = entries.directories;
-    if (hostPrefetch !== undefined && directories.length >= 4) {
-      // The subdirectories the walk enters, read ahead together, then entered in the same order.
+    if (hostPrefetch !== undefined && (directories.length >= 2 || (this.visited.size === 1 && directories.length === 1))) {
+      // The subdirectories the walk enters (already filtered by includes/excludes), read ahead together,
+      // then entered in the same order.
       const matched: string[] = [];
       const matchedPaths: string[] = [];
       for (const directory of directories) {
@@ -687,7 +714,9 @@ class GlobVisitor {
         matched.push(directory);
         matchedPaths.push(absolutePrefix + directory);
       }
-      if (matchedPaths.length >= 4) prefetchDirectories(matchedPaths);
+      if (matchedPaths.length >= 2 || (this.visited.size === 1 && matchedPaths.length === 1)) {
+        prefetchDirectories(matchedPaths, this.directoryMatcher.hasExcludes ? 1 : 4);
+      }
       const symlinks = entries.symlinks;
       for (let i = 0; i < matched.length; i++) {
         const directory = matched[i]!;

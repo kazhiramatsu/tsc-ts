@@ -87,6 +87,8 @@ export const enum NodeFlags {
   PossiblyContainsDeprecatedTag = 1 << 26,
   Unreachable = 1 << 27,
   ReparserTransformedLiteral = 1 << 28,
+  /** InterfaceDeclaration or TypeLiteralNode in a `.d.ts` file whose `{ ... }` members are parsed on demand (`--fast`). */
+  DeferredMembers = 1 << 29,
 
   BlockScoped = Let | Const | Using,
   Constant = Const | Using,
@@ -474,11 +476,19 @@ export class ParseOptions {
   /** Defaults to the kind implied by the file extension. */
   readonly scriptKind: ScriptKind;
   readonly externalModuleIndicatorOptions: ExternalModuleIndicatorOptions;
+  /** Skip parsing `.d.ts` interface and type-literal member bodies until first checked (`--fast`). */
+  readonly lazyDtsMembers: boolean;
 
-  constructor(path: string, scriptKind: ScriptKind, externalModuleIndicatorOptions: ExternalModuleIndicatorOptions) {
+  constructor(
+    path: string,
+    scriptKind: ScriptKind,
+    externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
+    lazyDtsMembers = false,
+  ) {
     this.path = path;
     this.scriptKind = scriptKind;
     this.externalModuleIndicatorOptions = externalModuleIndicatorOptions;
+    this.lazyDtsMembers = lazyDtsMembers;
   }
 }
 
@@ -10597,13 +10607,8 @@ export function getQuestionToken(node: Node): Node | undefined {
 }
 
 export function getText(node: Node): string {
+  if (node.kind === SyntaxKind.Identifier) return (node as Identifier).text;
   switch (node.kind) {
-    case SyntaxKind.Identifier:
-      if (node instanceof Identifier) {
-        const holder: Identifier = node;
-        return holder.text;
-      }
-      break;
     case SyntaxKind.PrivateIdentifier:
       if (node instanceof PrivateIdentifier) {
         const holder: PrivateIdentifier = node;

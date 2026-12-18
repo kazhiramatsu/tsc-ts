@@ -164,6 +164,7 @@ import {
   getExports,
   getMembers,
   getSymbolId,
+  hasDeclaration,
   InternalSymbolName,
   internalSymbolNamePrefix,
   Symbol,
@@ -189,100 +190,101 @@ export const enum ContainerFlags {
   PropagatesThisKeyword = 1 << 9,
 }
 
-export function getContainerFlags(node: Node): ContainerFlags {
-  switch (node.kind) {
-    case SyntaxKind.ClassExpression:
-    case SyntaxKind.ClassDeclaration:
-    case SyntaxKind.EnumDeclaration:
-    case SyntaxKind.ObjectLiteralExpression:
-    case SyntaxKind.TypeLiteral:
-    case SyntaxKind.JsxAttributes:
-      return ContainerFlags.IsContainer;
-    case SyntaxKind.InterfaceDeclaration:
-      return ContainerFlags.IsContainer | ContainerFlags.IsInterface;
-    case SyntaxKind.ModuleDeclaration:
-    case SyntaxKind.TypeAliasDeclaration:
-    case SyntaxKind.JSTypeAliasDeclaration:
-    case SyntaxKind.MappedType:
-    case SyntaxKind.IndexSignature:
-      return ContainerFlags.IsContainer | ContainerFlags.HasLocals;
-    case SyntaxKind.SourceFile:
-      return ContainerFlags.IsContainer | ContainerFlags.IsControlFlowContainer | ContainerFlags.HasLocals;
-    case SyntaxKind.GetAccessor:
-    case SyntaxKind.SetAccessor:
-    case SyntaxKind.MethodDeclaration:
-      if (isObjectLiteralOrClassExpressionMethodOrAccessor(node))
-        return (
-          ContainerFlags.IsContainer |
-          ContainerFlags.IsControlFlowContainer |
-          ContainerFlags.HasLocals |
-          ContainerFlags.IsFunctionLike |
-          ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor |
-          ContainerFlags.IsThisContainer
-        );
-      return functionContainerFlags;
-    case SyntaxKind.Constructor:
-    case SyntaxKind.FunctionDeclaration:
-    case SyntaxKind.ClassStaticBlockDeclaration:
-      return functionContainerFlags;
-    case SyntaxKind.MethodSignature:
-    case SyntaxKind.CallSignature:
-    case SyntaxKind.FunctionType:
-    case SyntaxKind.ConstructSignature:
-    case SyntaxKind.ConstructorType:
-      return (
-        ContainerFlags.IsContainer |
-        ContainerFlags.IsControlFlowContainer |
-        ContainerFlags.HasLocals |
-        ContainerFlags.IsFunctionLike |
-        ContainerFlags.PropagatesThisKeyword
-      );
-    case SyntaxKind.FunctionExpression:
-      return (
-        ContainerFlags.IsContainer |
-        ContainerFlags.IsControlFlowContainer |
-        ContainerFlags.HasLocals |
-        ContainerFlags.IsFunctionLike |
-        ContainerFlags.IsFunctionExpression |
-        ContainerFlags.IsThisContainer
-      );
-    case SyntaxKind.ArrowFunction:
-      return (
-        ContainerFlags.IsContainer |
-        ContainerFlags.IsControlFlowContainer |
-        ContainerFlags.HasLocals |
-        ContainerFlags.IsFunctionLike |
-        ContainerFlags.IsFunctionExpression |
-        ContainerFlags.PropagatesThisKeyword
-      );
-    case SyntaxKind.ModuleBlock:
-      return ContainerFlags.IsControlFlowContainer;
-    case SyntaxKind.PropertyDeclaration:
-      return getInitializer(node) !== undefined
-        ? ContainerFlags.IsControlFlowContainer | ContainerFlags.IsThisContainer
-        : ContainerFlags.None;
-    case SyntaxKind.CatchClause:
-    case SyntaxKind.ForStatement:
-    case SyntaxKind.ForInStatement:
-    case SyntaxKind.ForOfStatement:
-    case SyntaxKind.CaseBlock:
-      return ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals;
-    case SyntaxKind.Block: {
-      const parent = node.parent!;
-      return isFunctionLike(parent) || parent.kind === SyntaxKind.ClassStaticBlockDeclaration
-        ? ContainerFlags.None
-        : ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals;
-    }
-  }
-  return ContainerFlags.None;
-}
-
 const functionContainerFlags =
   ContainerFlags.IsContainer |
   ContainerFlags.IsControlFlowContainer |
   ContainerFlags.HasLocals |
   ContainerFlags.IsFunctionLike |
   ContainerFlags.IsThisContainer;
+
+const containerFlagsDynamic = 0xffff;
+
+const containerFlagsByKind = ((): Uint16Array => {
+  const t = new Uint16Array(SyntaxKind.Count);
+  const sigFlags =
+    ContainerFlags.IsContainer |
+    ContainerFlags.IsControlFlowContainer |
+    ContainerFlags.HasLocals |
+    ContainerFlags.IsFunctionLike |
+    ContainerFlags.PropagatesThisKeyword;
+  const blockScoped = ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.ClassExpression] = ContainerFlags.IsContainer;
+  t[SyntaxKind.ClassDeclaration] = ContainerFlags.IsContainer;
+  t[SyntaxKind.EnumDeclaration] = ContainerFlags.IsContainer;
+  t[SyntaxKind.ObjectLiteralExpression] = ContainerFlags.IsContainer;
+  t[SyntaxKind.TypeLiteral] = ContainerFlags.IsContainer;
+  t[SyntaxKind.JsxAttributes] = ContainerFlags.IsContainer;
+  t[SyntaxKind.InterfaceDeclaration] = ContainerFlags.IsContainer | ContainerFlags.IsInterface;
+  t[SyntaxKind.ModuleDeclaration] = ContainerFlags.IsContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.TypeAliasDeclaration] = ContainerFlags.IsContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.JSTypeAliasDeclaration] = ContainerFlags.IsContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.MappedType] = ContainerFlags.IsContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.IndexSignature] = ContainerFlags.IsContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.SourceFile] =
+    ContainerFlags.IsContainer | ContainerFlags.IsControlFlowContainer | ContainerFlags.HasLocals;
+  t[SyntaxKind.Constructor] = functionContainerFlags;
+  t[SyntaxKind.FunctionDeclaration] = functionContainerFlags;
+  t[SyntaxKind.ClassStaticBlockDeclaration] = functionContainerFlags;
+  t[SyntaxKind.MethodSignature] = sigFlags;
+  t[SyntaxKind.CallSignature] = sigFlags;
+  t[SyntaxKind.FunctionType] = sigFlags;
+  t[SyntaxKind.ConstructSignature] = sigFlags;
+  t[SyntaxKind.ConstructorType] = sigFlags;
+  t[SyntaxKind.FunctionExpression] =
+    ContainerFlags.IsContainer |
+    ContainerFlags.IsControlFlowContainer |
+    ContainerFlags.HasLocals |
+    ContainerFlags.IsFunctionLike |
+    ContainerFlags.IsFunctionExpression |
+    ContainerFlags.IsThisContainer;
+  t[SyntaxKind.ArrowFunction] =
+    ContainerFlags.IsContainer |
+    ContainerFlags.IsControlFlowContainer |
+    ContainerFlags.HasLocals |
+    ContainerFlags.IsFunctionLike |
+    ContainerFlags.IsFunctionExpression |
+    ContainerFlags.PropagatesThisKeyword;
+  t[SyntaxKind.ModuleBlock] = ContainerFlags.IsControlFlowContainer;
+  t[SyntaxKind.CatchClause] = blockScoped;
+  t[SyntaxKind.ForStatement] = blockScoped;
+  t[SyntaxKind.ForInStatement] = blockScoped;
+  t[SyntaxKind.ForOfStatement] = blockScoped;
+  t[SyntaxKind.CaseBlock] = blockScoped;
+  t[SyntaxKind.GetAccessor] = containerFlagsDynamic;
+  t[SyntaxKind.SetAccessor] = containerFlagsDynamic;
+  t[SyntaxKind.MethodDeclaration] = containerFlagsDynamic;
+  t[SyntaxKind.PropertyDeclaration] = containerFlagsDynamic;
+  t[SyntaxKind.Block] = containerFlagsDynamic;
+  return t;
+})();
+
+export function getContainerFlags(node: Node): ContainerFlags {
+  const kind = node.kind;
+  const f = containerFlagsByKind[kind]!;
+  if (f !== containerFlagsDynamic) return f as ContainerFlags;
+  if (kind === SyntaxKind.Block) {
+    const parent = node.parent!;
+    return isFunctionLike(parent) || parent.kind === SyntaxKind.ClassStaticBlockDeclaration
+      ? ContainerFlags.None
+      : ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals;
+  }
+  if (kind === SyntaxKind.PropertyDeclaration) {
+    return getInitializer(node) !== undefined
+      ? ContainerFlags.IsControlFlowContainer | ContainerFlags.IsThisContainer
+      : ContainerFlags.None;
+  }
+  if (isObjectLiteralOrClassExpressionMethodOrAccessor(node)) {
+    return (
+      ContainerFlags.IsContainer |
+      ContainerFlags.IsControlFlowContainer |
+      ContainerFlags.HasLocals |
+      ContainerFlags.IsFunctionLike |
+      ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor |
+      ContainerFlags.IsThisContainer
+    );
+  }
+  return functionContainerFlags;
+}
 
 /** A label in scope for `break` and `continue`. */
 class ActiveLabel {
@@ -322,6 +324,43 @@ export function bindSourceFile(file: SourceFile): void {
   binder.bindDeferredExpandoAssignments(binder.expandoAssignments);
   file.symbolCount = binder.symbolCount;
   file.isBound = true;
+}
+
+// Reused thread-local binder for lazily materialized `.d.ts` interface/type-literal members (`--fast`).
+let lazyDtsBinder: Binder | undefined;
+let lazyDtsBinderFile: SourceFile | undefined;
+
+/**
+ * Binds lazily parsed members of a `.d.ts` `InterfaceDeclaration` or `TypeLiteralNode` into
+ * `targetMembers` without mutating `decl`, its symbol, or `file` (all of which may be frozen).
+ */
+export function bindDeferredTypeMembers(
+  file: SourceFile,
+  decl: Node,
+  parentSymbol: Symbol,
+  members: readonly Node[],
+  targetMembers: SymbolTable,
+): void {
+  let binder = lazyDtsBinder;
+  if (binder === undefined || lazyDtsBinderFile !== file) {
+    binder = new Binder(file);
+    lazyDtsBinder = binder;
+    lazyDtsBinderFile = file;
+  }
+  binder.container = decl;
+  binder.blockScopeContainer = decl;
+  binder.thisContainer = undefined;
+  binder.lastContainer = undefined;
+  binder.currentFlow = binder.unreachableFlow;
+  binder.seenParseError = false;
+  binder.deferredContainer = decl;
+  binder.deferredMembers = targetMembers;
+  binder.deferredParentSymbol = parentSymbol;
+  for (let i = 0; i < members.length; i++) binder.bind(members[i]!);
+  binder.deferredContainer = undefined;
+  binder.deferredMembers = undefined;
+  binder.deferredParentSymbol = undefined;
+  binder.lastContainer = undefined;
 }
 
 /** The name of a private member `#description` of the class with symbol `containingClassSymbol`. */
@@ -394,6 +433,10 @@ class Binder extends NodeVisitor {
   readonly expandoAssignments: ExpandoAssignment[];
   /** For the module instance states of the file's module declarations (`getModuleInstanceState`). */
   private readonly statementsByName: StatementsByName;
+  /** When lazily binding deferred `.d.ts` type members, redirect writes for `deferredContainer` to `deferredMembers`. */
+  deferredContainer: Node | undefined = undefined;
+  deferredMembers: SymbolTable | undefined = undefined;
+  deferredParentSymbol: Symbol | undefined = undefined;
 
   constructor(file: SourceFile) {
     super();
@@ -473,15 +516,23 @@ class Binder extends NodeVisitor {
     isReplaceableByMethod: boolean,
     isComputedName: boolean,
   ): Symbol {
-    const isDefaultExport =
-      hasSyntacticModifier(node, ModifierFlags.Default) ||
-      (node.kind === SyntaxKind.ExportSpecifier && moduleExportNameIsDefault(getName(node)!));
     // The exported symbol of `export default function/class` is always named "default".
-    const name = isComputedName
-      ? InternalSymbolName.Computed
-      : isDefaultExport && parent !== undefined
-        ? InternalSymbolName.Default
-        : this.getDeclarationName(node);
+    // Defer `hasSyntacticModifier(..., ModifierFlags.Default)` when `parent === undefined` (all local
+    // and top-level non-exported declarations) unless a duplicate diagnostic actually needs it.
+    let defaultChecked = false;
+    let isDefaultExport = false;
+    let name: string;
+    if (isComputedName) {
+      name = InternalSymbolName.Computed;
+    } else if (parent !== undefined) {
+      defaultChecked = true;
+      isDefaultExport =
+        hasSyntacticModifier(node, ModifierFlags.Default) ||
+        (node.kind === SyntaxKind.ExportSpecifier && moduleExportNameIsDefault(getName(node)!));
+      name = isDefaultExport ? InternalSymbolName.Default : this.getDeclarationName(node);
+    } else {
+      name = this.getDeclarationName(node);
+    }
     let symbol: Symbol | undefined;
     if (name === InternalSymbolName.Missing) symbol = this.newSymbol(SymbolFlags.None, InternalSymbolName.Missing);
     else {
@@ -489,7 +540,7 @@ class Binder extends NodeVisitor {
       // existing symbol gets errors on each declaration, and `node` gets a symbol of its own.
       // A JavaScript constructor property (`isReplaceableByMethod`) always loses a conflict,
       // which allows `this.method = this.method.bind(this)`.
-      symbol = symbolTable.get(name);
+      symbol = symbolTable.size !== 0 ? symbolTable.get(name) : undefined;
       if (symbol === undefined) {
         symbol = this.newSymbol(SymbolFlags.None, name);
         symbolTable.set(name, symbol);
@@ -507,6 +558,11 @@ class Binder extends NodeVisitor {
           )
         ) {
           // Assignment declarations merge with variables whatever their other flags.
+          if (!defaultChecked) {
+            isDefaultExport =
+              hasSyntacticModifier(node, ModifierFlags.Default) ||
+              (node.kind === SyntaxKind.ExportSpecifier && moduleExportNameIsDefault(getName(node)!));
+          }
           this.reportDuplicate(symbol, node, includes, isDefaultExport);
           symbol = this.newSymbol(SymbolFlags.None, name);
         }
@@ -724,6 +780,14 @@ class Binder extends NodeVisitor {
       case SyntaxKind.ObjectLiteralExpression:
       case SyntaxKind.InterfaceDeclaration:
       case SyntaxKind.JsxAttributes: {
+        if (container === this.deferredContainer)
+          return this.declareSymbol(
+            this.deferredMembers!,
+            this.deferredParentSymbol,
+            node,
+            symbolFlags,
+            symbolExcludes,
+          );
         const containerSymbol = getSymbol(container);
         return this.declareSymbol(getMembers(containerSymbol!), containerSymbol, node, symbolFlags, symbolExcludes);
       }
@@ -762,7 +826,7 @@ class Binder extends NodeVisitor {
   addDeclarationToSymbol(symbol: Symbol, node: Node, symbolFlags: SymbolFlags): void {
     symbol.flags |= symbolFlags;
     setSymbol(node, symbol);
-    if (getDeclarations(symbol).indexOf(node) < 0) addDeclaration(symbol, node);
+    if (!hasDeclaration(symbol, node)) addDeclaration(symbol, node);
     // A const-enum-only namespace merged with a class, function or regular enum isn't one anymore.
     if (
       (symbol.flags & SymbolFlags.ConstEnumOnlyModule) !== 0 &&
@@ -811,6 +875,7 @@ class Binder extends NodeVisitor {
   }
 
   addDiagnostic(diagnostic: Diagnostic): void {
+    if (this.deferredContainer !== undefined) return;
     this.file.bindDiagnostics = appendToList(this.file.bindDiagnostics, diagnostic);
   }
 
@@ -826,7 +891,8 @@ class Binder extends NodeVisitor {
     switch (node.kind) {
       case SyntaxKind.Identifier:
         if (node instanceof ReferenceIdentifier) node.flowNode = this.currentFlowValue();
-        this.checkContextualIdentifier(node as Identifier);
+        if ((node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) === 0)
+          this.checkContextualIdentifier(node as Identifier);
         break;
       case SyntaxKind.ThisKeyword:
       case SyntaxKind.SuperKeyword:
@@ -1071,7 +1137,7 @@ class Binder extends NodeVisitor {
       this.bindChildren(node);
       // ContainsThis can't overlap with HasExtendedUnicodeEscape, which is for identifiers.
       if (this.seenThisKeyword) node.flags |= NodeFlags.ContainsThis;
-      else node.flags &= ~NodeFlags.ContainsThis;
+      else if ((node.flags & NodeFlags.DeferredMembers) === 0) node.flags &= ~NodeFlags.ContainsThis;
       this.seenThisKeyword = saveSeenThisKeyword;
     } else this.bindChildren(node);
     if (node.kind === SyntaxKind.SourceFile) this.finishSourceFile(node as SourceFile);
@@ -2478,25 +2544,11 @@ class Binder extends NodeVisitor {
 
   /** Reports reserved words used as identifiers, and `await`/`yield` where they are keywords. */
   checkContextualIdentifier(node: Identifier): void {
-    // Only words starting with a, i, l, p, s or y can be future reserved words, await or yield.
-    const text = node.text;
-    const first = text.charCodeAt(0);
-    if (first !== 0x61 && first !== 0x69 && first !== 0x6c && first !== 0x70 && first !== 0x73 && first !== 0x79)
-      return;
-    if (
-      this.file.diagnostics.length !== 0 ||
-      (node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) !== 0 ||
-      isIdentifierName(node)
-    )
-      return;
-    const originalKeywordKind = getIdentifierToken(text);
-    if (originalKeywordKind === SyntaxKind.Identifier) return;
-    if (
-      originalKeywordKind >= SyntaxKind.FirstFutureReservedWord &&
-      originalKeywordKind <= SyntaxKind.LastFutureReservedWord
-    )
-      this.errorOnNode(node, this.getStrictModeIdentifierMessage(node), [declarationNameToString(this.file, node)]);
-    else if (originalKeywordKind === SyntaxKind.AwaitKeyword) {
+    const nameFlags = node.identifierName.flags;
+    if ((nameFlags & 3) === 0) return;
+    if (this.file.diagnostics.length !== 0 || (node.flags & (NodeFlags.Ambient | NodeFlags.JSDoc)) !== 0) return;
+    if ((nameFlags & 1) !== 0) {
+      if (isIdentifierName(node)) return;
       if (isExternalModule(this.file) && isInTopLevelContext(node))
         this.errorOnNode(node, Diagnostics.Identifier_expected_0_is_a_reserved_word_at_the_top_level_of_a_module, [
           declarationNameToString(this.file, node),
@@ -2505,10 +2557,10 @@ class Binder extends NodeVisitor {
         this.errorOnNode(node, Diagnostics.Identifier_expected_0_is_a_reserved_word_that_cannot_be_used_here, [
           declarationNameToString(this.file, node),
         ]);
-    } else if (originalKeywordKind === SyntaxKind.YieldKeyword && (node.flags & NodeFlags.YieldContext) !== 0)
-      this.errorOnNode(node, Diagnostics.Identifier_expected_0_is_a_reserved_word_that_cannot_be_used_here, [
-        declarationNameToString(this.file, node),
-      ]);
+      return;
+    }
+    if (!isIdentifierName(node))
+      this.errorOnNode(node, this.getStrictModeIdentifierMessage(node), [declarationNameToString(this.file, node)]);
   }
 
   checkPrivateIdentifier(node: Node): void {
@@ -2547,8 +2599,9 @@ class Binder extends NodeVisitor {
 
   checkStrictModeEvalOrArguments(contextNode: Node, name: Node | undefined): void {
     if (name === undefined || name.kind !== SyntaxKind.Identifier) return;
-    const text = getText(name);
-    if (text !== 'eval' && text !== 'arguments') return;
+    const idName = (name as Identifier).identifierName;
+    if ((idName.flags & 4) === 0) return;
+    const text = idName.text;
     let message: DiagnosticMessage;
     if (isClassLike(contextNode) || getContainingClass(contextNode) !== undefined)
       message =

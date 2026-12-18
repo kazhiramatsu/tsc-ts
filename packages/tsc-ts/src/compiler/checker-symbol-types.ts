@@ -138,11 +138,20 @@ import {
   declarationCount,
   getDeclarations,
   getSymbolId,
+  InstantiatedSymbol,
   type Symbol,
   SymbolFlags,
 } from './symbol.js';
 
 export function getTypeOfSymbol(c: Checker, symbol: Symbol): Type {
+  if (symbol instanceof InstantiatedSymbol) {
+    let type = symbol.instType;
+    if (type === undefined) {
+      type = instantiateType(c, getTypeOfSymbol(c, symbol.instTarget), symbol.instMapper);
+      symbol.instType = type;
+    }
+    return type;
+  }
   // TSC_TS_SHARE: checker threads share the value types of variables and properties (shared-results.ts).
   if (c.threadSharing !== undefined && isSharedValueSymbol(symbol)) {
     const sharing = c.threadSharing;
@@ -214,6 +223,14 @@ function getWriteTypeOfSymbolWithDeferredType(c: Checker, symbol: Symbol): Type 
 }
 
 function getTypeOfInstantiatedSymbol(c: Checker, symbol: Symbol): Type {
+  if (symbol instanceof InstantiatedSymbol) {
+    let type = symbol.instType;
+    if (type === undefined) {
+      type = instantiateType(c, getTypeOfSymbol(c, symbol.instTarget), symbol.instMapper);
+      symbol.instType = type;
+    }
+    return type;
+  }
   const id = getSymbolId(symbol);
   let type = c.symbolTypes.get(id);
   if (type === undefined) {
@@ -232,6 +249,14 @@ export function getWriteTypeOfSymbol(c: Checker, symbol: Symbol): Type {
   if ((symbol.flags & SymbolFlags.Property) !== 0)
     return removeMissingType(c, getTypeOfSymbol(c, symbol), (symbol.flags & SymbolFlags.Optional) !== 0);
   if ((symbol.flags & SymbolFlags.Accessor) !== 0) {
+    if (symbol instanceof InstantiatedSymbol) {
+      let writeType = symbol.instWriteType;
+      if (writeType === undefined) {
+        writeType = instantiateType(c, getWriteTypeOfSymbol(c, symbol.instTarget), symbol.instMapper);
+        symbol.instWriteType = writeType;
+      }
+      return writeType;
+    }
     if ((symbol.checkFlags & CheckFlags.Instantiated) !== 0) {
       const links = c.symbolLinks(symbol);
       const symbolId = symbol.id;
@@ -437,8 +462,16 @@ export function getTypeForVariableLikeDeclaration(
     // A set accessor parameter takes the getter's type.
     if (fn.kind === SyntaxKind.SetAccessor) {
       const fnSymbol = getSymbolOfDeclaration(c, fn);
-      const getter =
-        fnSymbol !== undefined ? getDeclarations(fnSymbol).find((d) => d.kind === SyntaxKind.GetAccessor) : undefined;
+      let getter: Node | undefined;
+      if (fnSymbol !== undefined) {
+        for (let i = 0, n = declarationCount(fnSymbol); i < n; i++) {
+          const d = declarationAt(fnSymbol, i);
+          if (d.kind === SyntaxKind.GetAccessor) {
+            getter = d;
+            break;
+          }
+        }
+      }
       if (getter !== undefined) {
         const getterSignature = getSignatureFromDeclaration(c, getter);
         // An unannotated `this` of a setter takes the getter's `this` type.
@@ -617,7 +650,8 @@ function reportWideningErrorsInType(c: Checker, t: Type): boolean {
       if (errorReported) continue;
       // Property types can come from object literal normalization in unions.
       let valueDeclaration: Node | undefined;
-      for (const d of getDeclarations(p)) {
+      for (let di = 0, dn = declarationCount(p); di < dn; di++) {
+        const d = declarationAt(p, di);
         const v = getSymbol(d)?.valueDeclaration;
         if (v !== undefined && v.parent === t.symbol?.valueDeclaration) {
           valueDeclaration = d;
@@ -989,9 +1023,28 @@ export function isReadonlySymbol(c: Checker, symbol: Symbol): boolean {
   );
 }
 
+/** `isReadonlySymbol` reusing already-computed `getDeclarationModifierFlagsFromSymbol(c, symbol, false)`. */
+export function isReadonlySymbolWithModifiers(c: Checker, symbol: Symbol, modifiers: ModifierFlags): boolean {
+  return (
+    (symbol.checkFlags & CheckFlags.Readonly) !== 0 ||
+    ((symbol.flags & SymbolFlags.Property) !== 0 && (modifiers & ModifierFlags.Readonly) !== 0) ||
+    ((symbol.flags & SymbolFlags.Variable) !== 0 &&
+      (getDeclarationNodeFlagsFromSymbol(symbol) & NodeFlags.Constant) !== 0) ||
+    ((symbol.flags & SymbolFlags.Accessor) !== 0 && (symbol.flags & SymbolFlags.SetAccessor) === 0) ||
+    (symbol.flags & SymbolFlags.EnumMember) !== 0 ||
+    someReadonlyAssignmentDeclaration(c, symbol)
+  );
+}
+
 function someReadonlyAssignmentDeclaration(c: Checker, symbol: Symbol): boolean {
-  for (let i = 0; i < declarationCount(symbol); i++)
-    if (isReadonlyAssignmentDeclaration(c, declarationAt(symbol, i))) return true;
+  const decl = symbol.declaration;
+  if (decl === undefined) return false;
+  const more = symbol.moreDeclarations;
+  if (more === undefined) return decl.kind === SyntaxKind.CallExpression && isReadonlyAssignmentDeclaration(c, decl);
+  for (let i = 0; i < more.length; i++) {
+    const d = more[i]!;
+    if (d.kind === SyntaxKind.CallExpression && isReadonlyAssignmentDeclaration(c, d)) return true;
+  }
   return false;
 }
 
@@ -1055,9 +1108,12 @@ function getAnnotatedAccessorType(c: Checker, accessor: Node | undefined): Type 
 
 /** The `accessor` property declaration of `symbol`, if any. */
 function getAutoAccessorDeclaration(symbol: Symbol): Node | undefined {
-  for (const d of getDeclarations(symbol))
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) {
+    const d = declarationAt(symbol, i);
     if (d.kind === SyntaxKind.PropertyDeclaration && (getCombinedModifierFlags(d) & ModifierFlags.Accessor) !== 0)
       return d;
+  }
   return undefined;
 }
 
@@ -1066,9 +1122,21 @@ function getTypeOfAccessors(c: Checker, symbol: Symbol): Type {
   const type = c.symbolTypes.get(id);
   if (type !== undefined) return type;
   if (!pushTypeResolution(c, symbol, TypeSystemPropertyName.Type)) return c.errorType;
-  const getter = getDeclarations(symbol).find((d) => d.kind === SyntaxKind.GetAccessor);
-  const setter = getDeclarations(symbol).find((d) => d.kind === SyntaxKind.SetAccessor);
-  const accessor = getAutoAccessorDeclaration(symbol);
+  let getter: Node | undefined;
+  let setter: Node | undefined;
+  let accessor: Node | undefined;
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) {
+    const d = declarationAt(symbol, i);
+    if (getter === undefined && d.kind === SyntaxKind.GetAccessor) getter = d;
+    else if (setter === undefined && d.kind === SyntaxKind.SetAccessor) setter = d;
+    else if (
+      accessor === undefined &&
+      d.kind === SyntaxKind.PropertyDeclaration &&
+      (getCombinedModifierFlags(d) & ModifierFlags.Accessor) !== 0
+    )
+      accessor = d;
+  }
   // Getter annotation, setter annotation, accessor annotation, then getter body.
   let t =
     getAnnotatedAccessorType(c, getter) ?? getAnnotatedAccessorType(c, setter) ?? getAnnotatedAccessorType(c, accessor);
@@ -1128,8 +1196,16 @@ export function getWriteTypeOfAccessors(c: Checker, symbol: Symbol): Type {
   const links = c.symbolLinks(symbol);
   if (links.writeType !== undefined) return links.writeType;
   if (!pushTypeResolution(c, symbol, TypeSystemPropertyName.WriteType)) return c.errorType;
-  const setter =
-    getDeclarations(symbol).find((d) => d.kind === SyntaxKind.SetAccessor) ?? getAutoAccessorDeclaration(symbol);
+  let setter: Node | undefined;
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) {
+    const d = declarationAt(symbol, i);
+    if (d.kind === SyntaxKind.SetAccessor) {
+      setter = d;
+      break;
+    }
+  }
+  if (setter === undefined) setter = getAutoAccessorDeclaration(symbol);
   let writeType = getAnnotatedAccessorType(c, setter);
   if (!popTypeResolution(c)) {
     if (getAnnotatedAccessorTypeNode(setter) !== undefined)

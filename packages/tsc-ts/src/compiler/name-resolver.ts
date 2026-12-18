@@ -65,21 +65,29 @@ export class NameResolver {
   globals: SymbolTable;
   argumentsSymbol: Symbol | undefined;
   requireSymbol: Symbol | undefined;
+  /** True for subclasses whose `lookup` produces fallback results (e.g. spelling suggestions) on table misses. */
+  protected interceptsMisses: boolean;
 
   constructor(compilerOptions: CompilerOptions) {
     this.compilerOptions = compilerOptions;
     this.globals = new Map<string, Symbol>();
     this.argumentsSymbol = undefined;
     this.requireSymbol = undefined;
+    this.interceptsMisses = false;
   }
 
   // Hooks
 
   /** The symbol of `name` in `symbols` with a `meaning`. Ignores aliases and merging by default. */
   lookup(symbols: SymbolTable, name: string, meaning: SymbolFlags): Symbol | undefined {
-    if (meaning === SymbolFlags.None) return undefined;
+    if (meaning === SymbolFlags.None || symbols.size === 0) return undefined;
     const symbol = symbols.get(name);
-    return symbol !== undefined && (symbol.flags & meaning) !== 0 ? symbol : undefined;
+    return symbol !== undefined ? this.lookupFound(symbol, meaning) : undefined;
+  }
+
+  /** Checks a raw symbol already found in a table against `meaning`, avoiding virtual calls on misses. */
+  lookupFound(symbol: Symbol, meaning: SymbolFlags): Symbol | undefined {
+    return (symbol.flags & meaning) !== 0 ? symbol : undefined;
   }
 
   /** The (merged) symbol of a declaration. */
@@ -158,6 +166,7 @@ export class NameResolver {
     // For did-you-mean suggestions, which start at the original location.
     const originalLocation = location;
     const nameIsConst = name === 'const';
+    const interceptsMisses = this.interceptsMisses;
     let current = location;
     loop: while (current !== undefined) {
       // An ancestor of a kind nothing below reads (an expression, mostly) is only stepped over.
@@ -186,7 +195,12 @@ export class NameResolver {
       const locals = getLocalsOf(current);
       // Locals of a global source file are merged into the globals.
       if (locals !== undefined && !isGlobalSourceFile(current)) {
-        result = this.lookup(locals, name, meaning);
+        if (interceptsMisses) {
+          result = this.lookup(locals, name, meaning);
+        } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {
+          const raw = locals.get(name);
+          result = raw !== undefined ? this.lookupFound(raw, meaning) : undefined;
+        }
         if (result !== undefined) {
           let useResult = true;
           if (isModuleAttributes) {
@@ -255,7 +269,13 @@ export class NameResolver {
               break;
           }
           if (name !== InternalSymbolName.Default) {
-            result = this.lookup(moduleExports, name, meaning & SymbolFlags.ModuleMember);
+            const modMeaning = meaning & SymbolFlags.ModuleMember;
+            if (interceptsMisses) {
+              result = this.lookup(moduleExports, name, modMeaning);
+            } else if (moduleExports.size !== 0 && modMeaning !== SymbolFlags.None) {
+              const rawMod = moduleExports.get(name);
+              result = rawMod !== undefined ? this.lookupFound(rawMod, modMeaning) : undefined;
+            }
             if (result !== undefined) {
               if (
                 current.kind === SyntaxKind.SourceFile &&
@@ -307,10 +327,20 @@ export class NameResolver {
         case SyntaxKind.ClassExpression:
         case SyntaxKind.InterfaceDeclaration: {
           const classSymbol = this.getSymbolOfDeclaration(current);
-          result =
-            classSymbol === undefined
-              ? undefined
-              : this.lookup(classSymbol.members ?? emptyTable, name, meaning & SymbolFlags.Type);
+          const typeMeaning = meaning & SymbolFlags.Type;
+          if (interceptsMisses) {
+            result =
+              classSymbol === undefined
+                ? undefined
+                : this.lookup(classSymbol.members ?? emptyTable, name, typeMeaning);
+          } else {
+            const classMembers = classSymbol?.members;
+            const rawClass =
+              classMembers !== undefined && classMembers.size !== 0 && typeMeaning !== SymbolFlags.None
+                ? classMembers.get(name)
+                : undefined;
+            result = rawClass !== undefined ? this.lookupFound(rawClass, typeMeaning) : undefined;
+          }
           if (result !== undefined) {
             // Ignore type parameters declared elsewhere.
             if (!isTypeParameterSymbolDeclaredInContainer(result, current)) {
@@ -475,8 +505,15 @@ export class NameResolver {
       (lastSelfReferenceLocation === undefined || result !== symbolOfNode(lastSelfReferenceLocation))
     )
       this.symbolReferenced(result, meaning);
-    if (result === undefined && !excludeGlobals)
-      result = this.lookup(this.globals, name, meaning | SymbolFlags.GlobalLookup);
+    if (result === undefined && !excludeGlobals) {
+      const globalMeaning = meaning | SymbolFlags.GlobalLookup;
+      if (interceptsMisses) {
+        result = this.lookup(this.globals, name, globalMeaning);
+      } else if (this.globals.size !== 0) {
+        const rawGlobal = this.globals.get(name);
+        result = rawGlobal !== undefined ? this.lookupFound(rawGlobal, globalMeaning) : undefined;
+      }
+    }
     if (
       result === undefined &&
       originalLocation !== undefined &&
@@ -679,10 +716,10 @@ function isInParameter(declaration: Node | undefined): boolean {
 
 /** The local symbol of an `export default` declaration. */
 export function getLocalSymbolForExportDefault(symbol: Symbol): Symbol | undefined {
-  const declarations = getDeclarations(symbol);
-  if (declarations.length === 0 || !hasSyntacticModifier(declarations[0]!, ModifierFlags.Default)) return undefined;
-  for (const declaration of declarations) {
-    const localSymbol = getLocalSymbol(declaration);
+  const count = declarationCount(symbol);
+  if (count === 0 || !hasSyntacticModifier(declarationAt(symbol, 0), ModifierFlags.Default)) return undefined;
+  for (let i = 0; i < count; i++) {
+    const localSymbol = getLocalSymbol(declarationAt(symbol, i));
     if (localSymbol !== undefined) return localSymbol;
   }
   return undefined;

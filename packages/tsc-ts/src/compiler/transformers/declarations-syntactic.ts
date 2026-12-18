@@ -152,6 +152,11 @@ class DeclarationNameResolver extends NameResolver {
     if ((meaning & SymbolFlags.All) === 0) return undefined;
     const symbol = symbols.get(name);
     if (symbol === undefined) return undefined;
+    return this.lookupFound(symbol, meaning);
+  }
+
+  lookupFound(symbol: Symbol, meaning: SymbolFlags): Symbol | undefined {
+    if ((meaning & SymbolFlags.All) === 0) return undefined;
     if ((symbol.flags & meaning) !== 0) return symbol;
     // The checker resolves the alias; an unresolvable one matches every meaning.
     return (symbol.flags & SymbolFlags.Alias) !== 0 ? symbol : undefined;

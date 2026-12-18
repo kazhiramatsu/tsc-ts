@@ -54,6 +54,8 @@ import {
   createArrayTypeEx,
   createTupleTypeEx,
   createTypeReference,
+  createTypeReference1,
+  createTypeReference2,
   everyType,
   getElementTypes,
   getIntersectionType,
@@ -89,6 +91,7 @@ import {
   isReservedMemberName,
   popTypeResolution,
   pushTypeResolution,
+  sortNamedMembers,
   symbolIsValue,
   TypeSystemPropertyName,
 } from './checker-symbols.js';
@@ -102,7 +105,13 @@ import {
   getLocalTypeParametersOfClassOrInterfaceOrTypeAlias,
   isMixinConstructorType,
 } from './checker-declared-types.js';
-import { getTypeOfSymbol, getWriteTypeOfSymbol, isReadonlySymbol } from './checker-symbol-types.js';
+import {
+  getTypeOfSymbol,
+  getWriteTypeOfSymbol,
+  isReadonlySymbol,
+  isReadonlySymbolWithModifiers,
+  removeMissingType,
+} from './checker-symbol-types.js';
 import { getTypeFromTypeNode } from './checker-type-nodes.js';
 import {
   instantiateIndexInfos,
@@ -110,9 +119,9 @@ import {
   instantiateSymbol,
   instantiateType,
   isThisless,
-  keepsSymbolTypeUnderInstantiation,
   keepsSymbolUnderInstantiation,
   newInstantiatedSymbol,
+  settledKeepsSymbolType,
   instantiateTypes,
 } from './instantiation.js';
 import {
@@ -163,9 +172,12 @@ import { lazyObjectFlags, sideOf, sideOfIfAny } from './side-state.js';
 import {
   CheckFlags,
   copyDeclarations,
+  declarationAt,
   declarationCount,
   getDeclarations,
   getSymbolId,
+  hasDeclaration,
+  InstantiatedSymbol,
   InternalSymbolName,
   setDeclarations,
   type Symbol,
@@ -275,6 +287,22 @@ function resolveObjectTypeMembers(
     indexInfos = instantiateIndexInfos(c, declared.declaredIndexInfos, mapper);
   }
   const baseTypes = getBaseTypes(c, source);
+  // In `--fast` mode, keep empty-body subclasses/sub-interfaces (0 own declared members, >=1 base)
+  // lazy too so instantiating e.g. `$ZodString extends $ZodType` doesn't materialize the base.
+  if (c.fastMode && instantiated && pending === undefined && members === undefined && baseTypes.length !== 0) {
+    pending = new PendingInstantiatedMembers(
+      c,
+      undefined,
+      emptySymbols,
+      mapper!,
+      emptyStateWords,
+      0,
+      emptyPositions,
+      false,
+      false,
+    );
+    pending.owner = declared;
+  }
   // The last type argument, the `this` type argument where the reference has one.
   const lastArgument =
     thisArgument ?? (typeArguments.length !== 0 ? typeArguments[typeArguments.length - 1]! : undefined);
@@ -341,8 +369,28 @@ const enum MemberState {
   Kept = 3,
 }
 
-const noBaseTypes: (StructuredType | undefined)[] = [];
+const enum PendingFlags {
+  None = 0,
+  HasBases = 1 << 0,
+  Resolving = 1 << 1,
+  HasOwnMembers = 1 << 2,
+  HasRequiredOwnMembers = 1 << 3,
+  FirstBaseIsType = 1 << 4,
+}
+
+const noBaseTypes: (Type | undefined)[] = [];
 const noBaseProperties: (Symbol[] | undefined)[] = [];
+const emptyStateWords = new Int32Array(0);
+const emptyPositions = new Map<string, number>();
+
+class PendingExtraBases {
+  secondBase: Type | undefined = undefined;
+  secondBaseProperties: Symbol[] | undefined = undefined;
+  otherBases: (Type | undefined)[] = noBaseTypes;
+  otherBaseProperties: (Symbol[] | undefined)[] = noBaseProperties;
+  /** `--fast` L10: cached `getPropertiesOfType` order with declared members standing in (when `hasBases`). */
+  orderedProperties: Symbol[] | undefined = undefined;
+}
 
 export class PendingInstantiatedMembers extends PendingMembers {
   readonly c: Checker;
@@ -352,129 +400,179 @@ export class PendingInstantiatedMembers extends PendingMembers {
   readonly sourceMembers: Symbol[];
   readonly mapper: TypeMapper;
   /** MemberState of each member of the source, in order, 16 to a word. */
-  readonly states: number[];
+  readonly states: Int32Array;
+  /** Inline first state word (positions 0..15) so small tables avoid array dereference/allocation. */
+  readonly state0: number;
   /** Position of each member of the source by name (shared by all instantiations of the source). */
   readonly positions: Map<string, number>;
   /**
    * What a reference inherits, per base type as far as resolution has come (`baseCount` bases): a
-   * base whose own pending table is complete (its properties are read on demand), or else the base's
-   * properties as read when tsgo reads them. Most types have one base: the first is kept in
-   * `firstBase` or `firstBaseProperties`, the others in `otherBases` or `otherBaseProperties`.
+   * base whose own pending table is complete (its properties are read on demand), or an intersection
+   * base in `--fast` mode, or else the base's properties as read when tsgo reads them.
    */
   baseCount: number;
-  firstBase: StructuredType | undefined;
-  firstBaseProperties: Symbol[] | undefined;
-  otherBases: (StructuredType | undefined)[];
-  otherBaseProperties: (Symbol[] | undefined)[];
-  /** Whether the type has base types (tsgo copies the instantiated table into a new one then). */
-  hasBases: boolean;
-  /** While the base types are resolved: `properties` holds the own members only, as in tsgo. */
-  resolving: boolean;
-  /** A lookup of just one member need not create a table. Symbol names are immutable. */
-  private firstInstantiated: Symbol | undefined = undefined;
-  instantiated: Map<string, Symbol> | undefined;
+  /** Packed PendingFlags bitfield (replaces boxed boolean fields). */
+  pendingFlags: number;
+  /** Base 0: `Type` when `PendingFlags.FirstBaseIsType` is set, else `Symbol[]` properties. */
+  firstBase: Type | Symbol[] | undefined;
+  /** Bases 1+ and `--fast` cached orderedProperties, allocated on demand. */
+  extraBases: PendingExtraBases | undefined;
+  /** Lookups of one or two members need not create a table. Symbol names are immutable. */
+  firstInstantiated: Symbol | undefined = undefined;
+  secondInstantiated: Symbol | undefined = undefined;
+  private firstPos: number;
+  private secondPos: number;
+  instantiatedByPos: (Symbol | undefined)[] | undefined;
   /** References: the holder of the declared members of the class or interface. */
   owner: InterfaceType | undefined;
-  /** Whether the instantiated table has an own member, and one that isn't optional. */
-  readonly hasOwnMembers: boolean;
-  readonly hasRequiredOwnMembers: boolean;
 
   constructor(
     c: Checker,
     sourceTable: SymbolTable | undefined,
     sourceMembers: Symbol[],
     mapper: TypeMapper,
-    states: number[],
+    states: Int32Array,
+    state0: number,
     positions: Map<string, number>,
     hasOwnMembers: boolean,
     hasRequiredOwnMembers: boolean,
   ) {
     super();
     this.sourceMembers = sourceMembers;
-    this.hasOwnMembers = hasOwnMembers;
-    this.hasRequiredOwnMembers = hasRequiredOwnMembers;
+    this.pendingFlags =
+      ((hasOwnMembers ? PendingFlags.HasOwnMembers : 0) |
+        (hasRequiredOwnMembers ? PendingFlags.HasRequiredOwnMembers : 0)) |
+      0;
     this.c = c;
     this.sourceTable = sourceTable;
     this.mapper = mapper;
     this.states = states;
+    this.state0 = state0 | 0;
     this.positions = positions;
-    // Most instantiations have no base types, or one: the lists are created by the second one.
     this.baseCount = 0;
     this.firstBase = undefined;
-    this.firstBaseProperties = undefined;
-    this.otherBases = noBaseTypes;
-    this.otherBaseProperties = noBaseProperties;
-    this.hasBases = false;
-    this.resolving = false;
-    this.instantiated = undefined;
+    this.extraBases = undefined;
+    this.firstPos = -1;
+    this.secondPos = -1;
+    this.instantiatedByPos = undefined;
     this.owner = undefined;
   }
 
-  /** Records the next base: `base` where its pending table is complete, else its `properties`. */
-  addBase(base: StructuredType | undefined, properties: Symbol[] | undefined): void {
-    if (this.baseCount === 0) {
-      this.firstBase = base;
-      this.firstBaseProperties = properties;
-    } else {
-      if (this.otherBases === noBaseTypes) {
-        this.otherBases = [];
-        this.otherBaseProperties = [];
-      }
-      this.otherBases.push(base);
-      this.otherBaseProperties.push(properties);
-    }
-    this.baseCount++;
+  private ensureExtra(): PendingExtraBases {
+    let ex = this.extraBases;
+    if (ex === undefined) this.extraBases = ex = new PendingExtraBases();
+    return ex;
   }
 
-  /** The base at `index` where its pending table is complete (`addBase`), else undefined. */
-  private baseAt(index: number): StructuredType | undefined {
-    return index === 0 ? this.firstBase : this.otherBases[index - 1];
+  /** Records the next base: `base` where its pending table is complete (or lazy intersection), else its `properties`. */
+  addBase(base: Type | undefined, properties: Symbol[] | undefined): void {
+    const count = this.baseCount;
+    if (count === 0) {
+      if (base !== undefined) {
+        this.firstBase = base;
+        this.pendingFlags |= PendingFlags.FirstBaseIsType;
+      } else {
+        this.firstBase = properties;
+        this.pendingFlags &= ~PendingFlags.FirstBaseIsType;
+      }
+    } else if (count === 1) {
+      const ex = this.ensureExtra();
+      ex.secondBase = base;
+      ex.secondBaseProperties = properties;
+    } else {
+      const ex = this.ensureExtra();
+      if (ex.otherBases === noBaseTypes) {
+        ex.otherBases = [];
+        ex.otherBaseProperties = [];
+      }
+      ex.otherBases.push(base);
+      ex.otherBaseProperties.push(properties);
+    }
+    this.baseCount = (count + 1) | 0;
+  }
+
+  /** The base at `index` where its pending table is complete (or lazy intersection), else undefined. */
+  private baseAt(index: number): Type | undefined {
+    if (index === 0) return (this.pendingFlags & PendingFlags.FirstBaseIsType) !== 0 ? (this.firstBase as Type) : undefined;
+    const ex = this.extraBases!;
+    return index === 1 ? ex.secondBase : ex.otherBases[index - 2];
   }
 
   /** The properties the base at `index` adds. */
   private inheritedProperties(index: number): Symbol[] {
     const base = this.baseAt(index);
-    if (base !== undefined) return base.properties;
-    return index === 0 ? this.firstBaseProperties! : this.otherBaseProperties[index - 1]!;
+    if (base !== undefined) {
+      return (base.flags & TypeFlags.Object) !== 0
+        ? (base as StructuredType).properties
+        : getPropertiesOfType(this.c, base);
+    }
+    if (index === 0) return this.firstBase as Symbol[];
+    const ex = this.extraBases!;
+    return index === 1 ? ex.secondBaseProperties! : ex.otherBaseProperties[index - 2]!;
   }
 
   state(position: number): MemberState {
-    return ((this.states[position >> 4]! >>> ((position & 15) * 2)) & 3) as MemberState;
+    const pos = position | 0;
+    const word = (pos < 16 ? this.state0 : this.states[pos >> 4]!) | 0;
+    return ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
   }
 
   /** The member symbol at `position` of the source, instantiated as tsgo would have. */
   memberAt(position: number, source: Symbol): Symbol {
-    const name = source.name;
-    const first = this.firstInstantiated;
-    if (first !== undefined && first.name === name) return first;
-    const instantiated = this.instantiated;
-    if (instantiated !== undefined) {
-      const known = instantiated.get(name);
+    const pos = position | 0;
+    if (this.state(pos) === MemberState.Kept) return source;
+    if (pos === this.firstPos) return this.firstInstantiated!;
+    if (pos === this.secondPos) return this.secondInstantiated!;
+    const byPos = this.instantiatedByPos;
+    if (byPos !== undefined) {
+      const known = byPos[pos];
       if (known !== undefined) return known;
     }
-    return this.state(position) === MemberState.Kept ? source : newInstantiatedSymbol(this.c, source, this.mapper);
+    return newInstantiatedSymbol(this.c, source, this.mapper);
   }
 
   /** The own member `name` as in tsgo's instantiated table, or undefined. */
   ownMember(name: string): Symbol | undefined {
-    const position = this.positions.get(name);
-    if (position === undefined || this.state(position) === MemberState.Skipped) return undefined;
+    if (this.sourceMembers.length === 0) return undefined;
     const first = this.firstInstantiated;
     if (first !== undefined && first.name === name) return first;
-    let instantiated = this.instantiated;
-    if (instantiated !== undefined) {
-      const known = instantiated.get(name);
+    const second = this.secondInstantiated;
+    if (second !== undefined && second.name === name) return second;
+    const position = this.positions.get(name);
+    if (position === undefined) return undefined;
+    const pos = position | 0;
+    const word = (pos < 16 ? this.state0 : this.states[pos >> 4]!) | 0;
+    const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+    if (st === MemberState.Skipped) return undefined;
+    const source = this.sourceMembers[pos]!;
+    if (st === MemberState.Kept) {
+      if (first === undefined) {
+        this.firstInstantiated = source;
+        this.firstPos = pos;
+      } else if (second === undefined) {
+        this.secondInstantiated = source;
+        this.secondPos = pos;
+      }
+      return source;
+    }
+    let byPos = this.instantiatedByPos;
+    if (byPos !== undefined) {
+      const known = byPos[pos];
       if (known !== undefined) return known;
     }
-    const source = this.sourceTable !== undefined ? this.sourceTable.get(name)! : this.sourceMembers[position]!;
-    const symbol =
-      this.state(position) === MemberState.Kept ? source : newInstantiatedSymbol(this.c, source, this.mapper);
-    if (first === undefined && symbol.name === name) {
+    const symbol = newInstantiatedSymbol(this.c, source, this.mapper);
+    if (first === undefined) {
       this.firstInstantiated = symbol;
+      this.firstPos = pos;
       return symbol;
     }
-    if (instantiated === undefined) this.instantiated = instantiated = new Map<string, Symbol>();
-    instantiated.set(name, symbol);
+    if (second === undefined) {
+      this.secondInstantiated = symbol;
+      this.secondPos = pos;
+      return symbol;
+    }
+    if (byPos === undefined) this.instantiatedByPos = byPos = new Array<Symbol | undefined>(this.sourceMembers.length);
+    byPos[pos] = symbol;
     return symbol;
   }
 
@@ -489,16 +587,152 @@ export class PendingInstantiatedMembers extends PendingMembers {
       const base = this.baseAt(i);
       const inherited =
         base !== undefined
-          ? getInheritedProperty(this.c, base, name)
+          ? (base.flags & TypeFlags.Object) !== 0
+            ? getInheritedProperty(this.c, base as StructuredType, name)
+            : getPropertyOfTypeEx(this.c, base, name, true, false)
           : findProperty(this.c, this.inheritedProperties(i), name);
       if (inherited !== undefined && !isStaticPrivateIdentifierProperty(inherited)) existing = inherited;
     }
     return existing;
   }
 
+  /**
+   * Existence check without instantiating any own or inherited pending member (`--fast` L10).
+   * Own members in `PendingInstantiatedMembers` are guaranteed to have `SymbolFlags.Value`.
+   */
+  hasMember(name: string): boolean {
+    if (this.sourceMembers.length !== 0) {
+      const first = this.firstInstantiated;
+      if (first !== undefined && first.name === name) return true;
+      const second = this.secondInstantiated;
+      if (second !== undefined && second.name === name) return true;
+      const position = this.positions.get(name);
+      if (position !== undefined && this.state(position) !== MemberState.Skipped) return true;
+    }
+    const count = this.baseCount;
+    if (count === 0) return false;
+    for (let i = 0; i < count; i++) {
+      const base = this.baseAt(i);
+      if (base !== undefined) {
+        if ((base.flags & TypeFlags.Object) !== 0) {
+          if (hasInheritedProperty(this.c, base as StructuredType, name)) return true;
+        } else if (hasPropertyOfTypeEx(this.c, base, name, true)) {
+          return true;
+        }
+      } else {
+        const inherited = findProperty(this.c, this.inheritedProperties(i), name);
+        if (inherited !== undefined && !isStaticPrivateIdentifierProperty(inherited)) return true;
+      }
+    }
+    return false;
+  }
+
+  has(name: string): number {
+    return this.hasMember(name) ? 1 : 0;
+  }
+
+  /**
+   * `--fast` L10: returns the properties `getPropertiesOfType(c, t)` would produce, in exact order,
+   * with declared symbols standing in for uninstantiated members. Returns `undefined` while resolving
+   * or when no lazy ordering is available.
+   */
+  lazyPropertiesInOrder(t: StructuredType): Symbol[] | undefined {
+    if ((this.pendingFlags & PendingFlags.Resolving) !== 0) return undefined;
+    if ((this.pendingFlags & PendingFlags.HasBases) === 0) {
+      const order = this.namedMemberOrder(t.symbol);
+      return order !== undefined ? order.declaredProperties : undefined;
+    }
+    const ex = this.extraBases;
+    if (ex !== undefined && ex.orderedProperties !== undefined) return ex.orderedProperties;
+    const c = this.c;
+    const count = this.baseCount;
+    // Fast single-base reuse across instantiations of the same generic class/interface:
+    // when the base returns the same cached property array reference, the sorted order is identical.
+    let singleBaseProps: Symbol[] | undefined;
+    const owner = this.owner;
+    if (count === 1) {
+      const base = this.baseAt(0);
+      if (base !== undefined) {
+        if ((base.flags & TypeFlags.Object) !== 0) {
+          const st = base as StructuredType;
+          const bp = st.pendingMembers;
+          singleBaseProps =
+            bp instanceof PendingInstantiatedMembers && bp.materializedProperties === undefined
+              ? (bp.lazyPropertiesInOrder(st) ?? st.properties)
+              : st.properties;
+        } else {
+          singleBaseProps = getPropertiesOfType(c, base);
+        }
+      } else {
+        singleBaseProps = this.firstBase as Symbol[];
+      }
+      if (
+        owner !== undefined &&
+        owner.lastLazyBaseProps === singleBaseProps &&
+        owner.lastLazyContainer === t.symbol &&
+        owner.lastLazyOrderedProps !== undefined
+      ) {
+        this.ensureExtra().orderedProperties = owner.lastLazyOrderedProps;
+        return owner.lastLazyOrderedProps;
+      }
+    }
+    const members: Symbol[] = [];
+    const seen = new Set<string>();
+    const sourceMembers = this.sourceMembers;
+    for (let i = 0; i < sourceMembers.length; i++) {
+      if (this.state(i) === MemberState.Skipped) continue;
+      const sym = sourceMembers[i]!;
+      const name = sym.name;
+      if (isReservedMemberName(name) || !symbolIsValue(c, sym)) continue;
+      if (!seen.has(name)) {
+        seen.add(name);
+        members.push(sym);
+      }
+    }
+    for (let i = 0; i < count; i++) {
+      let baseProps: Symbol[];
+      if (i === 0 && singleBaseProps !== undefined) {
+        baseProps = singleBaseProps;
+      } else {
+        const base = this.baseAt(i);
+        if (base !== undefined) {
+          if ((base.flags & TypeFlags.Object) !== 0) {
+            const st = base as StructuredType;
+            const bp = st.pendingMembers;
+            baseProps =
+              bp instanceof PendingInstantiatedMembers && bp.materializedProperties === undefined
+                ? (bp.lazyPropertiesInOrder(st) ?? st.properties)
+                : st.properties;
+          } else {
+            baseProps = getPropertiesOfType(c, base);
+          }
+        } else {
+          baseProps = this.inheritedProperties(i);
+        }
+      }
+      for (let j = 0; j < baseProps.length; j++) {
+        const p = baseProps[j]!;
+        if (isStaticPrivateIdentifierProperty(p)) continue;
+        if (!seen.has(p.name)) {
+          seen.add(p.name);
+          members.push(p);
+        }
+      }
+    }
+    const ordered = sortNamedMembers(c, members, t.symbol);
+    this.ensureExtra().orderedProperties = ordered;
+    if (count === 1 && owner !== undefined && singleBaseProps !== undefined) {
+      owner.lastLazyBaseProps = singleBaseProps;
+      owner.lastLazyContainer = t.symbol;
+      owner.lastLazyOrderedProps = ordered;
+    }
+    return ordered;
+  }
+
   /** The table of own members, as instantiateSymbolTable or createInstantiatedSymbolTable builds it. */
   ownTable(): SymbolTable {
     const table = new Map<string, Symbol>();
+    if (this.sourceMembers.length === 0) return table;
     if (this.sourceTable === undefined) {
       const list = this.sourceMembers;
       for (let i = 0; i < list.length; i++) {
@@ -526,7 +760,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
   materialize(t: StructuredType): void {
     const c = this.c;
     t.pendingMembers = undefined;
-    if (!this.hasBases) {
+    const hasBases = (this.pendingFlags & PendingFlags.HasBases) !== 0;
+    if (!hasBases) {
       // The properties are the source's named members, in the order cached for the source
       // (`NamedMemberOrder`), and they are all of the table, which is built only when asked for.
       const order = this.namedMemberOrder(t.symbol);
@@ -539,7 +774,10 @@ export class PendingInstantiatedMembers extends PendingMembers {
           properties[i] = this.memberAt(position, sourceMembers[position]!);
         }
         this.firstInstantiated = undefined;
-        this.instantiated = undefined;
+        this.secondInstantiated = undefined;
+        this.firstPos = -1;
+        this.secondPos = -1;
+        this.instantiatedByPos = undefined;
         t.membersValue = undefined;
         t.propertiesValue = properties;
         t.pendingMembers = new PropertyMembers(properties, order.names);
@@ -548,22 +786,22 @@ export class PendingInstantiatedMembers extends PendingMembers {
     }
     const members = this.ownTable();
     this.firstInstantiated = undefined;
-    this.instantiated = undefined;
-    if (!this.hasBases) {
+    this.secondInstantiated = undefined;
+    this.firstPos = -1;
+    this.secondPos = -1;
+    this.instantiatedByPos = undefined;
+    if (!hasBases) {
       t.membersValue = members;
       t.propertiesValue = getNamedMembers(c, members, t.symbol);
-      this.keepTableOnDemand(t, members);
       return;
     }
     // While the bases are resolved, tsgo's `properties` holds the own members and its table
     // grows by each base as it is resolved; the rest of resolution continues eagerly.
-    const resolving = this.resolving;
+    const resolving = (this.pendingFlags & PendingFlags.Resolving) !== 0;
     const ownProperties = resolving ? getNamedMembers(c, members, t.symbol) : undefined;
     for (let i = 0; i < this.baseCount; i++) addInheritedMembers(members, this.inheritedProperties(i));
     t.membersValue = members;
     t.propertiesValue = ownProperties ?? getNamedMembers(c, members, t.symbol);
-    // Resolving the bases goes on with the table (resolvePendingObjectTypeMembers).
-    if (!resolving) this.keepTableOnDemand(t, members);
   }
 
   /**
@@ -625,19 +863,22 @@ function namedMemberOrderOf(
   // Members of a list are never skipped (`pendingInstantiatedList`): its table holds them all.
   if (positions === undefined || (!skipsUnnamed && positions.length !== members.length)) return null;
   const names: string[] = [];
+  const declaredProperties: Symbol[] = new Array<Symbol>(positions.length);
   const byName = new Map<string, number>();
   // The index in `positions` of each member's position, or -1 for a member that isn't a property.
   const indexes: number[] = [];
   for (let i = 0; i < members.length; i++) indexes.push(-1);
   for (let i = 0; i < positions.length; i++) {
-    const name = members[positions[i]!]!.name;
+    const sym = members[positions[i]!]!;
+    const name = sym.name;
+    declaredProperties[i] = sym;
     names.push(name);
     byName.set(name, i);
     indexes[positions[i]!] = i;
   }
   const tableOrder: number[] = [];
   for (const index of indexes) if (index >= 0) tableOrder.push(index);
-  return new NamedMemberOrder(container, positions, new MemberNames(names, byName, tableOrder));
+  return new NamedMemberOrder(container, positions, new MemberNames(names, byName, tableOrder), declaredProperties);
 }
 
 /**
@@ -676,6 +917,10 @@ export class PropertyMembers extends PendingMembers {
     }
     const position = names.positions.get(name);
     return position !== undefined ? properties[position] : undefined;
+  }
+
+  has(name: string): number {
+    return this.get(name) !== undefined ? 1 : 0;
   }
 }
 
@@ -743,42 +988,97 @@ function pendingInstantiatedTable(
   if (plan.eager) return undefined;
   const members = plan.members;
   const named = plan.named;
-  const keptByType = plan.keptByType;
-  // Compare the packed decisions as we make them. Never change a previous instantiation's
-  // words. A nested instantiation can replace lastMemberStates while we are here.
   const count = members.length;
-  const last = declared.lastMemberStates;
-  let states: number[] | undefined = last !== undefined && last.length === Math.ceil(count / 16) ? undefined : [];
-  let word = 0;
-  for (let i = 0; i < count; i++) {
-    let state = MemberState.Skipped;
-    if (named[i] !== 0) {
-      const bit = 1 << (i & 31);
-      if ((keptByType[i >> 5]! & bit) !== 0) state = MemberState.Kept;
-      else if (mapper.mapsThisOnly() && isThisless(members[i]!)) {
-        getSymbolId(members[i]!);
-        state = MemberState.Kept;
-      } else if (keepsSymbolTypeUnderInstantiation(c, members[i]!)) {
-        keptByType[i >> 5] = keptByType[i >> 5]! | bit;
-        state = MemberState.Kept;
-      } else state = MemberState.Instantiated;
+  const thisOnly = mapper.mapsThisOnly();
+  let states = thisOnly ? plan.thisOnlyStates : plan.normalStates;
+  const pendingList = thisOnly ? plan.thisOnlyPending : plan.normalPending;
+  if (states === undefined) {
+    const words = new Int32Array((count + 15) >> 4);
+    const nextPending: number[] = [];
+    let word = 0;
+    for (let i = 0; i < count; i++) {
+      let state = MemberState.Skipped;
+      if (named[i] !== 0) {
+        if (thisOnly && isThisless(members[i]!)) {
+          getSymbolId(members[i]!);
+          state = MemberState.Kept;
+        } else {
+          const settled = settledKeepsSymbolType(c, members[i]!);
+          if (settled > 0) state = MemberState.Kept;
+          else {
+            state = MemberState.Instantiated;
+            if (settled === 0) nextPending.push(i);
+          }
+        }
+      }
+      word |= state << ((i & 15) * 2);
+      if ((i & 15) === 15 || i + 1 === count) {
+        words[i >> 4] = word;
+        word = 0;
+      }
     }
-    word |= state << ((i & 15) * 2);
-    if ((i & 15) === 15 || i + 1 === count) {
-      const index = i >> 4;
-      if (states === undefined && last![index] !== word) states = last!.slice(0, index);
-      if (states !== undefined) states.push(word);
-      word = 0;
+    if (thisOnly) {
+      plan.thisOnlyStates = states = words;
+      plan.thisOnlyPending = nextPending;
+    } else {
+      plan.normalStates = states = words;
+      plan.normalPending = nextPending;
+    }
+  } else if (pendingList!.length !== 0) {
+    let becameKept: number[] | undefined;
+    let stillPending: number[] | undefined;
+    let settledAny = false;
+    const list = pendingList!;
+    for (let k = 0; k < list.length; k++) {
+      const i = list[k]!;
+      const settled = settledKeepsSymbolType(c, members[i]!);
+      if (settled > 0) {
+        if (!settledAny) {
+          settledAny = true;
+          stillPending = list.slice(0, k);
+        }
+        if (becameKept === undefined) becameKept = [i];
+        else becameKept.push(i);
+      } else if (settled < 0) {
+        if (!settledAny) {
+          settledAny = true;
+          stillPending = list.slice(0, k);
+        }
+      } else if (settledAny) {
+        stillPending!.push(i);
+      }
+    }
+    // Re-read states in case a nested instantiation updated the plan during the loop.
+    states = (thisOnly ? plan.thisOnlyStates : plan.normalStates)!;
+    if (becameKept !== undefined) {
+      let copied: Int32Array | undefined;
+      for (let k = 0; k < becameKept.length; k++) {
+        const i = becameKept[k]!;
+        const wi = i >> 4;
+        const shift = (i & 15) * 2;
+        if (((states[wi]! >>> shift) & 3) !== MemberState.Kept) {
+          if (copied === undefined) copied = states.slice();
+          copied[wi] = (copied[wi]! & ~(3 << shift)) | (MemberState.Kept << shift);
+        }
+      }
+      if (copied !== undefined) {
+        states = copied;
+        if (thisOnly) plan.thisOnlyStates = copied;
+        else plan.normalStates = copied;
+      }
+    }
+    if (settledAny) {
+      if (thisOnly) plan.thisOnlyPending = stillPending!;
+      else plan.normalPending = stillPending!;
     }
   }
-  if (states === undefined) states = last!;
-  else declared.lastMemberStates = states;
   const pending = new PendingInstantiatedMembers(
     c,
     table,
     members,
     mapper,
     states,
+    states.length > 0 ? states[0]! : 0,
     declaredMemberPositions(declared, table),
     plan.hasOwnMembers,
     plan.hasRequiredOwnMembers,
@@ -824,25 +1124,48 @@ function declaredMemberPlan(c: Checker, declared: InterfaceType, table: SymbolTa
 
 /** The pending table of the properties `list` instantiated with `mapper` (createInstantiatedSymbolTable). */
 function pendingInstantiatedList(c: Checker, list: Symbol[], mapper: TypeMapper): PendingInstantiatedMembers {
-  const states: number[] = [];
-  let word = 0;
+  const len = list.length;
   let hasRequiredOwnMembers = false;
-  for (let i = 0; i < list.length; i++) {
-    const state = keepsSymbolUnderInstantiation(c, list[i]!, mapper) ? MemberState.Kept : MemberState.Instantiated;
-    if ((list[i]!.flags & SymbolFlags.Optional) === 0) hasRequiredOwnMembers = true;
+  if (len <= 16) {
+    let word = 0;
+    for (let i = 0; i < len; i++) {
+      const sym = list[i]!;
+      const state = keepsSymbolUnderInstantiation(c, sym, mapper) ? MemberState.Kept : MemberState.Instantiated;
+      if ((sym.flags & SymbolFlags.Optional) === 0) hasRequiredOwnMembers = true;
+      word |= state << (i * 2);
+    }
+    return new PendingInstantiatedMembers(
+      c,
+      undefined,
+      list,
+      mapper,
+      emptyStateWords,
+      word,
+      listPositions(c, list),
+      true,
+      hasRequiredOwnMembers,
+    );
+  }
+  const states = new Int32Array((len + 15) >> 4);
+  let word = 0;
+  for (let i = 0; i < len; i++) {
+    const sym = list[i]!;
+    const state = keepsSymbolUnderInstantiation(c, sym, mapper) ? MemberState.Kept : MemberState.Instantiated;
+    if ((sym.flags & SymbolFlags.Optional) === 0) hasRequiredOwnMembers = true;
     word |= state << ((i & 15) * 2);
     if ((i & 15) === 15) {
-      states.push(word);
+      states[i >> 4] = word;
       word = 0;
     }
   }
-  if ((list.length & 15) !== 0) states.push(word);
+  if ((len & 15) !== 0) states[len >> 4] = word;
   return new PendingInstantiatedMembers(
     c,
     undefined,
     list,
     mapper,
     states,
+    states[0]!,
     listPositions(c, list),
     true,
     hasRequiredOwnMembers,
@@ -884,6 +1207,20 @@ function getInheritedProperty(c: Checker, base: StructuredType, name: string): S
   return symbol !== undefined && symbolIsValue(c, symbol) ? symbol : undefined;
 }
 
+/** Existence check for `getInheritedProperty` without instantiating pending members (`--fast` L10). */
+function hasInheritedProperty(c: Checker, base: StructuredType, name: string): boolean {
+  if (isReservedMemberName(name)) return false;
+  const pending = base.pendingMembers;
+  if (pending !== undefined) {
+    const h = pending.has(name);
+    if (h >= 0) return h !== 0;
+    const sym = pending.get(name);
+    return sym !== undefined && symbolIsValue(c, sym);
+  }
+  const sym = base.membersValue?.get(name);
+  return sym !== undefined && symbolIsValue(c, sym);
+}
+
 /** The symbol named `name` in a list of properties. Long lists are indexed once. */
 function findProperty(c: Checker, properties: Symbol[], name: string): Symbol | undefined {
   if (properties.length < 16) {
@@ -909,10 +1246,22 @@ export function getResolvedMember(t: StructuredType, name: string): Symbol | und
 /** `t.properties.length !== 0` of a type whose members are resolved, without building a pending table. */
 export function hasResolvedProperties(t: StructuredType): boolean {
   const pending = t.pendingMembers;
-  // Own members are all properties; with none, what the bases add decides.
   if (pending !== undefined && pending.materializedProperties === undefined) {
-    const instantiated = pending as PendingInstantiatedMembers;
-    if (!instantiated.resolving && instantiated.hasOwnMembers) return true;
+    // Own members are all properties; with none, what the bases add decides.
+    if (pending instanceof PendingInstantiatedMembers) {
+      const pf = pending.pendingFlags;
+      if ((pf & PendingFlags.Resolving) === 0) {
+        if ((pf & PendingFlags.HasOwnMembers) !== 0) return true;
+        if ((pf & PendingFlags.HasBases) === 0) return false;
+        if (pending.c.fastMode) {
+          const lazy = pending.lazyPropertiesInOrder(t);
+          if (lazy !== undefined) return lazy.length !== 0;
+        }
+      }
+    } else {
+      const own = pending.hasOwnProperties();
+      if (own >= 0) return own !== 0;
+    }
   }
   return t.properties.length !== 0;
 }
@@ -925,6 +1274,27 @@ export function hasPropertiesOfType(c: Checker, t: Type): boolean {
   return (t.flags & TypeFlags.Object) !== 0 && hasResolvedProperties(resolveStructuredTypeMembers(c, t));
 }
 
+/** `getPropertiesOfObjectType(c, t).length !== 0`, without building a pending table. */
+export function hasPropertiesOfObjectType(c: Checker, t: Type): boolean {
+  return (t.flags & TypeFlags.Object) !== 0 && hasResolvedProperties(resolveStructuredTypeMembers(c, t));
+}
+
+/**
+ * `--fast` L10: returns `getPropertiesOfType(c, t)` in exact order with declared symbols standing
+ * in for uninstantiated pending members, or `undefined` if `t` has no unmaterialized pending table.
+ */
+export function getLazyPropertiesInOrder(c: Checker, t: Type): Symbol[] | undefined {
+  if (!isOwnReducedApparentType(t)) t = getReducedApparentTypeWorker(c, t);
+  if ((t.flags & TypeFlags.Object) === 0) return undefined;
+  const resolved =
+    (t.objectFlags & ObjectFlags.MembersResolved) !== 0 ? (t as StructuredType) : resolveStructuredTypeMembers(c, t);
+  const pending = resolved.pendingMembers;
+  if (pending instanceof PendingInstantiatedMembers && pending.materializedProperties === undefined) {
+    return pending.lazyPropertiesInOrder(resolved);
+  }
+  return undefined;
+}
+
 /**
  * `t.properties.every(p => p is optional)` of a type whose members are resolved and that has
  * properties, without building a pending table where its own members decide.
@@ -932,11 +1302,25 @@ export function hasPropertiesOfType(c: Checker, t: Type): boolean {
 export function resolvedPropertiesAreOptional(t: StructuredType): boolean {
   const pending = t.pendingMembers;
   if (pending !== undefined && pending.materializedProperties === undefined) {
-    const instantiated = pending as PendingInstantiatedMembers;
-    if (!instantiated.resolving) {
-      // A required own member is in the table whatever the bases add.
-      if (instantiated.hasRequiredOwnMembers) return false;
-      if (!instantiated.hasBases) return true;
+    if (pending instanceof PendingInstantiatedMembers) {
+      const pf = pending.pendingFlags;
+      if ((pf & PendingFlags.Resolving) === 0) {
+        // A required own member is in the table whatever the bases add.
+        if ((pf & PendingFlags.HasRequiredOwnMembers) !== 0) return false;
+        if ((pf & PendingFlags.HasBases) === 0) return true;
+        if (pending.c.fastMode) {
+          const lazy = pending.lazyPropertiesInOrder(t);
+          if (lazy !== undefined) {
+            for (let i = 0; i < lazy.length; i++) {
+              if ((lazy[i]!.flags & SymbolFlags.Optional) === 0) return false;
+            }
+            return true;
+          }
+        }
+      }
+    } else {
+      const opt = pending.ownPropertiesAreOptional();
+      if (opt >= 0) return opt !== 0;
     }
   }
   for (const p of t.properties) if ((p.flags & SymbolFlags.Optional) === 0) return false;
@@ -960,8 +1344,7 @@ function resolvePendingObjectTypeMembers(
     return;
   }
   // The members are set once the bases are added: a recursive request for them resolves them again.
-  pending.hasBases = true;
-  pending.resolving = true;
+  pending.pendingFlags = (pending.pendingFlags | PendingFlags.HasBases | PendingFlags.Resolving) | 0;
   for (const baseType of baseTypes) {
     const instantiatedBaseType =
       thisArgument !== undefined
@@ -971,19 +1354,20 @@ function resolvePendingObjectTypeMembers(
     // resolving its members has created every type already, and its table won't change. The
     // reduced apparent type of an object type is itself except for mapped types, whose apparent
     // type getPropertiesOfType computes first.
-    let lazyBase: StructuredType | undefined;
-    if (
-      (instantiatedBaseType.flags & TypeFlags.Object) !== 0 &&
-      (instantiatedBaseType.objectFlags & ObjectFlags.Mapped) === 0
-    ) {
-      const resolved = resolveStructuredTypeMembers(c, instantiatedBaseType);
-      const basePending = resolved.pendingMembers;
-      if (
-        basePending !== undefined &&
-        basePending.materializedProperties === undefined &&
-        !(basePending as PendingInstantiatedMembers).resolving
-      )
-        lazyBase = resolved;
+    let lazyBase: Type | undefined;
+    if ((instantiatedBaseType.flags & TypeFlags.Object) !== 0) {
+      if ((instantiatedBaseType.objectFlags & ObjectFlags.Mapped) === 0 || c.fastMode) {
+        const resolved = resolveStructuredTypeMembers(c, instantiatedBaseType);
+        const basePending = resolved.pendingMembers;
+        if (
+          basePending !== undefined &&
+          basePending.materializedProperties === undefined &&
+          !(basePending instanceof PendingInstantiatedMembers && (basePending.pendingFlags & PendingFlags.Resolving) !== 0)
+        )
+          lazyBase = resolved;
+      }
+    } else if (c.fastMode && (instantiatedBaseType.flags & TypeFlags.Intersection) !== 0) {
+      lazyBase = instantiatedBaseType;
     }
     const baseProperties = lazyBase === undefined ? getPropertiesOfType(c, instantiatedBaseType) : undefined;
     pending.addBase(lazyBase, baseProperties);
@@ -993,18 +1377,26 @@ function resolvePendingObjectTypeMembers(
     if (baseConstructSignatures.length !== 0) constructSignatures = constructSignatures.concat(baseConstructSignatures);
     const inherited =
       instantiatedBaseType !== c.anyType ? getIndexInfosOfType(c, instantiatedBaseType) : [c.anyBaseTypeIndexInfo];
-    const added: IndexInfo[] = [];
-    for (const info of inherited) if (findIndexInfo(indexInfos, info.keyType) === undefined) added.push(info);
-    if (added.length !== 0) indexInfos = indexInfos.concat(added);
+    if (inherited.length !== 0) {
+      let added: IndexInfo[] | undefined;
+      for (let i = 0; i < inherited.length; i++) {
+        const info = inherited[i]!;
+        if (findIndexInfo(indexInfos, info.keyType) === undefined) {
+          if (added === undefined) added = [info];
+          else added.push(info);
+        }
+      }
+      if (added !== undefined) indexInfos = indexInfos.concat(added);
+    }
   }
-  pending.resolving = false;
+  pending.pendingFlags = (pending.pendingFlags & ~PendingFlags.Resolving) | 0;
   setPendingStructuredTypeMembers(c, t, pending, callSignatures, constructSignatures, indexInfos);
 }
 
-function setPendingStructuredTypeMembers(
+export function setPendingStructuredTypeMembers(
   c: Checker,
   type: StructuredType,
-  pending: PendingInstantiatedMembers,
+  pending: PendingMembers,
   callSignatures: Signature[],
   constructSignatures: Signature[],
   indexInfos: IndexInfo[],
@@ -1665,8 +2057,283 @@ export function getPropertiesOfUnionOrIntersectionType(c: Checker, t: UnionOrInt
   }
 }
 
+function isAugmentTypeReady(c: Checker, t: Type): boolean {
+  return (t.flags & TypeFlags.Object) === 0 || (memberResolutionFlags(c, t) & ObjectFlags.MembersResolved) !== 0;
+}
+
+function addMemberNamesToFilter(c: Checker, t: Type, names: Set<string>): boolean {
+  if ((t.flags & TypeFlags.Object) === 0) return true;
+  if ((memberResolutionFlags(c, t) & ObjectFlags.MembersResolved) === 0) return false;
+  const resolved = resolveStructuredTypeMembers(c, t);
+  const members = resolved.membersValue;
+  if (members !== undefined) {
+    for (const k of members.keys()) names.add(k);
+    return true;
+  }
+  const props = resolved.pendingMembers?.materializedProperties;
+  if (props !== undefined) {
+    for (let i = 0; i < props.length; i++) names.add(props[i]!.name);
+    return true;
+  }
+  return false;
+}
+
+function buildAugmentMemberNames(c: Checker, name: string): boolean {
+  if (
+    !c.hasGlobalObjectType ||
+    !isAugmentTypeReady(c, c.globalObjectType) ||
+    !isAugmentTypeReady(c, c.globalFunctionType) ||
+    !isAugmentTypeReady(c, c.globalCallableFunctionType) ||
+    !isAugmentTypeReady(c, c.globalNewableFunctionType)
+  )
+    return true;
+  const names = new Set<string>();
+  if (
+    !addMemberNamesToFilter(c, c.globalObjectType, names) ||
+    !addMemberNamesToFilter(c, c.globalFunctionType, names) ||
+    !addMemberNamesToFilter(c, c.globalCallableFunctionType, names) ||
+    !addMemberNamesToFilter(c, c.globalNewableFunctionType, names)
+  ) {
+    return true;
+  }
+  let firstMask = 0;
+  let lastMask = 0;
+  for (const k of names) {
+    const len = k.length;
+    if (len === 0) {
+      firstMask |= 1;
+      lastMask |= 1;
+    } else {
+      firstMask |= 1 << (k.charCodeAt(0) & 31);
+      lastMask |= 1 << (k.charCodeAt(len - 1) & 31);
+    }
+  }
+  c.augmentMemberNames = names;
+  c.augmentFirstMask = firstMask;
+  c.augmentLastMask = lastMask;
+  return names.has(name);
+}
+
+function buildGlobalObjectMemberNames(c: Checker, name: string): boolean {
+  if (!c.hasGlobalObjectType || !isAugmentTypeReady(c, c.globalObjectType)) return true;
+  const names = new Set<string>();
+  if (!addMemberNamesToFilter(c, c.globalObjectType, names)) return true;
+  let firstMask = 0;
+  let lastMask = 0;
+  for (const k of names) {
+    const len = k.length;
+    if (len === 0) {
+      firstMask |= 1;
+      lastMask |= 1;
+    } else {
+      firstMask |= 1 << (k.charCodeAt(0) & 31);
+      lastMask |= 1 << (k.charCodeAt(len - 1) & 31);
+    }
+  }
+  c.globalObjectMemberNames = names;
+  c.objectFirstMask = firstMask;
+  c.objectLastMask = lastMask;
+  return names.has(name);
+}
+
+/**
+ * Returns `false` when `name` is guaranteed absent from `Object`/`Function`/`CallableFunction`/`NewableFunction`
+ * without forcing any unresolved global type to resolve early.
+ */
+function mayBeAugmentMember(c: Checker, t: Type, resolved: StructuredType, name: string): boolean {
+  const len = name.length;
+  const firstBit = len === 0 ? 1 : 1 << (name.charCodeAt(0) & 31);
+  const lastBit = len === 0 ? 1 : 1 << (name.charCodeAt(len - 1) & 31);
+  const all = c.augmentMemberNames;
+  if (all !== undefined) {
+    if ((c.augmentFirstMask & firstBit) === 0 || (c.augmentLastMask & lastBit) === 0) return false;
+    return all.has(name);
+  }
+  if (!buildAugmentMemberNames(c, name)) return false;
+  if (c.augmentMemberNames !== undefined) return true;
+  // Not all 4 global types resolved yet: for non-callable objects, globalObjectType alone decides.
+  if (t !== c.anyFunctionType && resolved.callSignatures.length === 0 && resolved.constructSignatures.length === 0) {
+    const obj = c.globalObjectMemberNames;
+    if (obj !== undefined) {
+      if ((c.objectFirstMask & firstBit) === 0 || (c.objectLastMask & lastBit) === 0) return false;
+      return obj.has(name);
+    }
+    return buildGlobalObjectMemberNames(c, name);
+  }
+  return true;
+}
+
 export function getPropertyOfType(c: Checker, t: Type, name: string): Symbol | undefined {
   return getPropertyOfTypeEx(c, t, name, false, false);
+}
+
+/**
+ * `--fast` L10: `getPropertyOfObjectType(c, t, name) !== undefined` without instantiating pending members.
+ */
+export function hasPropertyOfObjectType(c: Checker, t: Type, name: string): boolean {
+  if ((t.flags & TypeFlags.Object) === 0) return false;
+  const resolved =
+    (t.objectFlags & ObjectFlags.MembersResolved) !== 0 ? (t as StructuredType) : resolveStructuredTypeMembers(c, t);
+  const pending = resolved.pendingMembers;
+  if (pending !== undefined) {
+    const h =
+      pending instanceof PendingInstantiatedMembers
+        ? pending.has(name)
+        : pending instanceof PropertyMembers
+          ? pending.has(name)
+          : pending.has(name);
+    if (h >= 0) return h !== 0;
+    const sym =
+      pending instanceof PendingInstantiatedMembers
+        ? pending.get(name)
+        : pending instanceof PropertyMembers
+          ? pending.get(name)
+          : pending.get(name);
+    return (
+      sym !== undefined &&
+      ((sym.flags & SymbolFlags.Value) !== 0 || ((sym.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, sym)))
+    );
+  }
+  const sym = resolved.membersValue?.get(name);
+  return (
+    sym !== undefined &&
+    ((sym.flags & SymbolFlags.Value) !== 0 || ((sym.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, sym)))
+  );
+}
+
+/**
+ * `--fast` L10: `getPropertyOfType(c, t, name) !== undefined` without instantiating pending members
+ * or creating synthetic intersection property symbols.
+ */
+export function hasPropertyOfType(c: Checker, t: Type, name: string): boolean {
+  return hasPropertyOfTypeEx(c, t, name, false);
+}
+
+export function hasPropertyOfTypeEx(
+  c: Checker,
+  t: Type,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+): boolean {
+  if (t.flags !== TypeFlags.Object || (t.objectFlags & ObjectFlags.Mapped) !== 0) {
+    if (!isOwnReducedApparentType(t)) t = getReducedApparentTypeWorker(c, t);
+  }
+  if ((t.flags & TypeFlags.Object) !== 0) {
+    const resolved =
+      (t.objectFlags & ObjectFlags.MembersResolved) !== 0 ? (t as StructuredType) : resolveStructuredTypeMembers(c, t);
+    const pending = resolved.pendingMembers;
+    let foundOwn = false;
+    let hasRawSymbol = false;
+    if (pending !== undefined) {
+      let h: number;
+      if (pending instanceof PendingInstantiatedMembers) {
+        h = pending.has(name);
+        if (h > 0) {
+          hasRawSymbol = true;
+          foundOwn = true;
+        } else if (h < 0) {
+          const sym = pending.get(name);
+          if (sym !== undefined) {
+            hasRawSymbol = true;
+            foundOwn =
+              (sym.flags & SymbolFlags.Value) !== 0 || ((sym.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, sym));
+          }
+        }
+      } else if (pending instanceof PropertyMembers) {
+        h = pending.has(name);
+        if (h > 0) {
+          hasRawSymbol = true;
+          foundOwn = true;
+        } else if (h < 0) {
+          const sym = pending.get(name);
+          if (sym !== undefined) {
+            hasRawSymbol = true;
+            foundOwn =
+              (sym.flags & SymbolFlags.Value) !== 0 || ((sym.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, sym));
+          }
+        }
+      } else {
+        h = pending.has(name);
+        if (h > 0) {
+          hasRawSymbol = true;
+          foundOwn = true;
+        } else if (h < 0) {
+          const sym = pending.get(name);
+          if (sym !== undefined) {
+            hasRawSymbol = true;
+            foundOwn =
+              (sym.flags & SymbolFlags.Value) !== 0 || ((sym.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, sym));
+          }
+        }
+      }
+    } else {
+      const sym = resolved.membersValue?.get(name);
+      if (sym !== undefined) {
+        hasRawSymbol = true;
+        foundOwn =
+          (sym.flags & SymbolFlags.Value) !== 0 || ((sym.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, sym));
+      }
+    }
+    if (hasRawSymbol) {
+      const tSym = t.symbol;
+      if (
+        tSym !== undefined &&
+        (tSym.flags & SymbolFlags.ValueModule) !== 0 &&
+        c.symbolLinks(tSym).typeOnlyExportStarMap?.has(name) === true
+      )
+        return false;
+      if (foundOwn) return true;
+    }
+    if (skipObjectFunctionPropertyAugment) return false;
+    const allAug = c.augmentMemberNames;
+    if (allAug !== undefined) {
+      const len = name.length;
+      if (
+        len !== 0 &&
+        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+      )
+        return false;
+      if (!allAug.has(name)) return false;
+    } else if (!mayBeAugmentMember(c, t, resolved, name)) {
+      return false;
+    }
+    let functionType: Type | undefined;
+    if (t === c.anyFunctionType) functionType = c.globalFunctionType;
+    else if (resolved.callSignatures.length !== 0) functionType = c.globalCallableFunctionType;
+    else if (resolved.constructSignatures.length !== 0) functionType = c.globalNewableFunctionType;
+    if (functionType !== undefined && hasPropertyOfObjectType(c, functionType, name)) return true;
+    return hasPropertyOfObjectType(c, c.globalObjectType, name);
+  }
+  if ((t.flags & TypeFlags.Intersection) !== 0) {
+    const inter = t as UnionOrIntersectionType;
+    const known = sideOf(c, inter).membersOf;
+    if (known !== undefined) {
+      if (known.propertyCacheWithoutFunctionPropertyAugment?.has(name) === true) return true;
+      if (!skipObjectFunctionPropertyAugment && known.propertyCache?.has(name) === true) return true;
+    }
+    const types = inter.types;
+    for (let i = 0; i < types.length; i++) {
+      const app = getApparentType(c, types[i]!);
+      if (isErrorType(c, app) || (app.flags & TypeFlags.Never) !== 0) continue;
+      if (hasPropertyOfTypeEx(c, app, name, true)) return true;
+    }
+    if (!skipObjectFunctionPropertyAugment) {
+      for (let i = 0; i < types.length; i++) {
+        const app = getApparentType(c, types[i]!);
+        if (isErrorType(c, app) || (app.flags & TypeFlags.Never) !== 0) continue;
+        if (hasPropertyOfTypeEx(c, app, name, false)) return true;
+      }
+    }
+    return false;
+  }
+  if ((t.flags & TypeFlags.Union) !== 0) {
+    return (
+      getPropertyOfUnionOrIntersectionType(c, t as UnionOrIntersectionType, name, skipObjectFunctionPropertyAugment) !==
+      undefined
+    );
+  }
+  return false;
 }
 
 /**
@@ -1680,24 +2347,92 @@ export function getPropertyOfTypeEx(
   skipObjectFunctionPropertyAugment: boolean,
   includeTypeOnlyMembers: boolean,
 ): Symbol | undefined {
-  if (!isOwnReducedApparentType(t)) t = getReducedApparentTypeWorker(c, t);
+  if (
+    t.flags === TypeFlags.Object &&
+    (t.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved
+  ) {
+    const resolved = t as StructuredType;
+    const pending = resolved.pendingMembers;
+    if (pending === undefined) {
+      const members = resolved.membersValue;
+      const symbol = members !== undefined ? members.get(name) : undefined;
+      if (symbol !== undefined) {
+        if (includeTypeOnlyMembers) return symbol;
+        const tSym = t.symbol;
+        if (
+          (tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) &&
+          (symbol.flags & SymbolFlags.Value) !== 0
+        )
+          return symbol;
+      } else if (skipObjectFunctionPropertyAugment) {
+        return undefined;
+      } else {
+        const allAug = c.augmentMemberNames;
+        if (allAug !== undefined && !allAug.has(name)) return undefined;
+      }
+    } else if (pending instanceof PendingInstantiatedMembers) {
+      let hit = pending.firstInstantiated;
+      if (hit === undefined || hit.name !== name) {
+        const second = pending.secondInstantiated;
+        hit = second !== undefined && second.name === name ? second : undefined;
+      }
+      if (hit !== undefined) {
+        if (includeTypeOnlyMembers) return hit;
+        const tSym = t.symbol;
+        if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+          return hit;
+      } else if (pending.baseCount === 0 && !pending.positions.has(name)) {
+        if (skipObjectFunctionPropertyAugment) return undefined;
+        const allAug = c.augmentMemberNames;
+        if (allAug !== undefined && !allAug.has(name)) return undefined;
+      }
+    }
+  }
+  if (t.flags !== TypeFlags.Object || (t.objectFlags & ObjectFlags.Mapped) !== 0) {
+    if (!isOwnReducedApparentType(t)) t = getReducedApparentTypeWorker(c, t);
+  }
   if ((t.flags & TypeFlags.Object) !== 0) {
     // The first test of resolveStructuredTypeMembers, here where most lookups find the members resolved.
     const resolved =
       (t.objectFlags & ObjectFlags.MembersResolved) !== 0 ? (t as StructuredType) : resolveStructuredTypeMembers(c, t);
-    const symbol = getResolvedMember(resolved, name);
-    if (symbol !== undefined && includeTypeOnlyMembers) return symbol;
+    const pending = resolved.pendingMembers;
+    const symbol =
+      pending === undefined
+        ? resolved.membersValue?.get(name)
+        : pending instanceof PendingInstantiatedMembers
+          ? pending.baseCount === 0
+            ? pending.ownMember(name)
+            : pending.get(name)
+          : pending instanceof PropertyMembers
+            ? pending.get(name)
+            : pending.get(name);
     if (symbol !== undefined) {
+      if (includeTypeOnlyMembers) return symbol;
       // A module's member that only an `export type *` declaration exports is not a value.
+      const tSym = t.symbol;
       if (
-        t.symbol !== undefined &&
-        (t.symbol.flags & SymbolFlags.ValueModule) !== 0 &&
-        c.symbolLinks(t.symbol).typeOnlyExportStarMap?.has(name) === true
+        tSym !== undefined &&
+        (tSym.flags & SymbolFlags.ValueModule) !== 0 &&
+        c.symbolLinks(tSym).typeOnlyExportStarMap?.has(name) === true
       )
         return undefined;
-      if (symbolIsValue(c, symbol)) return symbol;
+      if ((symbol.flags & SymbolFlags.Value) !== 0 || ((symbol.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, symbol)))
+        return symbol;
     }
     if (skipObjectFunctionPropertyAugment) return undefined;
+    const allAug = c.augmentMemberNames;
+    if (allAug !== undefined) {
+      const len = name.length;
+      if (
+        len !== 0 &&
+        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+      )
+        return undefined;
+      if (!allAug.has(name)) return undefined;
+    } else if (!mayBeAugmentMember(c, t, resolved, name)) {
+      return undefined;
+    }
     let functionType: Type | undefined;
     if (t === c.anyFunctionType) functionType = c.globalFunctionType;
     else if (resolved.callSignatures.length !== 0) functionType = c.globalCallableFunctionType;
@@ -1881,18 +2616,54 @@ export function positionsOfNamesFoundInSource(
   if (index === undefined) return undefined;
   const positions = index.positions;
   const found: number[] = [];
-  for (const list of [sourceProperties, functionProperties, objectProperties])
-    for (const p of list) {
-      const position = positions.get(p.name);
-      if (position !== undefined && !found.includes(position)) found.push(position);
+  for (let i = 0; i < sourceProperties.length; i++) {
+    const position = positions.get(sourceProperties[i]!.name);
+    if (position !== undefined) found.push(position);
+  }
+  const baseLen = found.length;
+  for (let i = 0; i < functionProperties.length; i++) {
+    const position = positions.get(functionProperties[i]!.name);
+    if (position !== undefined && (baseLen === 0 || found.indexOf(position) === -1)) found.push(position);
+  }
+  const afterFuncLen = found.length;
+  for (let i = 0; i < objectProperties.length; i++) {
+    const position = positions.get(objectProperties[i]!.name);
+    if (position !== undefined && (afterFuncLen === 0 || found.indexOf(position) === -1)) found.push(position);
+  }
+  const len = found.length;
+  if (len <= 1) return found;
+  if (len <= 32) {
+    for (let i = 1; i < len; i++) {
+      const key = found[i]!;
+      let j = i - 1;
+      while (j >= 0 && found[j]! > key) {
+        found[j + 1] = found[j]!;
+        j--;
+      }
+      found[j + 1] = key;
     }
+    return found;
+  }
   return found.sort((a, b) => a - b);
 }
 
 export function getPropertyOfObjectType(c: Checker, t: Type, name: string): Symbol | undefined {
   if ((t.flags & TypeFlags.Object) === 0) return undefined;
-  const symbol = getResolvedMember(resolveStructuredTypeMembers(c, t), name);
-  return symbol !== undefined && symbolIsValue(c, symbol) ? symbol : undefined;
+  const resolved =
+    (t.objectFlags & ObjectFlags.MembersResolved) !== 0 ? (t as StructuredType) : resolveStructuredTypeMembers(c, t);
+  const pending = resolved.pendingMembers;
+  const symbol =
+    pending === undefined
+      ? resolved.membersValue?.get(name)
+      : pending instanceof PendingInstantiatedMembers
+        ? pending.get(name)
+        : pending instanceof PropertyMembers
+          ? pending.get(name)
+          : pending.get(name);
+  return symbol !== undefined &&
+    ((symbol.flags & SymbolFlags.Value) !== 0 || ((symbol.flags & SymbolFlags.Alias) !== 0 && symbolIsValue(c, symbol)))
+    ? symbol
+    : undefined;
 }
 
 export function getTypeOfPropertyOfType(c: Checker, t: Type, name: string): Type | undefined {
@@ -1991,7 +2762,9 @@ export function createUnionOrIntersectionProperty(
 ): Symbol | undefined {
   let propFlags = SymbolFlags.None;
   let singleProp: Symbol | undefined;
+  let singlePropTarget: Symbol | undefined;
   let propSet: Symbol[] | undefined;
+  let propSeen: Set<Symbol> | undefined;
   let indexTypes: Type[] | undefined;
   const isUnion = (containingType.flags & TypeFlags.Union) !== 0;
   // Flags propagated when present in every constituent.
@@ -2005,7 +2778,10 @@ export function createUnionOrIntersectionProperty(
     const prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
     if (prop !== undefined) {
       const modifiers = getDeclarationModifierFlagsFromSymbol(c, prop, false);
-      const writeModifiers = getDeclarationModifierFlagsFromSymbol(c, prop, true);
+      const writeModifiers =
+        (prop.checkFlags & CheckFlags.Synthetic) !== 0 || (prop.flags & SymbolFlags.SetAccessor) !== 0
+          ? getDeclarationModifierFlagsFromSymbol(c, prop, true)
+          : modifiers;
       if ((prop.flags & SymbolFlags.ClassMember) !== 0) {
         if (isUnion) optionalFlag |= prop.flags & SymbolFlags.Optional;
         else optionalFlag &= prop.flags;
@@ -2014,15 +2790,25 @@ export function createUnionOrIntersectionProperty(
         singleProp = prop;
         propFlags = prop.flags & SymbolFlags.Accessor || SymbolFlags.Property;
       } else if (prop !== singleProp) {
-        const isInstantiation = getTargetSymbol(c, prop) === getTargetSymbol(c, singleProp);
+        if (singlePropTarget === undefined) singlePropTarget = getTargetSymbol(c, singleProp);
+        const isInstantiation = getTargetSymbol(c, prop) === singlePropTarget;
         // Instantiations with identical types are equivalent; keep the first.
         if (isInstantiation && compareProperties(c, singleProp, prop, ComparerKind.Equal) === Ternary.True) {
           mergedInstantiations =
             singleProp.parent !== undefined &&
             getLocalTypeParametersOfClassOrInterfaceOrTypeAlias(c, singleProp.parent).length !== 0;
         } else {
-          if (propSet === undefined) propSet = [singleProp];
-          if (!propSet.includes(prop)) propSet.push(prop);
+          if (propSet === undefined) {
+            propSet = [singleProp, prop];
+          } else if (propSeen !== undefined) {
+            if (!propSeen.has(prop)) {
+              propSeen.add(prop);
+              propSet.push(prop);
+            }
+          } else if (!propSet.includes(prop)) {
+            propSet.push(prop);
+            if (propSet.length >= 8) propSeen = new Set(propSet);
+          }
         }
         // Accessor flags survive only when the same in all constituents.
         if (
@@ -2031,8 +2817,12 @@ export function createUnionOrIntersectionProperty(
         )
           propFlags = (propFlags & ~SymbolFlags.Accessor) | SymbolFlags.Property;
       }
-      if (isUnion && isReadonlySymbol(c, prop)) checkFlags |= CheckFlags.Readonly;
-      else if (!isUnion && !isReadonlySymbol(c, prop)) checkFlags &= ~CheckFlags.Readonly;
+      if (isUnion) {
+        if ((checkFlags & CheckFlags.Readonly) === 0 && isReadonlySymbolWithModifiers(c, prop, modifiers))
+          checkFlags |= CheckFlags.Readonly;
+      } else if ((checkFlags & CheckFlags.Readonly) !== 0 && !isReadonlySymbolWithModifiers(c, prop, modifiers)) {
+        checkFlags &= ~CheckFlags.Readonly;
+      }
       if ((modifiers & (ModifierFlags.Protected | ModifierFlags.Public)) === ModifierFlags.Protected)
         checkFlags |= CheckFlags.ContainsProtected;
       else if ((modifiers & (ModifierFlags.Private | ModifierFlags.Public)) === ModifierFlags.Private)
@@ -2084,7 +2874,10 @@ export function createUnionOrIntersectionProperty(
     // Merged instantiations get a clone without a union parent, so `Array<T>.length` prints as such.
     let singlePropType: Type | undefined;
     let singlePropMapper: TypeMapper | undefined;
-    if ((singleProp.flags & SymbolFlags.Transient) !== 0) {
+    if (singleProp instanceof InstantiatedSymbol) {
+      singlePropType = singleProp.instType;
+      singlePropMapper = singleProp.instMapper;
+    } else if ((singleProp.flags & SymbolFlags.Transient) !== 0) {
       const id = getSymbolId(singleProp);
       singlePropType = c.symbolTypes.get(id);
       singlePropMapper = c.symbolMappers.get(id);
@@ -2097,37 +2890,68 @@ export function createUnionOrIntersectionProperty(
     links.writeType = getWriteTypeOfSymbol(c, singleProp);
     return clone;
   }
-  const props = propSet ?? [singleProp];
-  const declarations: Node[] = [];
+  let firstDecl: Node | undefined;
+  let declarations: Node[] | undefined;
+  let seenDecls: Set<Node> | undefined;
   let firstType: Type | undefined;
   let nameType: Type | undefined;
   const propTypes: Type[] = [];
   let writeTypes: Type[] | undefined;
   let firstValueDeclaration: Node | undefined;
   let hasNonUniformValueDeclaration = false;
-  for (const prop of props) {
+  const propCount = propSet !== undefined ? propSet.length : 1;
+  for (let pi = 0; pi < propCount; pi++) {
+    const prop = propSet !== undefined ? propSet[pi]! : singleProp;
     if (firstValueDeclaration === undefined) firstValueDeclaration = prop.valueDeclaration;
     else if (prop.valueDeclaration !== undefined && prop.valueDeclaration !== firstValueDeclaration)
       hasNonUniformValueDeclaration = true;
-    for (const d of getDeclarations(prop)) if (!declarations.includes(d)) declarations.push(d);
+    for (let di = 0, dn = declarationCount(prop); di < dn; di++) {
+      const d = declarationAt(prop, di);
+      if (seenDecls !== undefined) {
+        if (!seenDecls.has(d)) {
+          seenDecls.add(d);
+          declarations!.push(d);
+        }
+      } else if (declarations !== undefined) {
+        if (!declarations.includes(d)) {
+          declarations.push(d);
+          if (declarations.length >= 8) seenDecls = new Set(declarations);
+        }
+      } else if (firstDecl === undefined) {
+        firstDecl = d;
+      } else if (d !== firstDecl) {
+        declarations = [firstDecl, d];
+      }
+    }
     const t = getTypeOfSymbol(c, prop);
     if (firstType === undefined) {
       firstType = t;
       nameType = c.symbolNameTypes.get(getSymbolId(prop));
     }
-    const writeType = getWriteTypeOfSymbol(c, prop);
+    const writeType =
+      (prop.checkFlags & CheckFlags.SyntheticProperty) === 0 && (prop.flags & SymbolFlags.Accessor) === 0
+        ? (prop.flags & (SymbolFlags.Property | SymbolFlags.Optional)) === (SymbolFlags.Property | SymbolFlags.Optional)
+          ? removeMissingType(c, t, true)
+          : t
+        : getWriteTypeOfSymbol(c, prop);
     if (writeTypes !== undefined || writeType !== t) {
       if (writeTypes === undefined) writeTypes = propTypes.slice();
       writeTypes.push(writeType);
     }
     if (t !== firstType) checkFlags |= CheckFlags.HasNonUniformType;
-    if (isLiteralType(t) || isPatternLiteralType(c, t)) checkFlags |= CheckFlags.HasLiteralType;
+    if ((checkFlags & CheckFlags.HasLiteralType) === 0 && (isLiteralType(t) || isPatternLiteralType(c, t)))
+      checkFlags |= CheckFlags.HasLiteralType;
     if ((t.flags & TypeFlags.Never) !== 0 && t !== c.uniqueLiteralType) checkFlags |= CheckFlags.HasNeverType;
     propTypes.push(t);
   }
   if (indexTypes !== undefined) for (const t of indexTypes) propTypes.push(t);
   const result = c.newSymbolWithCheckFlags(propFlags | optionalFlag, name, checkFlags | syntheticFlag);
-  setDeclarations(result, declarations);
+  if (declarations !== undefined) {
+    result.setFirst(declarations[0]);
+    result.moreDeclarations = declarations;
+  } else if (firstDecl !== undefined) {
+    result.setFirst(firstDecl);
+  }
   if (!hasNonUniformValueDeclaration && firstValueDeclaration !== undefined) {
     result.valueDeclaration = firstValueDeclaration;
     result.parent = getSymbol(firstValueDeclaration)?.parent;
@@ -2155,6 +2979,7 @@ export function isObjectLiteralType(t: Type): boolean {
 }
 
 export function getTargetSymbol(c: Checker, s: Symbol): Symbol {
+  if (s instanceof InstantiatedSymbol) return s.instTarget;
   return (s.checkFlags & CheckFlags.Instantiated) !== 0 ? c.symbolTargets.get(getSymbolId(s))! : s;
 }
 
@@ -2163,19 +2988,32 @@ export function isPrototypeProperty(symbol: Symbol): boolean {
 }
 
 function hasCommonDeclaration(symbols: Symbol[]): boolean {
-  let common: Set<Node> | undefined;
-  for (const symbol of symbols) {
-    if (declarationCount(symbol) === 0) return false;
-    if (common === undefined) {
-      common = new Set(getDeclarations(symbol));
-      continue;
+  if (symbols.length === 0) return false;
+  const first = symbols[0]!;
+  const firstCount = declarationCount(first);
+  if (firstCount === 0) return false;
+  if (firstCount === 1) {
+    const decl = first.declaration!;
+    for (let i = 1; i < symbols.length; i++) {
+      if (!hasDeclaration(symbols[i]!, decl)) return false;
     }
+    return true;
+  }
+  let common = new Set<Node>();
+  for (let i = 0; i < firstCount; i++) common.add(declarationAt(first, i));
+  for (let i = 1; i < symbols.length; i++) {
+    const symbol = symbols[i]!;
+    const count = declarationCount(symbol);
+    if (count === 0) return false;
     const next = new Set<Node>();
-    for (const d of getDeclarations(symbol)) if (common.has(d)) next.add(d);
+    for (let j = 0; j < count; j++) {
+      const d = declarationAt(symbol, j);
+      if (common.has(d)) next.add(d);
+    }
     if (next.size === 0) return false;
     common = next;
   }
-  return common !== undefined && common.size !== 0;
+  return common.size !== 0;
 }
 
 export function createSymbolWithType(c: Checker, source: Symbol, t: Type | undefined): Symbol {
@@ -2200,7 +3038,7 @@ export function getSignaturesOfStructuredType(c: Checker, t: Type, kind: Signatu
   if ((t.flags & TypeFlags.StructuredType) === 0) return emptySignatures;
   // Mapped types never have call or construct signatures; in `--fast` mode avoid resolving their
   // members solely to answer a signature query.
-  if (isFastMode() && (t.objectFlags & ObjectFlags.Mapped) !== 0) return emptySignatures;
+  if (c.fastMode && (t.objectFlags & ObjectFlags.Mapped) !== 0) return emptySignatures;
   const resolved = resolveStructuredTypeMembers(c, t);
   return kind === SignatureKind.Call ? resolved.callSignatures : resolved.constructSignatures;
 }
@@ -2406,8 +3244,8 @@ export function getTypeWithThisArgument(
     const count = typeArguments.length;
     if (target.typeParameterCount() !== count) return t;
     const receiver = thisArgument ?? target.thisType!;
-    if (count === 0) return createTypeReference(c, target, [receiver]);
-    if (count === 1) return createTypeReference(c, target, [typeArguments[0]!, receiver]);
+    if (count === 0) return createTypeReference1(c, target, receiver);
+    if (count === 1) return createTypeReference2(c, target, typeArguments[0]!, receiver);
     const withThis = new Array<Type>(count + 1);
     for (let i = 0; i < count; i++) withThis[i] = typeArguments[i]!;
     withThis[count] = receiver;
@@ -2415,14 +3253,19 @@ export function getTypeWithThisArgument(
   }
   if ((t.flags & TypeFlags.Intersection) !== 0) {
     const types = typesOf(t);
-    let changed = false;
-    const newTypes: Type[] = [];
-    for (const u of types) {
+    let newTypes: Type[] | undefined;
+    for (let i = 0; i < types.length; i++) {
+      const u = types[i]!;
       const n = getTypeWithThisArgument(c, u, thisArgument, needApparentType);
-      if (n !== u) changed = true;
-      newTypes.push(n);
+      if (newTypes !== undefined) {
+        newTypes.push(n);
+      } else if (n !== u) {
+        newTypes = [];
+        for (let j = 0; j < i; j++) newTypes.push(types[j]!);
+        newTypes.push(n);
+      }
     }
-    return changed ? getIntersectionType(c, newTypes) : t;
+    return newTypes !== undefined ? getIntersectionType(c, newTypes) : t;
   }
   return needApparentType ? getApparentType(c, t) : t;
 }
@@ -2483,13 +3326,19 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
   }
   const skipped = getCostliestConstituent(c, t);
   // The other constituents' properties by name, without repeating a symbol.
-  const byName = new Map<string, Symbol[]>();
+  // Most names appear in a single constituent: keep a single Symbol directly to avoid 1-element arrays.
+  const byName = new Map<string, Symbol | Symbol[]>();
   for (const current of t.types) {
     if (current === skipped) continue;
     for (const prop of getPropertiesOfType(c, current)) {
-      const props = byName.get(prop.name);
-      if (props === undefined) byName.set(prop.name, [prop]);
-      else if (!props.includes(prop)) props.push(prop);
+      const existing = byName.get(prop.name);
+      if (existing === undefined) {
+        byName.set(prop.name, prop);
+      } else if (Array.isArray(existing)) {
+        if (!existing.includes(prop)) existing.push(prop);
+      } else if (existing !== prop) {
+        byName.set(prop.name, [existing, prop]);
+      }
     }
   }
   let skippedType: Type | undefined;
@@ -2497,24 +3346,37 @@ function hasNeverReducedProperty(c: Checker, t: IntersectionType): boolean {
     skippedType = getApparentType(c, skipped);
     if (isErrorType(c, skippedType) || (skippedType.flags & TypeFlags.Never) !== 0) skippedType = undefined;
   }
-  for (const [name, props] of byName) {
-    if (skippedType !== undefined) {
+  for (const [name, entry] of byName) {
+    let hasLiteralOrPrivate = false;
+    if (Array.isArray(entry)) {
+      if (skippedType !== undefined) {
+        const prop = getPropertyOfTypeEx(c, skippedType, name, true, false);
+        if (prop !== undefined && !entry.includes(prop)) entry.push(prop);
+      }
+      hasLiteralOrPrivate = someLiteralOrPrivateProperty(c, entry);
+    } else {
+      if (skippedType === undefined) continue;
       const prop = getPropertyOfTypeEx(c, skippedType, name, true, false);
-      if (prop !== undefined && !props.includes(prop)) props.push(prop);
+      if (prop === undefined || prop === entry) continue;
+      hasLiteralOrPrivate = isLiteralOrPrivateProperty(c, entry) || isLiteralOrPrivateProperty(c, prop);
     }
-    if (props.length < 2 || !someLiteralOrPrivateProperty(c, props)) continue;
+    if (!hasLiteralOrPrivate) continue;
     const combined = getPropertyOfUnionOrIntersectionType(c, t, name, true);
     if (combined !== undefined && isNeverReducedProperty(c, combined)) return true;
   }
   return false;
 }
 
+function isLiteralOrPrivateProperty(c: Checker, prop: Symbol): boolean {
+  if ((getDeclarationModifierFlagsFromSymbol(c, prop, false) & ModifierFlags.Private) !== 0) return true;
+  const t = getTypeOfSymbol(c, prop);
+  return isLiteralType(t) || isPatternLiteralType(c, t);
+}
+
 /** Whether a property of `props` has a literal type or is private, as createUnionOrIntersectionProperty tests them. */
 function someLiteralOrPrivateProperty(c: Checker, props: Symbol[]): boolean {
-  for (const prop of props) {
-    if ((getDeclarationModifierFlagsFromSymbol(c, prop, false) & ModifierFlags.Private) !== 0) return true;
-    const t = getTypeOfSymbol(c, prop);
-    if (isLiteralType(t) || isPatternLiteralType(c, t)) return true;
+  for (let i = 0; i < props.length; i++) {
+    if (isLiteralOrPrivateProperty(c, props[i]!)) return true;
   }
   return false;
 }
@@ -2532,11 +3394,16 @@ function getCostliestConstituent(c: Checker, t: IntersectionType): Type | undefi
     if ((apparent.flags & TypeFlags.Object) === 0) continue;
     const resolved = resolveStructuredTypeMembers(c, apparent);
     const pending = resolved.pendingMembers;
-    if (pending !== undefined && pending.materializedProperties === undefined) {
-      const size = (pending as PendingInstantiatedMembers).positions.size;
+    if (pending instanceof PendingInstantiatedMembers && pending.materializedProperties === undefined) {
+      const size = pending.positions.size;
       if (size > costliestPending) {
         costliest = current;
         costliestPending = size;
+      }
+    } else if (pending !== undefined && pending.materializedProperties === undefined) {
+      if (16 > costliestPending) {
+        costliest = current;
+        costliestPending = 16;
       }
     } else if (costliestPending === 0 && resolved.propertiesValue.length > costliestProperties) {
       costliest = current;
@@ -2587,7 +3454,7 @@ export function getReducedApparentType(c: Checker, t: Type): Type {
  * applies to it (getReducedType changes only intersections and unions with intersections). The hot
  * member lookups below test this inline before calling getReducedApparentTypeWorker.
  */
-function isOwnReducedApparentType(t: Type): boolean {
+export function isOwnReducedApparentType(t: Type): boolean {
   return (
     isOwnApparentType(t) &&
     ((t.flags & TypeFlags.Union) === 0 || (t.objectFlags & ObjectFlags.ContainsIntersections) === 0)
@@ -2637,35 +3504,56 @@ function hasConstrainedTypeData(t: Type): boolean {
   );
 }
 
-/** A type on the base-constraint walk: its recursion identity and the id it was created with. */
-interface BaseConstraintFrame {
-  identity: RecursionId;
-  id: number;
-}
-
 /**
  * Whether the walk already visited a type with this identity at an id no higher than `id`. Type ids
  * follow creation order: expanding instantiations (`Foo<T>` -> `Foo<Foo<T>>`) create higher ids,
  * while walking into the object type of an indexed access (`T["a"]["a"]` -> `T["a"]`) moves to lower
  * ids and terminates.
  */
-function repeatsInBaseConstraintWalk(identity: RecursionId, id: number, stack: BaseConstraintFrame[]): boolean {
-  for (const frame of stack) if (frame.identity === identity && id >= frame.id) return true;
+function repeatsInBaseConstraintWalk(
+  c: Checker,
+  identity: RecursionId,
+  id: number,
+  start: number,
+  end: number,
+): boolean {
+  const identities = c.baseConstraintIdentities;
+  const ids = c.baseConstraintTypeIds;
+  for (let i = start; i < end; i++) {
+    if (identities[i] === identity && id >= ids[i]!) return true;
+  }
   return false;
 }
 
-export function getResolvedBaseConstraint(c: Checker, t: Type, stack?: BaseConstraintFrame[]): Type {
+export function getResolvedBaseConstraint(c: Checker, t: Type): Type {
+  return getResolvedBaseConstraintWorker(c, t, c.baseConstraintTop);
+}
+
+function getResolvedBaseConstraintWorker(c: Checker, t: Type, start: number): Type {
   if (!hasConstrainedTypeData(t)) return t;
-  if (t.resolvedBaseConstraint !== undefined) return t.resolvedBaseConstraint;
   const side = sideOf(c, t);
   if (side.resolvedBaseConstraint !== undefined) return side.resolvedBaseConstraint;
   if (!pushTypeResolution(c, t, TypeSystemPropertyName.ResolvedBaseConstraint)) return c.circularConstraintType;
   let constraint: Type | undefined;
   // At least 10 levels; up to 50 without deeply nested types on the stack.
   const identity = getRecursionIdentity(c, t);
-  const current = stack ?? [];
-  if (current.length < 10 || (current.length < 50 && !repeatsInBaseConstraintWalk(identity, t.id, current)))
-    constraint = computeBaseConstraint(c, getSimplifiedType(c, t, false), current.concat([{ identity, id: t.id }]));
+  const top = c.baseConstraintTop;
+  const depth = top - start;
+  if (depth < 10 || (depth < 50 && !repeatsInBaseConstraintWalk(c, identity, t.id, start, top))) {
+    if (top >= c.baseConstraintIdentities.length) {
+      const next = new Int32Array(c.baseConstraintIdentities.length * 2);
+      next.set(c.baseConstraintIdentities);
+      c.baseConstraintIdentities = next;
+      const nextIds = new Int32Array(c.baseConstraintTypeIds.length * 2);
+      nextIds.set(c.baseConstraintTypeIds);
+      c.baseConstraintTypeIds = nextIds;
+    }
+    c.baseConstraintIdentities[top] = identity;
+    c.baseConstraintTypeIds[top] = t.id;
+    c.baseConstraintTop = top + 1;
+    constraint = computeBaseConstraint(c, getSimplifiedType(c, t, false), start);
+    c.baseConstraintTop = top;
+  }
   if (!popTypeResolution(c)) {
     if ((t.flags & TypeFlags.TypeParameter) !== 0) {
       const errorNode = getConstraintDeclaration(t);
@@ -2679,18 +3567,18 @@ export function getResolvedBaseConstraint(c: Checker, t: Type, stack?: BaseConst
   return constraint;
 }
 
-function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]): Type | undefined {
+function computeBaseConstraint(c: Checker, t: Type, start: number): Type | undefined {
   const flags = t.flags;
   if ((flags & TypeFlags.TypeParameter) !== 0) {
     const constraint = getConstraintFromTypeParameter(c, t);
-    return (t as TypeParameter).isThisType ? constraint : getNextBaseConstraint(c, constraint, stack);
+    return (t as TypeParameter).isThisType ? constraint : getNextBaseConstraint(c, constraint, start);
   }
   if ((flags & TypeFlags.UnionOrIntersection) !== 0) {
     const types = typesOf(t);
     const constraints: Type[] = [];
     let different = false;
     for (const s of types) {
-      const constraint = getNextBaseConstraint(c, s, stack);
+      const constraint = getNextBaseConstraint(c, s, start);
       if (constraint !== undefined) {
         if (constraint !== s) different = true;
         constraints.push(constraint);
@@ -2708,7 +3596,7 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
         getNameTypeFromMappedType(c, target as MappedType) !== undefined &&
         !isMappedTypeWithKeyofConstraintDeclaration(c, target as MappedType)
       )
-        return getNextBaseConstraint(c, getIndexForMappedType(c, target as MappedType), stack);
+        return getNextBaseConstraint(c, getIndexForMappedType(c, target as MappedType), start);
     }
     return c.stringNumberSymbolType;
   }
@@ -2716,7 +3604,7 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
     const template = t as TemplateLiteralType;
     const constraints: Type[] = [];
     for (const s of template.types) {
-      const constraint = getNextBaseConstraint(c, s, stack);
+      const constraint = getNextBaseConstraint(c, s, start);
       if (constraint !== undefined) constraints.push(constraint);
     }
     return constraints.length === template.types.length
@@ -2725,7 +3613,7 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
   }
   if ((flags & TypeFlags.StringMapping) !== 0) {
     const target = (t as StringMappingType).target;
-    const constraint = getNextBaseConstraint(c, target, stack);
+    const constraint = getNextBaseConstraint(c, target, start);
     return constraint !== undefined && constraint !== target
       ? getStringMappingType(c, t.symbol!, constraint)
       : c.stringType;
@@ -2736,15 +3624,15 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
       return getNextBaseConstraint(
         c,
         substituteIndexedMappedType(c, access.objectType as MappedType, access.indexType),
-        stack,
+        start,
       );
-    const baseObjectType = getNextBaseConstraint(c, access.objectType, stack);
-    const baseIndexType = getNextBaseConstraint(c, access.indexType, stack);
+    const baseObjectType = getNextBaseConstraint(c, access.objectType, start);
+    const baseIndexType = getNextBaseConstraint(c, access.indexType, start);
     if (baseObjectType === undefined || baseIndexType === undefined) return undefined;
     return getNextBaseConstraint(
       c,
       getIndexedAccessTypeOrUndefined(c, baseObjectType, baseIndexType, access.accessFlags),
-      stack,
+      start,
     );
   }
   if ((flags & TypeFlags.Conditional) !== 0) {
@@ -2752,9 +3640,9 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
     c.conditionalConstraintDepth++;
     const constraint = getConstraintFromConditionalType(c, t);
     c.conditionalConstraintDepth--;
-    return getNextBaseConstraint(c, constraint, stack);
+    return getNextBaseConstraint(c, constraint, start);
   }
-  if ((flags & TypeFlags.Substitution) !== 0) return getNextBaseConstraint(c, getSubstitutionIntersection(c, t), stack);
+  if ((flags & TypeFlags.Substitution) !== 0) return getNextBaseConstraint(c, getSubstitutionIntersection(c, t), start);
   if (isGenericTupleType(t)) {
     // Substitute constraints of variadic elements only when they're arrays or non-variadic tuples.
     const elementTypes = getElementTypes(c, t);
@@ -2764,7 +3652,7 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
       const v = elementTypes[i]!;
       let element = v;
       if ((v.flags & TypeFlags.TypeParameter) !== 0 && (infos[i]!.flags & ElementFlags.Variadic) !== 0) {
-        const constraint = getNextBaseConstraint(c, v, stack);
+        const constraint = getNextBaseConstraint(c, v, start);
         if (
           constraint !== undefined &&
           constraint !== v &&
@@ -2779,9 +3667,9 @@ function computeBaseConstraint(c: Checker, t: Type, stack: BaseConstraintFrame[]
   return t;
 }
 
-function getNextBaseConstraint(c: Checker, t: Type | undefined, stack: BaseConstraintFrame[]): Type | undefined {
+function getNextBaseConstraint(c: Checker, t: Type | undefined, start: number): Type | undefined {
   if (t === undefined) return undefined;
-  const constraint = getResolvedBaseConstraint(c, t, stack);
+  const constraint = getResolvedBaseConstraintWorker(c, t, start);
   return constraint === c.noConstraintType || constraint === c.circularConstraintType ? undefined : constraint;
 }
 

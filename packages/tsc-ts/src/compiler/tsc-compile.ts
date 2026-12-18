@@ -3,6 +3,7 @@
  * diagnostics, listed files, the error summary and statistics like tsgo's `EmitFilesAndReportErrors`.
  */
 import type { SourceFile } from './ast.js';
+import { isFastMode } from './fast-mode.js';
 import { mark } from './timeline.js';
 import {
   CheckedProgram,
@@ -165,6 +166,7 @@ export function compileThreads(_sys: System, work: CompileWork): number {
   // the plan is made (`startParallelCheck`, run-config.ts).
   const count = checkerThreads(options.checkers, options.singleThreaded, work.program);
   work.config.checkers = count;
+  if (count <= 1) parallelCheck.drainWarm?.();
   return count;
 }
 
@@ -392,6 +394,14 @@ export function compileInParallel(
   times.configTime = work.configTime;
   times.parseTime = work.parseTime;
   const bindStart = performance.now();
+  // Start warming checker workers in parallel with globals merging, publishing, and planning
+  // when the runtime shares published graphs across postMessage (OS threads).
+  if (sharesPublishedGraphs && !work.incremental && !program.options.noCheck && threads > 1 && parallelCheck.prewarm !== undefined) {
+    let totalChars = 0;
+    for (const file of program.getSourceFiles()) totalChars += file.text.length;
+    parallelCheck.prewarm(threads, totalChars);
+    mark('checkers prewarmed');
+  }
   // The checker threads format their diagnostics in the format the reporter writes them in.
   formattedReports.format = work.reporter.plainFormat();
   mark(`${threads} checkers`);
@@ -439,7 +449,10 @@ export function compileInParallel(
     done(emitStatusAndReportStatistics(sys, compilerProgram, result, work.config));
   };
   const options = program.options;
-  if (!checking && (options.noEmit === true || options.noEmitOnError === true)) return finish(0);
+  if (!checking && (options.noEmit === true || options.noEmitOnError === true)) {
+    parallelCheck.drainWarm?.();
+    return finish(0);
+  }
   if (
     sharesPublishedGraphs &&
     checking &&

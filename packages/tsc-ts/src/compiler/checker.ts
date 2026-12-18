@@ -30,6 +30,7 @@
 // | checker-grammar.ts              | grammar checks                                          |
 // | checker-flow.ts                 | control flow narrowing                                  |
 import type { SharedStatements } from './shared-statements.js';
+import { isFastMode } from './fast-mode.js';
 import type { ModuleSpecifierResult } from './node-builder-names.js';
 import type { EmitHelperFileLinks } from './checker-emit-helpers.js';
 import { sideOf } from './side-state.js';
@@ -60,7 +61,7 @@ import {
   getStrictOptionValue,
   shouldPreserveConstEnums,
 } from './options.js';
-import { CheckFlags, Symbol, SymbolFlags, type SymbolTable, getSymbolId } from './symbol.js';
+import { CheckFlags, InstantiatedSymbol, Symbol, SymbolFlags, type SymbolTable, getSymbolId } from './symbol.js';
 import {
   IndexInfo,
   IntrinsicType,
@@ -72,6 +73,7 @@ import {
   ObjectType,
   Signature,
   SignatureFlags,
+  SimpleTypeMapper,
   SymbolLinks,
   type Type,
   TypeFlags,
@@ -81,6 +83,7 @@ import {
   TypePredicateKind,
   emptyTypes,
   VarianceFlags,
+  ActiveMapperCache,
   TypeListCache,
   TypeListTable,
   type ConditionalType,
@@ -216,6 +219,10 @@ export abstract class CheckerHost {
   /** What module specifier generation needs; without it, specifiers are relative paths. */
   getModuleSpecifierHost(): ModuleSpecifierHost | undefined {
     return undefined;
+  }
+  /** Whether default-library globals should be cached for later checkers of other programs. */
+  cachesLibGlobals(): boolean {
+    return true;
   }
 }
 
@@ -414,6 +421,18 @@ export class Checker implements TypeChecking {
   readonly isolatedModules: boolean;
   readonly preserveConstEnums: boolean;
   readonly noUncheckedIndexedAccess: boolean;
+  /** Cached `--fast` flag to avoid repeated module-global loads on hot checker paths. */
+  readonly fastMode = isFastMode();
+  /** Member names of Function/CallableFunction/NewableFunction/Object once all four have MembersResolved. */
+  augmentMemberNames: Set<string> | undefined = undefined;
+  augmentFirstMask = -1;
+  augmentLastMask = -1;
+  /** Member names of Object alone once globalObjectType has MembersResolved (for non-callable misses). */
+  globalObjectMemberNames: Set<string> | undefined = undefined;
+  objectFirstMask = -1;
+  objectLastMask = -1;
+  /** Pooled arrays for `getUnmatchedPropertyRecording` in `propertiesRelatedTo`. */
+  readonly unmatchedFoundPool: (Symbol | undefined)[][] = [];
 
   // Counters for type and signature ids.
   typeCount = 0;
@@ -525,6 +544,8 @@ export class Checker implements TypeChecking {
   mergedSymbolChanges: TableChanges<number, Symbol> | undefined = undefined;
   /** This checker's copies of shared symbols, and the symbols they stand for. */
   readonly sharedSymbolCopies = new Map<Symbol, Symbol>();
+  /** Lazily built reverse map for `mergedGlobals.mergedSymbols`, private to this checker. */
+  mergedSources: Map<Symbol, number[]> | undefined = undefined;
   /** Accessible symbol chains and declaration visibility, created on first use. */
   symbolAccessibilityCaches: SymbolAccessibilityCaches | undefined = undefined;
 
@@ -556,12 +577,22 @@ export class Checker implements TypeChecking {
   readonly intersectionTypes = new TypeListCache<Type>();
   readonly tupleTypes = new Map<string, Type>();
   readonly indexedAccessTypes = new Map<string, Type>();
+  /** Unaliased deferred indexed accesses packed as `(objectId * 2^22 + indexId) * 16 + persistent`. */
+  readonly indexedAccessTypesById = new Map<number, Type>();
+  /** `--fast` memo for resolved union-key indexed accesses (`T[K1 | K2]`). */
+  readonly indexedAccessUnionMemo = new Map<number, Map<number, Type | null>>();
+  /** `--fast` 512-entry direct-mapped cache of reusable `SimpleTypeMapper`s keyed by `(source.id, target.id)`. */
+  simpleMapperCache: (SimpleTypeMapper | undefined)[] | undefined = undefined;
   readonly templateLiteralTypes = new Map<string, Type>();
   /** Instantiations of template literal types: the instantiated types, tagged with the template's id. */
   readonly templateLiteralInstantiations = new TypeListCache<Type>();
   /** The type argument lists that references and instantiations keep, one of each (`TypeListTable`). */
   readonly typeLists = new TypeListTable();
   readonly stringMappingTypes = new Map<string, Type>();
+  uppercaseLiteralTypes: Map<Type, LiteralType> | undefined = undefined;
+  lowercaseLiteralTypes: Map<Type, LiteralType> | undefined = undefined;
+  capitalizeLiteralTypes: Map<Type, LiteralType> | undefined = undefined;
+  uncapitalizeLiteralTypes: Map<Type, LiteralType> | undefined = undefined;
   readonly substitutionTypes = new Map<string, Type>();
   readonly subtypeReductionCache = new TypeListCache<Type[]>();
   readonly cachedTypes = new Map<string, Type>();
@@ -688,6 +719,10 @@ export class Checker implements TypeChecking {
   /** The calls being resolved, outermost first: the first `callResolutionDepth` entries are current. */
   readonly callResolutionStack: Node[] = [];
   callResolutionDepth = 0;
+  /** Reusable stack for `getResolvedBaseConstraint` walk frames (avoids per-step object/array allocations). */
+  baseConstraintIdentities = new Int32Array(128);
+  baseConstraintTypeIds = new Int32Array(128);
+  baseConstraintTop = 0;
   instantiationCount = 0;
   /** Instantiation-limit hits (`TS2589`, `TS5114`, `TS5115`), reported or not: a hit stops an instantiation
    * with the error type and primes this checker's caches, so later files can report differently. */
@@ -704,13 +739,15 @@ export class Checker implements TypeChecking {
   sharedStatements: SharedStatements | undefined = undefined;
   /** Shared symbol-reference-kind bitmask used with `sharedStatements` in `--fast` mode when unused checks are enabled. */
   sharedRefKinds: Int32Array | undefined = undefined;
+  /** Write-only shared symbol-reference-kind bitmask recorded throughout a checker thread's run in `--fast` mode. */
+  recordSharedRefKinds: Int32Array | undefined = undefined;
   /** Instantiations over the checker's lifetime (statistics). */
   totalInstantiations = 0;
   /** Ids of the mappers of the instantiations in progress: the first `activeMapperDepth` entries are live. */
   activeMapperIds = new Int32Array(16);
   activeMapperDepth = 0;
   // Each stack slot keeps its two maps. Pop and inference both invalidate the live entries.
-  readonly activeMapperCaches: Map<number, Type>[] = [];
+  readonly activeMapperCaches: ActiveMapperCache[] = [];
   readonly activeMapperAliasCaches: (Map<string, Type> | undefined)[] = [];
   /** Empty lists for type arguments that are compared with cached instantiations before any is kept. */
   readonly freeTypeLists: Type[][] = [];
@@ -754,6 +791,7 @@ export class Checker implements TypeChecking {
   readonly instantiationExpressionTypes = new Map<string, Type>();
   relationComparers: TypeComparer[] = [];
   readonly relationScratchKey = new RelationKey();
+  readonly freeRelationKeyTokens: number[][] = [];
   /** Numbers for relation keys that are spelled as strings (see getRelationKey). */
   readonly relationKeyIds = new Map<string, number>();
   /** Numbers for generic relation keys spelled as tokens, by a hash of the tokens. */
@@ -850,6 +888,8 @@ export class Checker implements TypeChecking {
   readonly emitHelperFileLinks = new Map<SourceFile, EmitHelperFileLinks>();
   /** The file checkSourceFile is checking. */
   fileBeingChecked: SourceFile | undefined = undefined;
+  /** Type references in unchecked files whose constraint checks were deferred (`--fast`). */
+  readonly deferredTypeArgChecks = new Map<SourceFile, Node[]>();
 
   // Ambient modules
   readonly ambientModuleSymbols: Symbol[] = [];
@@ -1240,6 +1280,34 @@ export class Checker implements TypeChecking {
     return symbol;
   }
 
+  newInstantiatedSymbol(
+    flags: SymbolFlags,
+    name: string,
+    target: Symbol,
+    mapper: TypeMapper,
+  ): InstantiatedSymbol {
+    this.symbolCount++;
+    return new InstantiatedSymbol(flags | SymbolFlags.Transient, name, target, mapper);
+  }
+
+  /** Returns a `SimpleTypeMapper(source, target)`, reusing a 512-slot cache in `--fast` mode when inactive. */
+  getSimpleTypeMapper(source: Type, target: Type): SimpleTypeMapper {
+    if (!this.fastMode) return new SimpleTypeMapper(source, target);
+    let cache = this.simpleMapperCache;
+    if (cache === undefined) {
+      cache = new Array<SimpleTypeMapper | undefined>(512);
+      this.simpleMapperCache = cache;
+    }
+    const slot = (Math.imul(source.id, 0x9e3779b1 | 0) ^ Math.imul(target.id, 0x85ebca6b | 0)) >>> 23;
+    const cached = cache[slot];
+    if (cached !== undefined && cached.source === source && cached.target === target && cached.activeSlot === -1) {
+      return cached;
+    }
+    const mapper = new SimpleTypeMapper(source, target);
+    cache[slot] = mapper;
+    return mapper;
+  }
+
   newSignature(
     flags: SignatureFlags,
     declaration: Node | undefined,
@@ -1318,6 +1386,7 @@ export function disposeChecker(c: Checker): void {
   }
   if (c.mergedGlobals === undefined || c.mergedSymbolIndex !== c.mergedGlobals.symbolIndex) c.mergedSymbolIndex.clear();
   c.sharedSymbolCopies.clear();
+  c.mergedSources = undefined;
   c.memberPositionsInLists.clear();
   c.memberNamesOfLists.clear();
   c.namedMemberOrdersOfLists.clear();
@@ -1338,9 +1407,15 @@ export function disposeChecker(c: Checker): void {
   c.intersectionTypes.clear();
   c.tupleTypes.clear();
   c.indexedAccessTypes.clear();
+  c.indexedAccessTypesById.clear();
+  c.indexedAccessUnionMemo.clear();
   c.templateLiteralTypes.clear();
   c.templateLiteralInstantiations.clear();
   c.stringMappingTypes.clear();
+  c.uppercaseLiteralTypes = undefined;
+  c.lowercaseLiteralTypes = undefined;
+  c.capitalizeLiteralTypes = undefined;
+  c.uncapitalizeLiteralTypes = undefined;
   c.substitutionTypes.clear();
   c.subtypeReductionCache.clear();
   c.cachedTypes.clear();

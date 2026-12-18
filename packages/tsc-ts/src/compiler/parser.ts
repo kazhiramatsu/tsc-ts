@@ -200,6 +200,7 @@ import {
   type Expression,
   type Statement,
   type TypeNode,
+  getMembers,
   newCallExpression,
   newPropertyAssignment,
 } from './ast.js';
@@ -441,7 +442,8 @@ export function parseSourceFile(fileName: string, text: string, options?: ParseO
   if (scriptKind === ScriptKind.Unknown) scriptKind = getScriptKindFromFileName(fileName);
   const moduleOptions =
     options === undefined ? new ExternalModuleIndicatorOptions(false, false) : options.externalModuleIndicatorOptions;
-  const p = new Parser(fileName, path, text, scriptKind, moduleOptions);
+  const lazyDtsMembers = options !== undefined && options.lazyDtsMembers;
+  const p = new Parser(fileName, path, text, scriptKind, moduleOptions, false, lazyDtsMembers);
   p.nextToken();
   if (scriptKind === ScriptKind.JSON) {
     // Like other files (parseSourceFileWorker): reading the caches later never writes to the file.
@@ -501,10 +503,15 @@ export class Parser extends ScannerErrorReporter {
   readonly scanner: Scanner;
   readonly fileName: string;
   readonly path: string;
-  readonly sourceText: string;
+  sourceText: string;
   readonly scriptKind: ScriptKind;
   readonly languageVariant: LanguageVariant;
   readonly externalModuleIndicatorOptions: ExternalModuleIndicatorOptions;
+  /** Whether `.d.ts` interface/type-literal member bodies are skipped until demand-parsed (`--fast`). */
+  readonly lazyDtsMembers: boolean;
+  skipJSDocAttach = false;
+  private lastObjectMembersDeferred: boolean;
+  private lastObjectMembersSawThis: boolean;
 
   diagnostics: Diagnostic[];
   jsDiagnostics: Diagnostic[];
@@ -578,6 +585,7 @@ export class Parser extends ScannerErrorReporter {
     externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
     /** The scanner copies the code units of only the ranges it is asked to (`Scanner.loadUnits`). */
     unitsOnDemand = false,
+    lazyDtsMembers = false,
   ) {
     super();
     if (scriptKind === ScriptKind.Unknown) throw new Error('ScriptKind must be specified when parsing ' + fileName);
@@ -587,6 +595,9 @@ export class Parser extends ScannerErrorReporter {
     this.scriptKind = scriptKind;
     this.languageVariant = getLanguageVariant(scriptKind);
     this.externalModuleIndicatorOptions = externalModuleIndicatorOptions;
+    this.lazyDtsMembers = lazyDtsMembers && isDeferredDtsFileName(fileName);
+    this.lastObjectMembersDeferred = false;
+    this.lastObjectMembersSawThis = false;
     this.diagnostics = [];
     this.jsDiagnostics = [];
     this.jsDocDiagnostics = [];
@@ -635,8 +646,7 @@ export class Parser extends ScannerErrorReporter {
    * thread, not before the thread exits).
    */
   release(): void {
-    this.scanner.setText('');
-    this.scanner.setOnError(undefined);
+    this.scanner.release();
     this.jsdoc = releasedParser().jsdoc;
   }
 
@@ -1111,7 +1121,7 @@ export class Parser extends ScannerErrorReporter {
     }
   }
 
-  parseListIndex(kind: ParsingContext, element: ListElement): Node[] {
+  private parseListInto(kind: ParsingContext, element: ListElement, list: Node[]): void {
     const saveParsingContexts = this.parsingContexts;
     this.parsingContexts |= 1 << kind;
     const outerReparseList = this.reparseList;
@@ -1119,7 +1129,6 @@ export class Parser extends ScannerErrorReporter {
     if (depth === this.reparseLists.length) this.reparseLists.push([]);
     const reparseList = this.reparseLists[depth]!;
     this.reparseList = reparseList;
-    const list = this.openList();
     while (!this.isListTerminator(kind)) {
       if (this.isListElement(kind, false)) {
         const elt = this.parseListElement(element, list.length);
@@ -1144,13 +1153,19 @@ export class Parser extends ScannerErrorReporter {
     this.reparseDepth = depth - 1;
     this.reparseList = outerReparseList;
     this.parsingContexts = saveParsingContexts;
+  }
+
+  parseListIndex(kind: ParsingContext, element: ListElement): Node[] {
+    const list = this.openList();
+    this.parseListInto(kind, element, list);
     return this.closeList(list);
   }
 
   parseList(kind: ParsingContext, element: ListElement): NodeList {
     const pos = this.nodePos();
-    const nodes = this.parseListIndex(kind, element);
-    return this.newNodeList(pos, this.nodePos(), nodes);
+    const list = this.openList();
+    this.parseListInto(kind, element, list);
+    return this.closeNodeList(pos, list);
   }
 
   /** The list, or undefined if an element parser returned undefined. */
@@ -1164,7 +1179,7 @@ export class Parser extends ScannerErrorReporter {
         const startPos = this.nodePos();
         const result = this.parseListElement(element, list.length);
         if (result === this.noElement) {
-          this.closeList(list);
+          this.discardList(list);
           this.parsingContexts = saveParsingContexts;
           return undefined;
         }
@@ -1190,7 +1205,7 @@ export class Parser extends ScannerErrorReporter {
       if (this.abortParsingListOrMoveToNextToken(kind)) break;
     }
     this.parsingContexts = saveParsingContexts;
-    return this.newNodeList(pos, this.nodePos(), this.closeList(list));
+    return this.closeNodeList(pos, list);
   }
 
   /** The scratch array for a list at the next nesting depth, empty. */
@@ -1200,6 +1215,38 @@ export class Parser extends ScannerErrorReporter {
     return this.listScratch[depth]!;
   }
 
+  /** Empties `list` and pops its scratch slot without allocating an array. */
+  private discardList(list: Node[]): void {
+    this.listDepth--;
+    if (list.length !== 0) list.length = 0;
+  }
+
+  /** Appends `list` directly into `this.childNodes` and returns a `NodeList` without an intermediate array. */
+  private closeNodeList(pos: number, list: Node[]): NodeList {
+    this.listDepth--;
+    const length = list.length;
+    const end = this.nodePos();
+    if (length === 0) return new NodeList(pos, end, emptyListNodes);
+    const childNodes = this.childNodes;
+    const start = childNodes.length;
+    for (let i = 0; i < length; i++) childNodes.push(list[i]!);
+    list.length = 0;
+    return NodeList.fromSlots(childNodes, start, length, pos, end);
+  }
+
+  /** Appends `list` directly into `this.childNodes` and returns a `ModifierList` (or undefined when empty). */
+  private closeModifierList(pos: number, list: Node[]): ModifierList | undefined {
+    this.listDepth--;
+    const length = list.length;
+    if (length === 0) return undefined;
+    const flags = modifiersToFlags(list);
+    const childNodes = this.childNodes;
+    const start = childNodes.length;
+    for (let i = 0; i < length; i++) childNodes.push(list[i]!);
+    list.length = 0;
+    return ModifierList.fromSlotsWithFlags(childNodes, start, length, pos, this.nodePos(), flags);
+  }
+
   /** The elements collected in `list` (the scratch array from `openList`) as an array of their exact
    * length, or the shared empty array; empties the scratch array for the next list at its depth. */
   private closeList(list: Node[]): Node[] {
@@ -1207,8 +1254,17 @@ export class Parser extends ScannerErrorReporter {
     const length = list.length;
     if (length === 0) return emptyListNodes;
     // Parser scratch lists contain only appended nodes. A short literal
-    // copies them directly into the result's inline slots.
-    const nodes = length === 1 ? [list[0]!] : length === 2 ? [list[0]!, list[1]!] : list.slice();
+    // copies them directly into the result's inline slots (up to 4 elements via inline bump allocator).
+    const nodes =
+      length === 1
+        ? [list[0]!]
+        : length === 2
+          ? [list[0]!, list[1]!]
+          : length === 3
+            ? [list[0]!, list[1]!, list[2]!]
+            : length === 4
+              ? [list[0]!, list[1]!, list[2]!, list[3]!]
+              : list.slice();
     list.length = 0;
     return nodes;
   }
@@ -1229,11 +1285,11 @@ export class Parser extends ScannerErrorReporter {
   }
 
   parseEmptyNodeList(): NodeList {
-    return this.newNodeList(this.nodePos(), this.nodePos(), []);
+    return new NodeList(this.nodePos(), this.nodePos(), emptyListNodes);
   }
 
   createMissingList(): NodeList {
-    return new MissingNodeList(this.nodePos(), this.nodePos(), []);
+    return new MissingNodeList(this.nodePos(), this.nodePos(), emptyListNodes);
   }
 
   /** Reports an error for the current token; returns true if parsing the list should stop. */
@@ -2709,12 +2765,18 @@ export class Parser extends ScannerErrorReporter {
     const name = this.parseIdentifier(IdentifierUse.Name);
     const typeParameters = this.parseTypeParameters();
     const heritageClauses = this.parseHeritageClauses(true);
-    const members = this.parseObjectTypeMembers();
+    const members = this.parseObjectTypeMembers(true);
+    const deferred = this.lastObjectMembersDeferred;
+    const sawThis = this.lastObjectMembersSawThis;
     const result = this.finishWithJSDoc(
       new InterfaceDeclaration(modifiers, name, typeParameters, heritageClauses, members),
       pos,
       jsdoc,
     );
+    if (deferred) {
+      result.flags |= NodeFlags.DeferredMembers;
+      if (sawThis) result.flags |= NodeFlags.ContainsThis;
+    }
     this.checkJSSyntax(result);
     return result;
   }
@@ -3136,7 +3198,7 @@ export class Parser extends ScannerErrorReporter {
       identifierName = name;
     } else {
       this.parseErrorAt(skipTrivia(this.sourceText, name.pos), name.end, Diagnostics.Identifier_expected);
-      identifierName = this.newIdentifier(new IdentifierName(''));
+      identifierName = this.newIdentifier(new IdentifierName(''), IdentifierUse.Reference);
       this.finishNode(identifierName, name.pos);
     }
     return this.checkJSSyntax(this.finishNode(new ImportSpecifier(isTypeOnly, propertyName, identifierName), pos));
@@ -3334,7 +3396,7 @@ export class Parser extends ScannerErrorReporter {
       const types = this.openList();
       types.push(type);
       while (this.parseOptional(operator)) types.push(this.parseFunctionOrConstructorTypeToError(isUnionType));
-      const list = this.newNodeList(pos, this.nodePos(), this.closeList(types));
+      const list = this.closeNodeList(pos, types);
       type = isUnionType ? new UnionTypeNode(list) : new IntersectionTypeNode(list);
       this.finishNode(type, pos);
     }
@@ -3666,9 +3728,9 @@ export class Parser extends ScannerErrorReporter {
    * A new identifier of the class `use` calls for. Callers create it after the identifier's token, so
    * for an element name the current token tells a shorthand property from an assignment or a method.
    */
-  newIdentifier(name: IdentifierName, use: IdentifierUse = IdentifierUse.Reference): Identifier {
+  newIdentifier(name: IdentifierName, use: IdentifierUse): Identifier {
     this.identifierCount++;
-    if (name.text === 'await') this.statementHasAwaitIdentifier = true;
+    if ((name.flags & 1) !== 0) this.statementHasAwaitIdentifier = true;
     if (use === IdentifierUse.Name || (use === IdentifierUse.ElementName && this.isElementNameEnd()))
       return new Identifier(name);
     return new ReferenceIdentifier(name);
@@ -4182,16 +4244,142 @@ export class Parser extends ScannerErrorReporter {
 
   parseTypeLiteral(): TypeNode {
     const pos = this.nodePos();
-    return this.finishNode(new TypeLiteralNode(this.parseObjectTypeMembers()), pos);
+    return this.finishNode(new TypeLiteralNode(this.parseObjectTypeMembers(false)), pos);
   }
 
-  parseObjectTypeMembers(): NodeList {
+  parseObjectTypeMembers(allowDefer = false): NodeList {
+    this.lastObjectMembersDeferred = false;
+    this.lastObjectMembersSawThis = false;
+    if (allowDefer && this.lazyDtsMembers && this.token() === SyntaxKind.OpenBraceToken) {
+      const skipped = this.trySkipObjectTypeMembers();
+      if (skipped !== undefined) return skipped;
+    }
     if (this.parseExpected(SyntaxKind.OpenBraceToken)) {
       const members = this.parseList(ParsingContext.TypeMembers, ListElement.TypeMember);
       this.parseExpected(SyntaxKind.CloseBraceToken);
       return members;
     }
     return this.createMissingList();
+  }
+
+  /**
+   * Fast balanced-brace scan over a `.d.ts` interface body (`{ ... }`), deferring AST
+   * construction until a checker accesses the interface's members (`--fast`). Falls back to eager
+   * parsing on tiny bodies (< 64 chars), template literals, unclosed strings/comments, or `import(`
+   * so `file.imports` stays exact.
+   */
+  private trySkipObjectTypeMembers(): NodeList | undefined {
+    const chars = this.scanner.chars;
+    const len = chars.length;
+    const openEnd = this.scanner.getTokenEnd();
+    let i = openEnd;
+    let depth = 1;
+    let hasContent = false;
+    let sawThis = false;
+    while (i < len) {
+      const ch = chars[i]!;
+      if (ch === 125 /* } */) {
+        depth--;
+        if (depth === 0) {
+          if (!hasContent || i - openEnd < 64) return undefined;
+          this.lastObjectMembersDeferred = true;
+          this.lastObjectMembersSawThis = sawThis;
+          this.scanner.resetTokenState(i + 1);
+          this.nextToken();
+          return new NodeList(openEnd, i, emptyListNodes);
+        }
+        i++;
+      } else if (ch === 123 /* { */) {
+        depth++;
+        hasContent = true;
+        i++;
+      } else if (ch === 34 /* " */ || ch === 39 /* ' */) {
+        hasContent = true;
+        i++;
+        while (i < len) {
+          const c2 = chars[i]!;
+          if (c2 === ch) {
+            i++;
+            break;
+          }
+          if (c2 === 92 /* \ */) {
+            i += 2;
+            continue;
+          }
+          if (c2 === 10 || c2 === 13 || c2 === 0x2028 || c2 === 0x2029) return undefined;
+          i++;
+        }
+        if (i >= len) return undefined;
+      } else if (ch === 96 /* ` */) {
+        return undefined;
+      } else if (ch === 47 /* / */) {
+        if (i + 1 >= len) return undefined;
+        const next = chars[i + 1]!;
+        if (next === 47 /* // */) {
+          i += 2;
+          while (i < len) {
+            const c2 = chars[i]!;
+            if (c2 === 10 || c2 === 13 || c2 === 0x2028 || c2 === 0x2029) break;
+            i++;
+          }
+        } else if (next === 42 /* /* */) {
+          i += 2;
+          let closed = false;
+          while (i + 1 < len) {
+            if (chars[i] === 42 && chars[i + 1] === 47) {
+              i += 2;
+              closed = true;
+              break;
+            }
+            i++;
+          }
+          if (!closed) return undefined;
+        } else {
+          return undefined;
+        }
+      } else if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12 || ch === 11 || ch === 0xa0) {
+        i++;
+      } else {
+        hasContent = true;
+        if (
+          ch === 116 /* t */ &&
+          !sawThis &&
+          i + 3 < len &&
+          chars[i + 1] === 104 /* h */ &&
+          chars[i + 2] === 105 /* i */ &&
+          chars[i + 3] === 115 /* s */ &&
+          (i === openEnd || !isDeferredIdentChar(chars[i - 1]!)) &&
+          (i + 4 >= len || !isDeferredIdentChar(chars[i + 4]!))
+        ) {
+          sawThis = true;
+          i += 4;
+          continue;
+        }
+        if (
+          ch === 105 /* i */ &&
+          i + 5 < len &&
+          chars[i + 1] === 109 /* m */ &&
+          chars[i + 2] === 112 /* p */ &&
+          chars[i + 3] === 111 /* o */ &&
+          chars[i + 4] === 114 /* r */ &&
+          chars[i + 5] === 116 /* t */ &&
+          (i === openEnd || !isDeferredIdentChar(chars[i - 1]!)) &&
+          (i + 6 >= len || !isDeferredIdentChar(chars[i + 6]!))
+        ) {
+          let j = i + 6;
+          while (j < len) {
+            const ws = chars[j]!;
+            if (ws === 32 || ws === 9 || ws === 10 || ws === 13) j++;
+            else break;
+          }
+          if (j < len && chars[j] === 40 /* ( */) return undefined;
+          i += 6;
+          continue;
+        }
+        i++;
+      }
+    }
+    return undefined;
   }
 
   parseTupleType(): TypeNode {
@@ -4291,7 +4479,7 @@ export class Parser extends ScannerErrorReporter {
       list.push(span);
       if (span.literal.kind !== SyntaxKind.TemplateMiddle) break;
     }
-    return this.newNodeList(pos, this.nodePos(), this.closeList(list));
+    return this.closeNodeList(pos, list);
   }
 
   parseTemplateTypeSpan(): TemplateLiteralTypeSpan {
@@ -4430,8 +4618,7 @@ export class Parser extends ScannerErrorReporter {
         else hasLeadingModifier = true;
       }
     }
-    const nodes = this.closeList(list);
-    return nodes.length === 0 ? undefined : this.newModifierList(pos, this.nodePos(), nodes);
+    return this.closeModifierList(pos, list);
   }
 
   parseDecorator(): Node {
@@ -5124,7 +5311,11 @@ export class Parser extends ScannerErrorReporter {
         // An unclosed opening element took its parent's closing element: restructure
         // (<div>(...<span>...</div>)) into (<div>(...<span>...</>)</div>). The parent reports it.
         const end = (lastChild as JsxElement).children.end;
-        const missingIdentifier = this.finishNodeWithEnd(this.newIdentifier(new IdentifierName('')), end, end);
+        const missingIdentifier = this.finishNodeWithEnd(
+          this.newIdentifier(new IdentifierName(''), IdentifierUse.Reference),
+          end,
+          end,
+        );
         const newClosingElement = new JsxClosingElement(missingIdentifier);
         this.finishNodeWithEnd(newClosingElement, end, end);
         const newLast = new JsxElement(
@@ -5226,7 +5417,7 @@ export class Parser extends ScannerErrorReporter {
         break;
     }
     this.parsingContexts = saveParsingContexts;
-    return this.newNodeList(pos, this.nodePos(), this.closeList(list));
+    return this.closeNodeList(pos, list);
   }
 
   parseJsxChild(openingTag: Node, token: SyntaxKind): Expression | undefined {
@@ -5946,7 +6137,7 @@ export class Parser extends ScannerErrorReporter {
       list.push(span);
       if (span.literal.kind !== SyntaxKind.TemplateMiddle) break;
     }
-    return this.newNodeList(pos, this.nodePos(), this.closeList(list));
+    return this.closeNodeList(pos, list);
   }
 
   parseTemplateSpan(isTaggedTemplate: boolean): TemplateSpan {
@@ -6281,11 +6472,8 @@ export class Parser extends ScannerErrorReporter {
   ): Identifier {
     if (isIdentifier) {
       const pos = this.scanner.hasPrecedingJSDocLeadingAsterisks() ? this.scanner.getTokenStart() : this.nodePos();
-      const text = this.scanner.getIdentifierValue();
-      const name = this.scanner.getIdentifierName();
-      const record = this.scanner.recordIdentifierValue(text);
+      const name = this.scanner.takeIdentifierName(this.identifierTexts);
       this.nextTokenWithoutCheck();
-      if (record) this.identifierTexts.push(text);
       const result = this.newIdentifier(name, use);
       this.finishNode(result, pos);
       return result;
@@ -7250,7 +7438,7 @@ export class Parser extends ScannerErrorReporter {
     if (!this.isJavaScript()) {
       node.flags |= NodeFlags.HasJSDoc;
       if ((info & JSDocScannerInfo.HasDeprecated) !== 0) node.flags |= NodeFlags.PossiblyContainsDeprecatedTag;
-      if ((info & JSDocScannerInfo.HasSeeOrLink) === 0) return;
+      if (this.skipJSDocAttach || (info & JSDocScannerInfo.HasSeeOrLink) === 0) return;
     }
     this.jsdoc.attachJSDoc(node);
   }
@@ -7329,11 +7517,93 @@ const noNodes: readonly Node[] = [];
 let lazyJSDocParser: Parser | undefined;
 let lazyJSDocFile: SourceFile | undefined;
 
+// Reused thread-local parser for lazily parsed `.d.ts` interface member bodies (`--fast`).
+let lazyDtsParser: Parser | undefined;
+
+class DeferredPositionShifter extends NodeVisitor {
+  offset = 0;
+
+  visitNode(node: Node): boolean {
+    node.pos = (node.pos + this.offset) | 0;
+    node.end = (node.end + this.offset) | 0;
+    node.forEachChild(this);
+    return false;
+  }
+}
+let deferredPositionShifter: DeferredPositionShifter | undefined;
+
+function isDeferredDtsFileName(fileName: string): boolean {
+  if (!isDeclarationFileName(fileName)) return false;
+  const slash = fileName.lastIndexOf('/');
+  const base = slash >= 0 ? fileName.substring(slash + 1) : fileName;
+  // Core ES libs (`lib.es5.d.ts`, `lib.es2015.*.d.ts`, ...) are materialized by every checker thread;
+  // parse them once on parse threads and share frozen. Defer DOM/WebWorker libs and package `.d.ts`.
+  if (base.startsWith('lib.')) return base.startsWith('lib.dom') || base.startsWith('lib.webworker');
+  return true;
+}
+
+function isDeferredIdentChar(ch: number): boolean {
+  return (
+    (ch >= 97 && ch <= 122) ||
+    (ch >= 65 && ch <= 90) ||
+    (ch >= 48 && ch <= 57) ||
+    ch === 95 ||
+    ch === 36 ||
+    ch >= 128
+  );
+}
+
+/** Parses the deferred `{ ... }` members of a `.d.ts` `InterfaceDeclaration` on demand from its exact text slice. */
+export function parseDeferredObjectTypeMembers(file: SourceFile, decl: Node): readonly Node[] {
+  const members = getMembers(decl);
+  if (members === undefined || members.end <= members.pos) return noNodes;
+  const start = members.pos;
+  const end = members.end;
+  const slice = file.text.substring(start, end + 1);
+  let parser = lazyDtsParser;
+  if (parser === undefined || parser.childNodes.length > 32768) {
+    if (parser !== undefined) parser.release();
+    parser = new Parser(
+      'deferred.d.ts',
+      'deferred.d.ts',
+      slice,
+      ScriptKind.TS,
+      file.externalModuleIndicatorOptions,
+      false,
+      false,
+    );
+    parser.skipJSDocAttach = true;
+    lazyDtsParser = parser;
+  } else {
+    parser.sourceText = slice;
+    parser.scanner.setText(slice);
+  }
+  parser.contextFlags = (decl.flags & NodeFlags.ContextFlags) | NodeFlags.Ambient;
+  parser.hasParseError = false;
+  parser.diagnostics.length = 0;
+  parser.scanner.resetTokenState(0);
+  parser.nextToken();
+  const nodes = parser.parseListIndex(ParsingContext.TypeMembers, ListElement.TypeMember);
+  let shifter = deferredPositionShifter;
+  if (shifter === undefined) {
+    shifter = new DeferredPositionShifter();
+    deferredPositionShifter = shifter;
+  }
+  shifter.offset = start;
+  for (let i = 0; i < nodes.length; i++) {
+    const member = nodes[i]!;
+    member.parent = decl;
+    shifter.visitNode(member);
+  }
+  return nodes;
+}
+
 /** Forgets the file the lazy JSDoc parser last visited. */
 export function forgetLazyJSDocFile(): void {
   if (lazyJSDocParser !== undefined) lazyJSDocParser.release();
   lazyJSDocParser = undefined;
   lazyJSDocFile = undefined;
+  lazyDtsParser = undefined;
 }
 
 const viableKeywordSuggestions = getViableKeywordSuggestions();
@@ -7988,10 +8258,10 @@ function hasModifierFlag(node: Node, flags: ModifierFlags): boolean {
 function collectDynamicImportOrRequireCalls(file: SourceFile): void {
   const text = file.text;
   const isJavaScriptFile = isInJSFile(file);
-  // Visit every `import` and `require` in text order. Native substring searches find them faster
-  // than reading each code unit; each search resumes only once the visit has passed its match.
+  // Visit every `import` (and in JS files, `require`) in text order. Native substring searches find
+  // them faster than reading each code unit; each search resumes only once the visit has passed its match.
   let nextImport = text.indexOf('import');
-  let nextRequire = text.indexOf('require');
+  let nextRequire = isJavaScriptFile ? text.indexOf('require') : -1;
   while (nextImport >= 0 || nextRequire >= 0) {
     const isImport = nextRequire < 0 || (nextImport >= 0 && nextImport < nextRequire);
     const index = isImport ? nextImport : nextRequire;
@@ -8012,7 +8282,7 @@ function collectDynamicImportOrRequireCalls(file: SourceFile): void {
     // Skip past `import` or `require`.
     const resume = index + (isImport ? 6 : 7);
     if (nextImport >= 0 && nextImport < resume) nextImport = text.indexOf('import', resume);
-    if (nextRequire >= 0 && nextRequire < resume) nextRequire = text.indexOf('require', resume);
+    if (isJavaScriptFile && nextRequire >= 0 && nextRequire < resume) nextRequire = text.indexOf('require', resume);
   }
 }
 

@@ -457,8 +457,8 @@ export function compareCodePoints(a: string, b: string): number {
   const bLength = b.length | 0;
   const length = aLength < bLength ? aLength : bLength;
   for (let i = 0; i < length; i++) {
-    const x = a.charCodeAt(i);
-    const y = b.charCodeAt(i);
+    const x = a.charCodeAt(i) | 0;
+    const y = b.charCodeAt(i) | 0;
     if (x !== y) return x < 0xd800 && y < 0xd800 ? (x < y ? -1 : 1) : compareUnitsAsCodePoints(x, y);
   }
   // Different strings with a common prefix of the shorter one's length differ in length.
