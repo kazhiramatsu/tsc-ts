@@ -49,6 +49,8 @@ import {
   newTypeMapper,
   SimpleTypeMapper,
   ArrayTypeMapper,
+  ThisArgumentTypeMapper,
+  IndexedArrayTypeMapper,
   ActiveMapperCache,
   TypeListCache,
   typeListHash2,
@@ -234,13 +236,13 @@ export function instantiateTypeWithAlias(
   }
   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
     return instantiateTypeWithAliasLimit(c);
-  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array mappers skip
+  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array/ThisArgument mappers skip
   // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
   if (isTypeParam && c.fastMode) {
     const mk = mapper.mapperKind | 0;
+    const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
     if (mk === TypeMapperKind.Simple) {
       const sm = mapper as SimpleTypeMapper;
-      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
       return tp === sm.source ? sm.target : tp;
     }
     if (mk === TypeMapperKind.Array) {
@@ -248,19 +250,12 @@ export function instantiateTypeWithAlias(
       const sources = am.sources;
       const targets = am.targets;
       const slen = sources.length;
-      if (targets.length === slen) {
-        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
-        if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
-        if (slen === 3)
-          return tp === sources[0]
-            ? targets[0]!
-            : tp === sources[1]
-              ? targets[1]!
-              : tp === sources[2]
-                ? targets[2]!
-                : tp;
-      }
+      if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+      if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
+    } else if (mk === TypeMapperKind.ThisArgument) {
+      const tm = mapper as ThisArgumentTypeMapper;
+      const sources = tm.sources;
+      if (sources.length === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
     }
   }
   const index = mapper.activeSlot | 0;
@@ -332,7 +327,13 @@ function instantiateTypeWithAliasMiss(
   index = index | 0;
   if (isTypeParam && c.fastMode) {
     const mk = mapper.mapperKind | 0;
-    if (mk === TypeMapperKind.Array || mk === TypeMapperKind.ArrayToSingle) return getMappedType(type, mapper);
+    if (
+      mk === TypeMapperKind.Array ||
+      mk === TypeMapperKind.ThisArgument ||
+      mk === TypeMapperKind.IndexedArray ||
+      mk === TypeMapperKind.ArrayToSingle
+    )
+      return getMappedType(type, mapper);
   }
   let depth = 0;
   let aliasCacheKey: string | undefined = undefined;
@@ -368,9 +369,25 @@ function instantiateTypeWithAliasMiss(
         const sources = am.sources;
         const targets = am.targets;
         const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-        if (sources.length === 2 && targets.length === 2)
+        if (sources.length === 2)
           return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
         return am.map(tp);
+      }
+      if (mk === TypeMapperKind.ThisArgument) {
+        c.instantiationCount++;
+        c.totalInstantiations++;
+        const tm = mapper as ThisArgumentTypeMapper;
+        const sources = tm.sources;
+        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+        if (sources.length === 2)
+          return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+        return tm.map(tp);
+      }
+      if (mk === TypeMapperKind.IndexedArray) {
+        c.instantiationCount++;
+        c.totalInstantiations++;
+        const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+        return (mapper as IndexedArrayTypeMapper).map(tp);
       }
       if (mk === TypeMapperKind.ArrayToSingle) {
         c.instantiationCount++;

@@ -2267,7 +2267,67 @@ export function getMappedType(t: Type, mapper: TypeMapper): Type {
     (t.flags & TypeFlags.TypeParameter) !== 0 && (t.objectFlags & ObjectFlags.IsDistributed) !== 0
       ? (t as TypeParameter).constraint!
       : t;
-  if (mapper instanceof SimpleTypeMapper) return k === mapper.source ? mapper.target : k;
+  const mk = mapper.mapperKind | 0;
+  if (mk === TypeMapperKind.Simple) {
+    const sm = mapper as SimpleTypeMapper;
+    return k === sm.source ? sm.target : k;
+  }
+  if (mk === TypeMapperKind.Array) {
+    const am = mapper as ArrayTypeMapper;
+    const sources = am.sources;
+    const len = sources.length;
+    if (len === 2) return k === sources[0] ? am.targets[0]! : k === sources[1] ? am.targets[1]! : k;
+    if (len === 3)
+      return k === sources[0] ? am.targets[0]! : k === sources[1] ? am.targets[1]! : k === sources[2] ? am.targets[2]! : k;
+    return getMappedTypeSlow(k, mapper, mk);
+  }
+  if (mk === TypeMapperKind.ThisArgument) {
+    const tm = mapper as ThisArgumentTypeMapper;
+    const sources = tm.sources;
+    const len = sources.length;
+    if (len === 2) return k === sources[0] ? tm.targets[0]! : k === sources[1] ? tm.thisTarget : k;
+    if (len === 3)
+      return k === sources[0]
+        ? tm.targets[0]!
+        : k === sources[1]
+          ? tm.targets[1]!
+          : k === sources[2]
+            ? tm.thisTarget
+            : k;
+    return tm.map(k);
+  }
+  return getMappedTypeSlow(k, mapper, mk);
+}
+
+function getMappedTypeSlow(k: Type, mapper: TypeMapper, mk: number): Type {
+  mk = mk | 0;
+  if (mk === TypeMapperKind.Simple) {
+    const sm = mapper as SimpleTypeMapper;
+    return k === sm.source ? sm.target : k;
+  }
+  if (mk === TypeMapperKind.Array) {
+    const am = mapper as ArrayTypeMapper;
+    const sources = am.sources;
+    const targets = am.targets;
+    for (let i = 0; i < sources.length; i++) if (k === sources[i]) return targets[i]!;
+    return k;
+  }
+  if (mk === TypeMapperKind.ThisArgument) {
+    const tm = mapper as ThisArgumentTypeMapper;
+    const sources = tm.sources;
+    const last = sources.length - 1;
+    for (let i = 0; i < last; i++) if (k === sources[i]) return tm.targets[i]!;
+    return k === sources[last] ? tm.thisTarget : k;
+  }
+  if (mk === TypeMapperKind.Merged) {
+    const mm = mapper as MergedTypeMapper;
+    const m1 = mm.m1;
+    const m2 = mm.m2;
+    const mid = getMappedTypeSlow(k, m1, m1.mapperKind | 0);
+    return getMappedTypeSlow(mid, m2, m2.mapperKind | 0);
+  }
+  if (mk === TypeMapperKind.ArrayToSingle) return (mapper as ArrayToSingleTypeMapper).map(k);
+  if (mk === TypeMapperKind.IndexedArray) return (mapper as IndexedArrayTypeMapper).map(k);
   return mapper.map(k);
 }
 
@@ -2672,6 +2732,8 @@ export const enum TypeMapperKind {
   Array = 2,
   Merged = 3,
   ArrayToSingle = 4,
+  ThisArgument = 5,
+  IndexedArray = 6,
 }
 
 /** Maps type parameters to types. Subclasses replace tsgo's function mappers. */
@@ -2768,6 +2830,7 @@ export class ThisArgumentTypeMapper extends ArrayTypeMapper {
 
   constructor(sources: Type[], typeArguments: Type[], thisTarget: Type) {
     super(sources, typeArguments);
+    this.mapperKind = TypeMapperKind.ThisArgument;
     this.thisTarget = thisTarget;
   }
 
@@ -2776,6 +2839,10 @@ export class ThisArgumentTypeMapper extends ArrayTypeMapper {
     const last = sources.length - 1;
     for (let i = 0; i < last; i++) if (type === sources[i]!) return this.targets[i]!;
     return type === sources[last]! ? this.thisTarget : type;
+  }
+
+  kind(): TypeMapperKind {
+    return TypeMapperKind.Array;
   }
 
   targetCount(): number {
@@ -2801,6 +2868,11 @@ export class IndexedArrayTypeMapper extends ArrayTypeMapper {
   /** The number of sources `index` was built from. */
   indexedLength = 0;
 
+  constructor(sources: Type[], targets: Type[]) {
+    super(sources, targets);
+    this.mapperKind = TypeMapperKind.IndexedArray;
+  }
+
   map(type: Type): Type {
     const sources = this.sources;
     let index = this.index;
@@ -2812,6 +2884,10 @@ export class IndexedArrayTypeMapper extends ArrayTypeMapper {
     }
     const i = index.get(type);
     return i !== undefined ? this.targets[i]! : type;
+  }
+
+  kind(): TypeMapperKind {
+    return TypeMapperKind.Array;
   }
 }
 

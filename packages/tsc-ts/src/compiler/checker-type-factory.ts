@@ -664,8 +664,20 @@ export function compareTypeMappers(c: Checker, m1: TypeMapper | undefined, m2: T
   if (m1 === m2) return 0;
   if (m1 === undefined) return 1;
   if (m2 === undefined) return -1;
-  const k1 = m1.mapperKind === TypeMapperKind.ArrayToSingle ? TypeMapperKind.Unknown : m1.mapperKind;
-  const k2 = m2.mapperKind === TypeMapperKind.ArrayToSingle ? TypeMapperKind.Unknown : m2.mapperKind;
+  const r1 = m1.mapperKind;
+  const r2 = m2.mapperKind;
+  const k1 =
+    r1 === TypeMapperKind.ArrayToSingle
+      ? TypeMapperKind.Unknown
+      : r1 === TypeMapperKind.ThisArgument || r1 === TypeMapperKind.IndexedArray
+        ? TypeMapperKind.Array
+        : r1;
+  const k2 =
+    r2 === TypeMapperKind.ArrayToSingle
+      ? TypeMapperKind.Unknown
+      : r2 === TypeMapperKind.ThisArgument || r2 === TypeMapperKind.IndexedArray
+        ? TypeMapperKind.Array
+        : r2;
   if (k1 !== k2) return k1 - k2;
   switch (k1) {
     case TypeMapperKind.Simple: {

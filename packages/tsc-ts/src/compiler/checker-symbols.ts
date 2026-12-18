@@ -371,6 +371,7 @@ export function resolveName(
   isUse: boolean,
   excludeGlobals: boolean,
 ): Symbol | undefined {
+  meaning = meaning | 0;
   const r = c.resolver;
   const result = r.resolve(location, name, meaning, nameNotFoundMessage, isUse, excludeGlobals);
   const pending = r.resolvedPendingFlags | 0;

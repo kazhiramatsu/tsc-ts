@@ -389,8 +389,9 @@ function findSharedFlowInWalk(c: Checker, f: FlowState, node: FlowNode): number 
     const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(node);
     return i === undefined ? -1 : i;
   }
+  const nodes = c.sharedFlowNodes;
   for (let i = start; i < count; i++) {
-    if (c.sharedFlowNodes[i]! === node) return i;
+    if (nodes[i]! === node) return i;
   }
   return -1;
 }
@@ -858,22 +859,12 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
     const flags = flow.flags;
     if ((flags & FlowFlags.Shared) !== 0) {
       // Shared nodes are cached for the duration of one walk.
-      if (c.sharedFlowCount - f.sharedFlowStart >= sharedFlowIndexThreshold) {
-        const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
-        if (i !== undefined) {
-          takeSharedFlowHit(c, f, i);
-          if (memo) {
-            if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
-            if (positional) f.positional = true;
-            if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
-          }
-          f.depth--;
-          f.incomplete = c.sharedFlowIncomplete[i]!;
-          return c.sharedFlowTypes[i]!;
-        }
-      } else
-        for (let i = f.sharedFlowStart; i < c.sharedFlowCount; i++) {
-          if (c.sharedFlowNodes[i]! === flow) {
+      const sharedCount = c.sharedFlowCount;
+      const sharedStart = f.sharedFlowStart;
+      if (sharedCount > sharedStart) {
+        if (sharedCount - sharedStart >= sharedFlowIndexThreshold) {
+          const i = c.sharedFlowIndexes[c.flowStateDepth - 1]!.get(flow);
+          if (i !== undefined) {
             takeSharedFlowHit(c, f, i);
             if (memo) {
               if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
@@ -884,7 +875,23 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
             f.incomplete = c.sharedFlowIncomplete[i]!;
             return c.sharedFlowTypes[i]!;
           }
+        } else {
+          const sharedNodes = c.sharedFlowNodes;
+          for (let i = sharedStart; i < sharedCount; i++) {
+            if (sharedNodes[i]! === flow) {
+              takeSharedFlowHit(c, f, i);
+              if (memo) {
+                if (f.maxDepth < maxDepth) f.maxDepth = maxDepth;
+                if (positional) f.positional = true;
+                if (prevMinSharedHit < f.minSharedHit) f.minSharedHit = prevMinSharedHit;
+              }
+              f.depth--;
+              f.incomplete = c.sharedFlowIncomplete[i]!;
+              return c.sharedFlowTypes[i]!;
+            }
+          }
         }
+      }
       sharedFlow = flow;
       frameClearedShared = true;
     }
