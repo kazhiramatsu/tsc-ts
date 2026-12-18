@@ -280,7 +280,7 @@ export class Relation {
     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
     const slots = this.slots;
     const mask = this.mask;
-    let i = (h ^ (h >>> 15)) & mask;
+    const i = (h ^ (h >>> 15)) & mask;
     const p0 = i << 1;
     const sHi0 = slots[p0]! | 0;
     if (sHi0 === kHi) {
@@ -289,7 +289,16 @@ export class Relation {
     } else if (sHi0 === 0) {
       return RelationComparisonResult.None;
     }
-    i = (i + 1) & mask;
+    return this.getFrom(kHi, kLo, (i + 1) & mask);
+  }
+
+  /** Continues probing from slot `i` after a slot-0 collision (no re-hash). */
+  getFrom(kHi: number, kLo: number, i: number): number {
+    kHi = kHi | 0;
+    kLo = kLo | 0;
+    i = i | 0;
+    const slots = this.slots;
+    const mask = this.mask;
     for (;;) {
       const p = i << 1;
       const sHi = slots[p]! | 0;
@@ -312,7 +321,7 @@ export class Relation {
     const slots = this.slots;
     const mask = this.mask;
     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
-    let i = (h ^ (h >>> 15)) & mask;
+    const i = (h ^ (h >>> 15)) & mask;
     const p0 = i << 1;
     const sHi0 = slots[p0]! | 0;
     if (sHi0 === 0) {
@@ -327,7 +336,16 @@ export class Relation {
       slots[p0 + 1] = kLo | r;
       return false;
     }
-    i = (i + 1) & mask;
+    return this.setCollision(kHi, kLo, r, (i + 1) & mask);
+  }
+
+  private setCollision(kHi: number, kLo: number, r: number, i: number): boolean {
+    kHi = kHi | 0;
+    kLo = kLo | 0;
+    r = r | 0;
+    i = i | 0;
+    const slots = this.slots;
+    const mask = this.mask;
     for (;;) {
       const p = i << 1;
       const sHi = slots[p]! | 0;
@@ -592,10 +610,88 @@ function areEnumMembersOfDifferentValues(source: Type, target: Type): boolean {
   return flags === stringEnumMember && (source as LiteralType).stringValue !== (target as LiteralType).stringValue;
 }
 
+function recordReliabilityAndReturn(c: Checker, related: number): boolean {
+  c.reliabilityFlags |=
+    related & (RelationComparisonResult.ReportsUnmeasurable | RelationComparisonResult.ReportsUnreliable);
+  return (related & RelationComparisonResult.Succeeded) !== 0;
+}
+
+function isObjectTypeRelatedToCollision(
+  c: Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  kHi: number,
+  kLo: number,
+  nextSlot: number,
+): boolean {
+  const related = relation.getFrom(kHi, kLo, nextSlot);
+  if (related !== RelationComparisonResult.None) {
+    c.reliabilityFlags |=
+      related & (RelationComparisonResult.ReportsUnmeasurable | RelationComparisonResult.ReportsUnreliable);
+    return (related & RelationComparisonResult.Succeeded) !== 0;
+  }
+  return checkTypeRelatedTo(c, source, target, relation, undefined, undefined, undefined);
+}
+
 export function isTypeRelatedTo(c: Checker, source: Type, target: Type, relation: Relation): boolean {
+  if (source === target) return true;
   if (isFreshLiteralType(source)) source = (source as LiteralType).regularType;
   if (isFreshLiteralType(target)) target = (target as LiteralType).regularType;
   if (source === target) return true;
+  const sFlags = source.flags;
+  const tFlags = target.flags;
+  // Frameless direct cache probe for Object vs Object (the #1 non-trivial pair): cannot be
+  // TemplateLiteral, cannot be simple-related, and for identity relation both flags match.
+  // Check only the first operand of `getRelationKey` (after identity swap) so we never bypass
+  // `isTypeReferenceWithGenericArguments(c, first)`'s `getTypeArguments` resolution side effect.
+  if (sFlags === TypeFlags.Object && tFlags === TypeFlags.Object) {
+    let sId = source.id | 0;
+    let tId = target.id | 0;
+    let firstObj = source.objectFlags;
+    if (relation === c.identityRelation && sId > tId) {
+      const tmp = sId;
+      sId = tId;
+      tId = tmp;
+      firstObj = target.objectFlags;
+    }
+    if (
+      ((firstObj & ObjectFlags.Reference) === 0 ||
+        (firstObj & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
+          ObjectFlags.CouldContainTypeVariablesComputed) &&
+      ((sId - 1) >>> 0) < RelationKeyIdLimit - 1 &&
+      (tId >>> 0) < RelationKeyIdLimit
+    ) {
+      const kLo = (tId << 8) | 0;
+      const slots = relation.slots;
+      const mask = relation.mask;
+      const h = Math.imul(sId ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
+      const i0 = (h ^ (h >>> 15)) & mask;
+      const p0 = i0 << 1;
+      const sHi0 = slots[p0]! | 0;
+      if (sHi0 === sId) {
+        const w0 = slots[p0 + 1]! | 0;
+        if ((w0 & ~63) === kLo) {
+          const related = w0 & 63;
+          if (related !== RelationComparisonResult.None) {
+            if (
+              (related & (RelationComparisonResult.ReportsUnmeasurable | RelationComparisonResult.ReportsUnreliable)) !==
+              0
+            )
+              return recordReliabilityAndReturn(c, related);
+            return (related & RelationComparisonResult.Succeeded) !== 0;
+          }
+        }
+        return isObjectTypeRelatedToCollision(c, source, target, relation, sId, kLo, (i0 + 1) & mask);
+      }
+      if (sHi0 === 0) return checkTypeRelatedTo(c, source, target, relation, undefined, undefined, undefined);
+      return isObjectTypeRelatedToCollision(c, source, target, relation, sId, kLo, (i0 + 1) & mask);
+    }
+  }
+  return isTypeRelatedToGeneral(c, source, target, relation);
+}
+
+function isTypeRelatedToGeneral(c: Checker, source: Type, target: Type, relation: Relation): boolean {
   // A template literal target whose start and end texts rule out a match relates to no string
   // literal or template literal source, under any relation. (The full check reports unreliable
   // variance for type variables in a template literal source, so those take it.)
@@ -2080,7 +2176,9 @@ export class Relater extends TypeComparer {
       const idLo = (((t << 2) | intersectionState) << 6) | 0;
       const h = Math.imul(s ^ Math.imul(idLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
       const slots = rel.slots;
-      const p0 = ((h ^ (h >>> 15)) & rel.mask) << 1;
+      const mask = rel.mask;
+      const i0 = (h ^ (h >>> 15)) & mask;
+      const p0 = i0 << 1;
       const sHi0 = slots[p0]! | 0;
       const basePacked = ((reportErrors ? 1 : 0) | ((intersectionState & 3) << 1) | ((recursionFlags & 3) << 3)) | 0;
       if (sHi0 === s) {
@@ -2100,12 +2198,12 @@ export class Relater extends TypeComparer {
           }
           return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
         }
-        return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo);
+        return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i0 + 1) & mask);
       }
       if (sHi0 === 0) {
         return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
       }
-      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo);
+      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i0 + 1) & mask);
     }
     return this.recursiveTypeRelatedToSlowKey(source, target, reportErrors, intersectionState, recursionFlags);
   }
@@ -2116,11 +2214,23 @@ export class Relater extends TypeComparer {
     packed: number,
     idHi: number,
     idLo: number,
+    nextSlot: number,
   ): Ternary {
     packed = packed | 0;
     idHi = idHi | 0;
     idLo = idLo | 0;
-    const entry = this.relation.get(idHi, idLo) | 0;
+    const entry = this.relation.getFrom(idHi, idLo, nextSlot | 0) | 0;
+    if (
+      entry !== RelationComparisonResult.None &&
+      (entry &
+        (RelationComparisonResult.ReportsUnmeasurable |
+          RelationComparisonResult.ReportsUnreliable |
+          RelationComparisonResult.Overflow)) ===
+        0 &&
+      ((packed & 1) === 0 || (entry & RelationComparisonResult.Failed) === 0)
+    ) {
+      return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+    }
     return this.recursiveTypeRelatedToMiss(source, target, packed | (entry << 6), idHi, idLo);
   }
 

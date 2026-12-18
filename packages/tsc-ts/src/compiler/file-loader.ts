@@ -2012,9 +2012,8 @@ function addIncludeReason(
   task: ParseTask,
   reason: FileIncludeReason,
 ): void {
-  const redirected = task.redirectedParseTask;
-  if (redirected !== undefined) addIncludeReason(processor, taskData, redirected, reason);
-  else if (task.loaded) {
+  while (task.redirectedParseTask !== undefined) task = task.redirectedParseTask;
+  if (task.loaded) {
     // The path's list, without looking the path up for each reference to the file.
     const data = task.dataIndex >= 0 ? taskData[task.dataIndex] : undefined;
     if (data === undefined) processor.addReason(task.path, reason);

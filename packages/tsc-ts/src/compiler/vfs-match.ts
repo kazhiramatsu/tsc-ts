@@ -341,18 +341,34 @@ class PathReader {
   read(prefix: string, suffix: string, offset: number): boolean {
     if (suffix === '') return this.readSingle(prefix, offset, 0);
     if (prefix === '') return this.readSingle(suffix, offset, 0);
-    if (offset >= prefix.length + suffix.length) return false;
-    if (offset === 0 && prefix.charCodeAt(0) === 0x2f) return this.found(prefix, 0, 0, 1);
-    if (offset < prefix.length) {
-      while (offset < prefix.length && prefix.charCodeAt(offset) === 0x2f) offset++;
-      if (offset < prefix.length) {
+    const pLen = prefix.length;
+    const sLen = suffix.length;
+    if (offset >= pLen + sLen) return false;
+    if (offset === 0 && prefix.charCodeAt(0) === 0x2f) {
+      this.text = prefix;
+      this.start = 0;
+      this.end = 0;
+      this.next = 1;
+      return true;
+    }
+    if (offset < pLen) {
+      while (offset < pLen && prefix.charCodeAt(offset) === 0x2f) offset++;
+      if (offset < pLen) {
         const end = prefix.indexOf('/', offset);
-        return this.found(prefix, offset, end, end);
+        this.text = prefix;
+        this.start = offset;
+        this.end = end;
+        this.next = end;
+        return true;
       }
     }
-    const start = offset - prefix.length;
-    if (start >= suffix.length) return false;
-    return this.found(suffix, start, suffix.length, prefix.length + suffix.length);
+    const start = offset - pLen;
+    if (start >= sLen) return false;
+    this.text = suffix;
+    this.start = start;
+    this.end = sLen;
+    this.next = pLen + sLen;
+    return true;
   }
 
   /** Reads from `text`, whose offset 0 is `base` in combined coordinates. */
@@ -424,9 +440,35 @@ class GlobPattern {
       frontier.matched = this.frontierFrom(prefix, 0, 0, prefixOnly, frontier.indices);
     }
     if (frontier.matched) return true;
-    for (const index of frontier.indices)
-      if (this.matchFrom(prefix, suffix, prefix.length, index, prefixOnly)) return true;
+    const indices = frontier.indices;
+    const n = indices.length;
+    for (let k = 0; k < n; k++)
+      if (this.matchSuffix(suffix, indices[k]!, prefixOnly)) return true;
     return false;
+  }
+
+  /**
+   * Matches a single directory entry name (`suffix`, containing no `/`) starting at component `index`.
+   * Equivalent to `matchFrom(prefix, suffix, prefix.length, index, prefixOnly)` without `PathReader`.
+   */
+  private matchSuffix(suffix: string, index: number, prefixOnly: boolean): boolean {
+    const components = this.components;
+    const compLen = components.length;
+    const sLen = suffix.length;
+    if (index >= compLen) return this.isExclude && !prefixOnly;
+    const component = components[index]!;
+    if (component.kind === ComponentKind.DoubleAsterisk) {
+      if (this.matchSuffix(suffix, index + 1, prefixOnly)) return true;
+      if (!this.isExclude && (isHidden(suffix, 0, sLen) || isPackageFolder(suffix, 0, sLen))) return false;
+      return prefixOnly || this.satisfiedFrom(index);
+    }
+    if (component.kind === ComponentKind.Literal) {
+      if (!this.equalAt(component.literal, suffix, 0, sLen)) return false;
+    } else {
+      if (component.skipPackageFolders && isPackageFolder(suffix, 0, sLen)) return false;
+      if (!this.matchWildcard(component, suffix, 0, sLen)) return false;
+    }
+    return prefixOnly || this.satisfiedFrom(index + 1);
   }
 
   /**

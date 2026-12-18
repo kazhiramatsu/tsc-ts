@@ -2487,8 +2487,26 @@ export function getPropertyOfTypeEx(
             if (!allAug.has(name)) return undefined;
           }
         }
+      } else if (pending instanceof PendingInstantiatedMembers) {
+        return getPropertyOfPendingInstantiatedMembers(
+          c,
+          resolved,
+          pending,
+          name,
+          skipObjectFunctionPropertyAugment,
+          includeTypeOnlyMembers,
+        );
+      } else if (pending instanceof PropertyMembers) {
+        return getPropertyOfPropertyMembers(
+          c,
+          resolved,
+          pending,
+          name,
+          skipObjectFunctionPropertyAugment,
+          includeTypeOnlyMembers,
+        );
       } else {
-        return getPropertyOfPendingMembers(
+        return getPropertyOfPendingMembersSlow(
           c,
           resolved,
           pending,
@@ -2589,7 +2607,141 @@ function getPropertyOfSmallPropertyMembers(
   return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
 }
 
-function getPropertyOfPendingMembers(
+function getPropertyOfPendingInstantiatedMembers(
+  c: Checker,
+  t: StructuredType,
+  pending: PendingInstantiatedMembers,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  let hit = pending.firstInstantiated;
+  if (hit === undefined || hit.name !== name) {
+    const second = pending.secondInstantiated;
+    hit = second !== undefined && second.name === name ? second : undefined;
+  }
+  if (hit === undefined) {
+    const position = pending.positions.get(name);
+    if (position === undefined) {
+      if ((pending.baseAndFlags >>> 8) !== 0) {
+        return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+      }
+    } else {
+      const pos = position | 0;
+      const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
+      const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
+      if (st === MemberState.Kept) {
+        hit = pending.sourceMembers[pos]!;
+        if (
+          includeTypeOnlyMembers ||
+          ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+            (hit.flags & SymbolFlags.Value) !== 0)
+        ) {
+          if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
+          return rememberPendingHit(pending, hit, pos);
+        }
+      } else if (st === MemberState.Instantiated) {
+        const byPos = pending.instantiatedByPos;
+        if (byPos !== undefined) hit = byPos[pos];
+        if (hit === undefined)
+          return finishPendingInstantiate(
+            c,
+            t,
+            pending,
+            name,
+            pos,
+            skipObjectFunctionPropertyAugment,
+            includeTypeOnlyMembers,
+          );
+      } else if ((pending.baseAndFlags >>> 8) !== 0) {
+        return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+      }
+    }
+  }
+  if (hit !== undefined) {
+    if (includeTypeOnlyMembers) return hit;
+    const tSym = t.symbol;
+    if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+      return hit;
+  } else {
+    if (skipObjectFunctionPropertyAugment) return undefined;
+    const allAug = c.augmentMemberNames;
+    if (allAug !== undefined) {
+      const len = name.length;
+      if (
+        len !== 0 &&
+        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+      )
+        return undefined;
+      if (!allAug.has(name)) return undefined;
+    }
+  }
+  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function getPropertyOfPropertyMembers(
+  c: Checker,
+  t: StructuredType,
+  pending: PropertyMembers,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  const names = pending.names;
+  if (names !== undefined) {
+    const position = names.positions.get(name);
+    if (position !== undefined) {
+      const symbol = pending.materializedProperties![position | 0]!;
+      if (includeTypeOnlyMembers) return symbol;
+      const tSym = t.symbol;
+      if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (symbol.flags & SymbolFlags.Value) !== 0)
+        return symbol;
+    } else if (skipObjectFunctionPropertyAugment) {
+      return undefined;
+    } else {
+      const allAug = c.augmentMemberNames;
+      if (allAug !== undefined) {
+        const len = name.length;
+        if (
+          len !== 0 &&
+          ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+            (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+        )
+          return undefined;
+        if (!allAug.has(name)) return undefined;
+      }
+    }
+  } else {
+    const properties = pending.materializedProperties!;
+    const len = properties.length;
+    if (len > 0) {
+      const p0 = properties[0]!;
+      if (p0.name === name) {
+        if (includeTypeOnlyMembers) return p0;
+        const tSym = t.symbol;
+        if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (p0.flags & SymbolFlags.Value) !== 0)
+          return p0;
+      } else if (len > 1) {
+        return getPropertyOfSmallPropertyMembers(
+          c,
+          t,
+          pending,
+          name,
+          skipObjectFunctionPropertyAugment,
+          includeTypeOnlyMembers,
+        );
+      } else if (skipObjectFunctionPropertyAugment) {
+        return undefined;
+      }
+    } else if (skipObjectFunctionPropertyAugment) {
+      return undefined;
+    }
+  }
+  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function getPropertyOfPendingMembersSlow(
   c: Checker,
   t: StructuredType,
   pending: PendingMembers,
@@ -2597,140 +2749,24 @@ function getPropertyOfPendingMembers(
   skipObjectFunctionPropertyAugment: boolean,
   includeTypeOnlyMembers: boolean,
 ): Symbol | undefined {
-  if (pending instanceof PendingInstantiatedMembers) {
-    let hit = pending.firstInstantiated;
-    if (hit === undefined || hit.name !== name) {
-      const second = pending.secondInstantiated;
-      hit = second !== undefined && second.name === name ? second : undefined;
-    }
-    if (hit === undefined) {
-      const position = pending.positions.get(name);
-      if (position === undefined) {
-        if ((pending.baseAndFlags >>> 8) !== 0) {
-          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
-        }
-      } else {
-        const pos = position | 0;
-        const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
-        const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
-        if (st === MemberState.Kept) {
-          hit = pending.sourceMembers[pos]!;
-          if (
-            includeTypeOnlyMembers ||
-            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
-              (hit.flags & SymbolFlags.Value) !== 0)
-          ) {
-            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
-            return rememberPendingHit(pending, hit, pos);
-          }
-        } else if (st === MemberState.Instantiated) {
-          const byPos = pending.instantiatedByPos;
-          if (byPos !== undefined) hit = byPos[pos];
-          if (hit === undefined)
-            return finishPendingInstantiate(
-              c,
-              t,
-              pending,
-              name,
-              pos,
-              skipObjectFunctionPropertyAugment,
-              includeTypeOnlyMembers,
-            );
-        } else if ((pending.baseAndFlags >>> 8) !== 0) {
-          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
-        }
-      }
-    }
-    if (hit !== undefined) {
-      if (includeTypeOnlyMembers) return hit;
-      const tSym = t.symbol;
-      if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
-        return hit;
-    } else {
-      if (skipObjectFunctionPropertyAugment) return undefined;
-      const allAug = c.augmentMemberNames;
-      if (allAug !== undefined) {
-        const len = name.length;
-        if (
-          len !== 0 &&
-          ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
-            (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
-        )
-          return undefined;
-        if (!allAug.has(name)) return undefined;
-      }
-    }
-  } else if (pending instanceof PropertyMembers) {
-    const names = pending.names;
-    if (names !== undefined) {
-      const position = names.positions.get(name);
-      if (position !== undefined) {
-        const symbol = pending.materializedProperties![position | 0]!;
-        if (includeTypeOnlyMembers) return symbol;
-        const tSym = t.symbol;
-        if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (symbol.flags & SymbolFlags.Value) !== 0)
-          return symbol;
-      } else if (skipObjectFunctionPropertyAugment) {
-        return undefined;
-      } else {
-        const allAug = c.augmentMemberNames;
-        if (allAug !== undefined) {
-          const len = name.length;
-          if (
-            len !== 0 &&
-            ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
-              (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
-          )
-            return undefined;
-          if (!allAug.has(name)) return undefined;
-        }
-      }
-    } else {
-      const properties = pending.materializedProperties!;
-      const len = properties.length;
-      if (len > 0) {
-        const p0 = properties[0]!;
-        if (p0.name === name) {
-          if (includeTypeOnlyMembers) return p0;
-          const tSym = t.symbol;
-          if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (p0.flags & SymbolFlags.Value) !== 0)
-            return p0;
-        } else if (len > 1) {
-          return getPropertyOfSmallPropertyMembers(
-            c,
-            t,
-            pending,
-            name,
-            skipObjectFunctionPropertyAugment,
-            includeTypeOnlyMembers,
-          );
-        } else if (skipObjectFunctionPropertyAugment) {
-          return undefined;
-        }
-      } else if (skipObjectFunctionPropertyAugment) {
-        return undefined;
-      }
-    }
+  const hit = pending.get(name);
+  if (hit !== undefined) {
+    if (includeTypeOnlyMembers) return hit;
+    const tSym = t.symbol;
+    if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+      return hit;
   } else {
-    const hit = pending.get(name);
-    if (hit !== undefined) {
-      if (includeTypeOnlyMembers) return hit;
-      const tSym = t.symbol;
-      if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
-        return hit;
-    } else {
-      if (skipObjectFunctionPropertyAugment) return undefined;
-      const allAug = c.augmentMemberNames;
-      if (allAug !== undefined) {
-        const len = name.length;
-        if (
-          len !== 0 &&
-          ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
-            (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
-        )
-          return undefined;
-        if (!allAug.has(name)) return undefined;
-      }
+    if (skipObjectFunctionPropertyAugment) return undefined;
+    const allAug = c.augmentMemberNames;
+    if (allAug !== undefined) {
+      const len = name.length;
+      if (
+        len !== 0 &&
+        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+      )
+        return undefined;
+      if (!allAug.has(name)) return undefined;
     }
   }
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
