@@ -210,6 +210,7 @@ import { getContextualTypeForInference } from './checker-contextual.js';
 import {
   CheckFlags,
   copyDeclarations,
+  declarationAt,
   declarationCount,
   getDeclarations,
   getSymbolId,
@@ -1924,7 +1925,9 @@ export function isConstTypeVariable(c: Checker, t: Type | undefined, depth: numb
   if (depth >= 5 || t === undefined) return false;
   if ((t.flags & TypeFlags.TypeParameter) !== 0) {
     if (t.symbol === undefined) return false;
-    for (const d of getDeclarations(t.symbol)) if (hasSyntacticModifier(d, ModifierFlags.Const)) return true;
+    const count = declarationCount(t.symbol);
+    for (let i = 0; i < count; i++)
+      if (hasSyntacticModifier(declarationAt(t.symbol, i), ModifierFlags.Const)) return true;
     return false;
   }
   if ((t.flags & TypeFlags.UnionOrIntersection) !== 0) {

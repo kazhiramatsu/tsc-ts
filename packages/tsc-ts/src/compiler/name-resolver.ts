@@ -57,7 +57,7 @@ import {
 } from './options.js';
 import { SyntaxKind } from './syntax-kind.js';
 import { ScriptTarget } from './types.js';
-import { getDeclarations, InternalSymbolName, Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
+import { declarationAt, declarationCount, getDeclarations, InternalSymbolName, Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
 
 export class NameResolver {
   readonly compilerOptions: CompilerOptions;
@@ -706,8 +706,11 @@ function isDeferredContext(location: Node, lastLocation: Node | undefined): bool
 }
 
 function isTypeParameterSymbolDeclaredInContainer(symbol: Symbol, container: Node): boolean {
-  for (const declaration of getDeclarations(symbol))
+  const count = declarationCount(symbol);
+  for (let i = 0; i < count; i++) {
+    const declaration = declarationAt(symbol, i);
     if (declaration.kind === SyntaxKind.TypeParameter && declaration.parent === container) return true;
+  }
   return false;
 }
 
