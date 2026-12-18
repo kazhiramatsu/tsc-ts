@@ -3738,6 +3738,7 @@ export class Parser extends ScannerErrorReporter {
    * for an element name the current token tells a shorthand property from an assignment or a method.
    */
   newIdentifier(name: IdentifierName, use: IdentifierUse): Identifier {
+    use = use | 0;
     this.identifierCount++;
     if ((name.flags & 1) !== 0) this.statementHasAwaitIdentifier = true;
     if (use === IdentifierUse.Name || (use === IdentifierUse.ElementName && this.isElementNameEnd()))
@@ -3752,11 +3753,11 @@ export class Parser extends ScannerErrorReporter {
   }
 
   createMissingIdentifier(use: IdentifierUse = IdentifierUse.Reference): Identifier {
-    return this.createMissingIdentifierAt(this.nodePos(), use);
+    return this.createMissingIdentifierAt(this.nodePos(), use | 0);
   }
 
   createMissingIdentifierAt(pos: number, use: IdentifierUse = IdentifierUse.Reference): Identifier {
-    const result = this.newIdentifier(new IdentifierName(''), use);
+    const result = this.newIdentifier(new IdentifierName(''), use | 0);
     this.finishNodeWithEnd(result, pos, pos);
     return result;
   }

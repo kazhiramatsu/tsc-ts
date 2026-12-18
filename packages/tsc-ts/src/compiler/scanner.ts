@@ -831,6 +831,10 @@ export class Scanner {
   private carriageReturnAt: number;
   private atSignFrom: number;
   private atSignAt: number;
+  // Cached references to module-level keyword lookup tables so `scan()` avoids per-token TLS global loads.
+  private readonly kwSlots: Int32Array;
+  private readonly kwLens: Uint8Array;
+  private readonly kwUnits: Uint16Array;
 
   /**
    * With `unitsOnDemand`, the code units of the text are copied only for the ranges passed to
@@ -903,6 +907,9 @@ export class Scanner {
     this.carriageReturnAt = -1;
     this.atSignFrom = -1;
     this.atSignAt = -1;
+    this.kwSlots = keywordSlots;
+    this.kwLens = keywordLens;
+    this.kwUnits = keywordUnits;
   }
 
   /** Releases pooled scratch buffers back to the thread-local pool once scanning finishes. */
@@ -957,8 +964,9 @@ export class Scanner {
     this.token = SyntaxKind.Unknown;
     this.tokenFlags = TokenFlags.None;
     this.tokenValue = '';
-    this.valueStart = -1;
-    this.hashStart = -1;
+    this.valueStart = -1 | 0;
+    this.hashStart = -1 | 0;
+    this.hashEnd = -1 | 0;
     this.commentDirectives = [];
     this.skipJSDocLeadingAsterisks = 0;
   }
@@ -981,8 +989,9 @@ export class Scanner {
     this.token = SyntaxKind.Unknown;
     this.tokenFlags = TokenFlags.None;
     this.tokenValue = '';
-    this.valueStart = -1;
-    this.hashStart = -1;
+    this.valueStart = -1 | 0;
+    this.hashStart = -1 | 0;
+    this.hashEnd = -1 | 0;
     this.skipJSDocLeadingAsterisks = 0;
   }
 
@@ -1283,18 +1292,21 @@ export class Scanner {
   }
 
   scan(): SyntaxKind {
-    // `chars` is zero-padded, so peeking a few units past the end is safe.
+    // `chars` is always zero-padded by 4 units past `this.end`, so `end <= chars.length - 4`
+    // and peeking up to 3 units past `curPos` is safe without re-checking `chars.length`.
     const chars = this.chars;
-    const rawEnd = this.end | 0;
-    const charsLen = chars.length | 0;
-    const end = rawEnd < charsLen ? rawEnd : charsLen;
+    const end = this.end | 0;
     let curPos = this.pos | 0;
     this.fullStartPos = curPos;
     let flags = TokenFlags.None;
     let ch = CharacterCodes.EOF;
     if (this.skipTrivia) {
       for (; curPos < end; curPos = (curPos + 1) | 0) {
-        const c = chars[curPos] | 0;
+        const c = chars[curPos]! | 0;
+        if (c > CharacterCodes.space) {
+          ch = c;
+          break;
+        }
         if (c === CharacterCodes.space || c === CharacterCodes.tab) {
         } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
           flags |= TokenFlags.PrecedingLineBreak;
@@ -1305,13 +1317,120 @@ export class Scanner {
       }
       this.pos = curPos;
     } else if (curPos < end) {
-      ch = chars[curPos] | 0;
+      ch = chars[curPos]! | 0;
     }
     this.tokenFlags = flags;
     this.tokenStart = curPos;
-    if ((((ch | 32) - 97) >>> 0) < 26) {
-      return this.scanAsciiIdentifier(ch, curPos, end);
+    // Leaf fast path: ASCII identifiers/keywords + top punctuation tokens cover ~92% of tokens
+    // without touching the 45-case `scanSlow` switch or spilling callee-saved registers.
+    if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
+      let p = (curPos + 1) | 0;
+      let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
+      let next = 0;
+      for (; p < end; p = (p + 1) | 0) {
+        const c = chars[p]! | 0;
+        if ((((c | 32) - 97) >>> 0) < 26) {
+          hash = Math.imul(hash ^ c, 0x01000193);
+          continue;
+        }
+        if (((c - 48) >>> 0) >= 10 && c !== CharacterCodes._ && c !== CharacterCodes.$) {
+          next = c;
+          break;
+        }
+        hash = Math.imul(hash ^ c, 0x01000193);
+      }
+      if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
+        this.pos = p;
+        this.valueStart = curPos;
+        this.valueEnd = p;
+        const finished = hash ^ (hash >>> 15);
+        this.valueHash = finished;
+        this.hashStart = curPos;
+        this.hashEnd = p;
+        const length = (p - curPos) | 0;
+        if (ch < 97 || ch > 122 || length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
+        const kind = this.kwSlots[Math.imul(finished, 1630) >>> 23]! | 0;
+        if (kind === 0) return (this.token = SyntaxKind.Identifier);
+        if (kind < 0) return this.scanKeywordCollision(curPos, p);
+        if ((this.kwLens[kind]! | 0) === length) {
+          const base = (kind * 12) | 0;
+          const kwUnits = this.kwUnits;
+          let k = 0;
+          for (; k < length; k = (k + 1) | 0) {
+            if ((chars[(curPos + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
+          }
+          if (k === length) return (this.token = kind);
+        }
+        return (this.token = SyntaxKind.Identifier);
+      }
+      return this.scanNonAsciiIdentifier();
     }
+    switch (ch) {
+      case CharacterCodes.openParen:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.OpenParenToken);
+      case CharacterCodes.closeParen:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.CloseParenToken);
+      case CharacterCodes.comma:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.CommaToken);
+      case CharacterCodes.colon:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.ColonToken);
+      case CharacterCodes.semicolon:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.SemicolonToken);
+      case CharacterCodes.openBrace:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.OpenBraceToken);
+      case CharacterCodes.closeBrace:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.CloseBraceToken);
+      case CharacterCodes.openBracket:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.OpenBracketToken);
+      case CharacterCodes.closeBracket:
+        this.pos = (curPos + 1) | 0;
+        return (this.token = SyntaxKind.CloseBracketToken);
+      case CharacterCodes.dot: {
+        const next = chars[(curPos + 1) | 0]! | 0;
+        if (next !== CharacterCodes.dot && ((next - CharacterCodes._0) >>> 0) >= 10) {
+          this.pos = (curPos + 1) | 0;
+          return (this.token = SyntaxKind.DotToken);
+        }
+        break;
+      }
+      case CharacterCodes.equals: {
+        const next = chars[(curPos + 1) | 0]! | 0;
+        if (next !== CharacterCodes.equals && next !== CharacterCodes.greaterThan) {
+          this.pos = (curPos + 1) | 0;
+          return (this.token = SyntaxKind.EqualsToken);
+        }
+        break;
+      }
+      case CharacterCodes.EOF:
+        return (this.token = SyntaxKind.EndOfFile);
+    }
+    return this.scanSlow(ch, curPos, end);
+  }
+
+  private scanKeywordCollision(start: number, end: number): SyntaxKind {
+    start = start | 0;
+    end = end | 0;
+    return (this.token = getIdentifierToken(this.text.substring(start, end)));
+  }
+
+  private scanNonAsciiIdentifier(): SyntaxKind {
+    if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
+    return this.scanInvalidCharacter();
+  }
+
+  private scanSlow(ch: number, curPos: number, end: number): SyntaxKind {
+    ch = ch | 0;
+    curPos = curPos | 0;
+    end = end | 0;
+    const chars = this.chars;
     for (;;) {
       switch (ch) {
         case CharacterCodes.tab:
@@ -1684,41 +1803,39 @@ export class Scanner {
     }
   }
 
-  /** Fast path for ASCII identifiers and keywords, outlined out of `scan` to avoid spilling in the 45-case switch. */
-  private scanAsciiIdentifier(ch: number, start: number, _rawEnd: number): SyntaxKind {
+  /** Fast path for ASCII identifiers and keywords after skipped trivia inside `scanSlow`. */
+  private scanAsciiIdentifier(ch: number, start: number, end: number): SyntaxKind {
     ch = ch | 0;
     start = start | 0;
+    end = end | 0;
     const chars = this.chars;
     let p = (start + 1) | 0;
     let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
     let next = 0;
-    const identPart = asciiIdentPart;
-    // `chars` is zero-padded by 4 units at `this.end`, so `c === 0` terminates cleanly without `p < end`.
-    for (;;) {
+    for (; p < end; p = (p + 1) | 0) {
       const c = chars[p]! | 0;
-      if (c >= 128 || identPart[c] === 0) {
+      if ((((c | 32) - 97) >>> 0) >= 26 && ((c - 48) >>> 0) >= 10 && c !== CharacterCodes._ && c !== CharacterCodes.$) {
         next = c;
         break;
       }
       hash = Math.imul(hash ^ c, 0x01000193);
-      p = (p + 1) | 0;
     }
     if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
-      this.pos = p | 0;
-      this.valueStart = start | 0;
-      this.valueEnd = p | 0;
-      const finished = finishHash(hash);
+      this.pos = p;
+      this.valueStart = start;
+      this.valueEnd = p;
+      const finished = hash ^ (hash >>> 15);
       this.valueHash = finished;
-      this.hashStart = start | 0;
-      this.hashEnd = p | 0;
+      this.hashStart = start;
+      this.hashEnd = p;
       const length = (p - start) | 0;
       if (ch < 97 || ch > 122 || length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
-      const kind = keywordSlots[Math.imul(finished, 1630) >>> 23] | 0;
+      const kind = this.kwSlots[Math.imul(finished, 1630) >>> 23]! | 0;
       if (kind === 0) return (this.token = SyntaxKind.Identifier);
-      if (kind < 0) return (this.token = getIdentifierToken(this.text.substring(start, p)));
-      if ((keywordLens[kind]! | 0) === length) {
+      if (kind < 0) return this.scanKeywordCollision(start, p);
+      if ((this.kwLens[kind]! | 0) === length) {
         const base = (kind * 12) | 0;
-        const kwUnits = keywordUnits;
+        const kwUnits = this.kwUnits;
         let k = 0;
         for (; k < length; k = (k + 1) | 0) {
           if ((chars[(start + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
@@ -1727,8 +1844,7 @@ export class Scanner {
       }
       return (this.token = SyntaxKind.Identifier);
     }
-    if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
-    return this.scanInvalidCharacter();
+    return this.scanNonAsciiIdentifier();
   }
 
   /** The kind of the identifier just scanned by `scanIdentifier`. */

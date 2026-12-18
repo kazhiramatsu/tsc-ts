@@ -1990,9 +1990,11 @@ function planLocalityStaticSchedule(
   const weight: number[] = [];
   for (let i = 0; i < len.length; i++) weight.push(0);
   let totalW = 0;
+  let totalLen = 0;
   for (let k = 0; k < checkedOrder.length; k++) {
     const idx = checkedOrder[k]!;
     let w = fileCost[idx]!;
+    const fl = len[idx]!;
     if (smallProject && fileImp !== undefined) {
       const imps = fileImp[idx];
       if (imps !== undefined) {
@@ -2001,10 +2003,12 @@ function planLocalityStaticSchedule(
     }
     weight[idx] = w;
     totalW += w;
+    totalLen += fl;
   }
-  // Move truly heavy and tail-risk files (>= 2.0x avg cost) ahead of program order within each warm
-  // directory bucket without disturbing directory locality of normal files.
+  // Move truly heavy and tail-risk files (>= 2.0x avg cost or >= 2.0x avg own text length) ahead
+  // of program order within each warm directory bucket without disturbing directory locality of normal files.
   const heavyThreshold = Math.max(totalW / (count * 200), (totalW * 2.0) / checkedOrder.length);
+  const heavyLenThreshold = (totalLen * 2.0) / checkedOrder.length;
   // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
   // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
   if (smallProject) {
@@ -2038,7 +2042,7 @@ function planLocalityStaticSchedule(
       const light: number[] = [];
       for (let k = 0; k < list.length; k++) {
         const idx = list[k]!;
-        if (weight[idx]! > heavyThreshold) heavy.push(idx);
+        if (weight[idx]! > heavyThreshold || len[idx]! > heavyLenThreshold) heavy.push(idx);
         else light.push(idx);
       }
       if (heavy.length > 1) heavy.sort((a, b) => weight[b]! - weight[a]! || a - b);

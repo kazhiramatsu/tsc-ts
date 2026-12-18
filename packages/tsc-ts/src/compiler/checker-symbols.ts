@@ -124,6 +124,9 @@ export class CheckerNameResolver extends NameResolver {
     this.globals = checker.globals;
     this.argumentsSymbol = checker.argumentsSymbol;
     this.requireSymbol = checker.requireSymbol;
+    this.fastUnmergedLookup = true;
+    this.maxMergedSymbolId = checker.maxMergedSymbolId | 0;
+    this.deferResolvedHook = true;
   }
 
   lookup(symbols: SymbolTable, name: string, meaning: SymbolFlags): Symbol | undefined {
@@ -148,25 +151,7 @@ export class CheckerNameResolver extends NameResolver {
   }
 
   symbolReferenced(symbol: Symbol, meaning: SymbolFlags): void {
-    const kinds = this.checker.symbolReferenceKinds;
-    const id = getSymbolId(symbol);
-    const prev = kinds.get(id);
-    if ((prev & meaning) !== meaning) kinds.set(id, prev | meaning);
-    const sharedRef = this.checker.recordSharedRefKinds ?? this.checker.sharedRefKinds;
-    if (sharedRef !== undefined) {
-      if (id < sharedRef.length) {
-        if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
-      } else {
-        for (let i = 0, n = declarationCount(symbol); i < n; i++) {
-          const s = getSymbol(declarationAt(symbol, i));
-          if (s !== undefined) {
-            const sid = getSymbolId(s);
-            if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning)
-              Atomics.or(sharedRef, sid, meaning);
-          }
-        }
-      }
-    }
+    checkerSymbolReferenced(this.checker, symbol, meaning);
   }
 
   getRequiresScopeChangeCache(node: Node): Tristate {
@@ -221,116 +206,158 @@ export class CheckerNameResolver extends NameResolver {
     associatedDeclarationForContainingInitializerOrBindingName: Node | undefined,
     withinDeferredContext: boolean,
   ): void {
-    const c = this.checker;
-    const isInExternalModule =
-      lastLocation !== undefined &&
-      lastLocation.kind === SyntaxKind.SourceFile &&
-      isExternalOrCommonJSModule(lastLocation as SourceFile);
-    // Only names in value positions check block-scoped declaration order: a symbol may be both a
-    // block-scoped variable and a namespace, as in `const foo: foo.bar`.
-    if (
-      location !== undefined &&
-      ((meaning & SymbolFlags.BlockScopedVariable) !== 0 ||
-        ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
-          (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
-      ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
-        (result.id !== 0 && result.id <= c.maxMergedSymbolId))
-    )
-      checkResolvedBlockScopedVariable(this.checker, result, location);
-    // A module can't reference the value of a UMD global (`export as namespace`).
-    if (
-      isInExternalModule &&
-      location !== undefined &&
-      (meaning & SymbolFlags.Value) === SymbolFlags.Value &&
-      (location.flags & NodeFlags.JSDoc) === 0
-    ) {
-      const merged = getMergedSymbol(c, result);
-      const declCount = declarationCount(merged);
-      if (declCount !== 0) {
-        let allUmd = true;
-        for (let i = 0; i < declCount; i++) {
-          const d = declarationAt(merged, i);
-          if (
-            d.kind !== SyntaxKind.NamespaceExportDeclaration &&
-            !(d.kind === SyntaxKind.SourceFile && (d as SourceFile).globalExports !== undefined)
-          ) {
-            allUmd = false;
-            break;
-          }
+    checkerOnSuccessfullyResolvedSymbol(
+      this.checker,
+      location,
+      result,
+      meaning,
+      lastLocation,
+      associatedDeclarationForContainingInitializerOrBindingName,
+      withinDeferredContext,
+    );
+  }
+}
+
+function checkerSymbolReferenced(c: Checker, symbol: Symbol, meaning: SymbolFlags): void {
+  meaning = meaning | 0;
+  const kinds = c.symbolReferenceKinds;
+  const id = getSymbolId(symbol);
+  const prev = kinds.get(id);
+  if ((prev & meaning) !== meaning) kinds.set(id, prev | meaning);
+  const sharedRef = c.recordSharedRefKinds ?? c.sharedRefKinds;
+  if (sharedRef !== undefined) {
+    if (id < sharedRef.length) {
+      if ((sharedRef[id]! & meaning) !== meaning) Atomics.or(sharedRef, id, meaning);
+    } else {
+      for (let i = 0, n = declarationCount(symbol); i < n; i++) {
+        const s = getSymbol(declarationAt(symbol, i));
+        if (s !== undefined) {
+          const sid = getSymbolId(s);
+          if (sid < sharedRef.length && (sharedRef[sid]! & meaning) !== meaning) Atomics.or(sharedRef, sid, meaning);
         }
-        if (allUmd)
-          c.addErrorOrSuggestion(
-            c.compilerOptions.allowUmdGlobalAccess !== true,
-            createDiagnosticForNode(
-              location,
-              Diagnostics.X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead,
-              [result.name],
-            ),
-          );
       }
     }
-    // A parameter initializer or binding name can't reference its own parameter or the ones after it.
-    const associated = associatedDeclarationForContainingInitializerOrBindingName;
-    if (
-      location !== undefined &&
-      associated !== undefined &&
-      !withinDeferredContext &&
-      (meaning & SymbolFlags.Value) === SymbolFlags.Value
-    ) {
-      const candidate = getMergedSymbol(c, getLateBoundSymbol(c, result));
-      const root = getRootDeclaration(associated);
-      const file = getSourceFileOfNode(associated);
-      if (candidate === getSymbolOfDeclaration(c, associated))
-        c.error(
-          location,
-          Diagnostics.Parameter_0_cannot_reference_itself,
-          declarationNameToString(file, getName(associated)),
-        );
-      else if (
-        candidate.valueDeclaration !== undefined &&
-        candidate.valueDeclaration.pos > associated.pos &&
-        getLocals(root.parent!) !== undefined &&
-        getSymbolOfMeaning(c, getLocals(root.parent!)!, candidate.name, meaning) === candidate
-      )
-        c.error(
-          location,
-          Diagnostics.Parameter_0_cannot_reference_identifier_1_declared_after_it,
-          declarationNameToString(file, getName(associated)),
-          declarationNameToString(file, location),
+  }
+}
+
+function checkerOnSuccessfullyResolvedSymbol(
+  c: Checker,
+  location: Node | undefined,
+  result: Symbol,
+  meaning: SymbolFlags,
+  lastLocation: Node | undefined,
+  associatedDeclarationForContainingInitializerOrBindingName: Node | undefined,
+  withinDeferredContext: boolean,
+): void {
+  meaning = meaning | 0;
+  const isInExternalModule =
+    lastLocation !== undefined &&
+    lastLocation.kind === SyntaxKind.SourceFile &&
+    isExternalOrCommonJSModule(lastLocation as SourceFile);
+  // Only names in value positions check block-scoped declaration order: a symbol may be both a
+  // block-scoped variable and a namespace, as in `const foo: foo.bar`.
+  if (
+    location !== undefined &&
+    ((meaning & SymbolFlags.BlockScopedVariable) !== 0 ||
+      ((meaning & (SymbolFlags.Class | SymbolFlags.Enum)) !== 0 &&
+        (meaning & SymbolFlags.Value) === SymbolFlags.Value)) &&
+    ((result.flags & (SymbolFlags.BlockScopedVariable | SymbolFlags.Class | SymbolFlags.Enum | SymbolFlags.ExportValue)) !== 0 ||
+      (result.id !== 0 && result.id <= c.maxMergedSymbolId))
+  )
+    checkResolvedBlockScopedVariable(c, result, location);
+  // A module can't reference the value of a UMD global (`export as namespace`).
+  if (
+    isInExternalModule &&
+    location !== undefined &&
+    (meaning & SymbolFlags.Value) === SymbolFlags.Value &&
+    (location.flags & NodeFlags.JSDoc) === 0
+  ) {
+    const merged = getMergedSymbol(c, result);
+    const declCount = declarationCount(merged);
+    if (declCount !== 0) {
+      let allUmd = true;
+      for (let i = 0; i < declCount; i++) {
+        const d = declarationAt(merged, i);
+        if (
+          d.kind !== SyntaxKind.NamespaceExportDeclaration &&
+          !(d.kind === SyntaxKind.SourceFile && (d as SourceFile).globalExports !== undefined)
+        ) {
+          allUmd = false;
+          break;
+        }
+      }
+      if (allUmd)
+        c.addErrorOrSuggestion(
+          c.compilerOptions.allowUmdGlobalAccess !== true,
+          createDiagnosticForNode(
+            location,
+            Diagnostics.X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead,
+            [result.name],
+          ),
         );
     }
-    if (
-      location !== undefined &&
-      (meaning & SymbolFlags.Value) !== 0 &&
-      (result.flags & SymbolFlags.Alias) !== 0 &&
-      (result.flags & SymbolFlags.Value) === 0
+  }
+  // A parameter initializer or binding name can't reference its own parameter or the ones after it.
+  const associated = associatedDeclarationForContainingInitializerOrBindingName;
+  if (
+    location !== undefined &&
+    associated !== undefined &&
+    !withinDeferredContext &&
+    (meaning & SymbolFlags.Value) === SymbolFlags.Value
+  ) {
+    const candidate = getMergedSymbol(c, getLateBoundSymbol(c, result));
+    const root = getRootDeclaration(associated);
+    const file = getSourceFileOfNode(associated);
+    if (candidate === getSymbolOfDeclaration(c, associated))
+      c.error(
+        location,
+        Diagnostics.Parameter_0_cannot_reference_itself,
+        declarationNameToString(file, getName(associated)),
+      );
+    else if (
+      candidate.valueDeclaration !== undefined &&
+      candidate.valueDeclaration.pos > associated.pos &&
+      getLocals(root.parent!) !== undefined &&
+      getSymbolOfMeaning(c, getLocals(root.parent!)!, candidate.name, meaning) === candidate
     )
-      checkTypeOnlyAliasUse(this.checker, location, result, result.name);
-    // Under isolatedModules, a value import named like a global value that the file uses must be type-only.
-    if (
-      c.compilerOptions.isolatedModules === true &&
-      isInExternalModule &&
-      (meaning & SymbolFlags.Value) === SymbolFlags.Value
-    ) {
-      const name = result.name;
-      const isGlobal = getSymbolOfMeaning(c, c.globals, name, meaning) === result;
-      const locals = isGlobal ? getLocals(lastLocation!) : undefined;
-      const nonValueSymbol = locals !== undefined ? getSymbolOfMeaning(c, locals, name, ~SymbolFlags.Value) : undefined;
-      if (nonValueSymbol !== undefined) {
-        const importDeclaration = getDeclarations(nonValueSymbol).find(
-          (d) =>
-            d.kind === SyntaxKind.ImportSpecifier ||
-            d.kind === SyntaxKind.ImportClause ||
-            d.kind === SyntaxKind.NamespaceImport ||
-            d.kind === SyntaxKind.ImportEqualsDeclaration,
+      c.error(
+        location,
+        Diagnostics.Parameter_0_cannot_reference_identifier_1_declared_after_it,
+        declarationNameToString(file, getName(associated)),
+        declarationNameToString(file, location),
+      );
+  }
+  if (
+    location !== undefined &&
+    (meaning & SymbolFlags.Value) !== 0 &&
+    (result.flags & SymbolFlags.Alias) !== 0 &&
+    (result.flags & SymbolFlags.Value) === 0
+  )
+    checkTypeOnlyAliasUse(c, location, result, result.name);
+  // Under isolatedModules, a value import named like a global value that the file uses must be type-only.
+  if (
+    c.compilerOptions.isolatedModules === true &&
+    isInExternalModule &&
+    (meaning & SymbolFlags.Value) === SymbolFlags.Value
+  ) {
+    const name = result.name;
+    const isGlobal = getSymbolOfMeaning(c, c.globals, name, meaning) === result;
+    const locals = isGlobal ? getLocals(lastLocation!) : undefined;
+    const nonValueSymbol = locals !== undefined ? getSymbolOfMeaning(c, locals, name, ~SymbolFlags.Value) : undefined;
+    if (nonValueSymbol !== undefined) {
+      const importDeclaration = getDeclarations(nonValueSymbol).find(
+        (d) =>
+          d.kind === SyntaxKind.ImportSpecifier ||
+          d.kind === SyntaxKind.ImportClause ||
+          d.kind === SyntaxKind.NamespaceImport ||
+          d.kind === SyntaxKind.ImportEqualsDeclaration,
+      );
+      if (importDeclaration !== undefined && !isTypeOnlyImportOrExportDeclaration(importDeclaration))
+        c.error(
+          importDeclaration,
+          Diagnostics.Import_0_conflicts_with_global_value_used_in_this_file_so_must_be_declared_with_a_type_only_import_when_isolatedModules_is_enabled,
+          name,
         );
-        if (importDeclaration !== undefined && !isTypeOnlyImportOrExportDeclaration(importDeclaration))
-          c.error(
-            importDeclaration,
-            Diagnostics.Import_0_conflicts_with_global_value_used_in_this_file_so_must_be_declared_with_a_type_only_import_when_isolatedModules_is_enabled,
-            name,
-          );
-      }
     }
   }
 }
@@ -344,7 +371,19 @@ export function resolveName(
   isUse: boolean,
   excludeGlobals: boolean,
 ): Symbol | undefined {
-  return c.resolver.resolve(location, name, meaning, nameNotFoundMessage, isUse, excludeGlobals);
+  const r = c.resolver;
+  const result = r.resolve(location, name, meaning, nameNotFoundMessage, isUse, excludeGlobals);
+  const pending = r.resolvedPendingFlags | 0;
+  if (pending !== 0) {
+    r.resolvedPendingFlags = 0;
+    const lastLoc = r.resolvedLastLocation;
+    const assoc = r.resolvedAssociatedDecl;
+    const withinDef = r.resolvedWithinDeferred;
+    if ((pending & 1) !== 0) checkerSymbolReferenced(c, result!, meaning);
+    if ((pending & 2) !== 0)
+      checkerOnSuccessfullyResolvedSymbol(c, location, result!, meaning, lastLoc, assoc, withinDef);
+  }
+  return result;
 }
 
 /** `symbols[name]` (merged) if it has `meaning`, directly or through an alias. */
@@ -528,6 +567,8 @@ export class SuggestionNameResolver extends CheckerNameResolver {
   constructor(checker: Checker) {
     super(checker);
     this.interceptsMisses = true;
+    this.fastUnmergedLookup = false;
+    this.deferResolvedHook = false;
   }
 
   lookup(symbols: SymbolTable, name: string, meaning: SymbolFlags): Symbol | undefined {
@@ -1086,7 +1127,10 @@ function setMergedSymbol(c: Checker, id: number, target: Symbol): void {
     }
     c.mergedSymbols.set(id, target);
   }
-  if (id > c.maxMergedSymbolId) c.maxMergedSymbolId = id;
+  if (id > c.maxMergedSymbolId) {
+    c.maxMergedSymbolId = id;
+    if (c.resolver !== undefined) c.resolver.maxMergedSymbolId = id | 0;
+  }
   // The publishing checker shares the index too, even when it borrowed
   // the map from the default libraries. Its changes still go in the log.
   if (c.mergedGlobals !== undefined && c.mergedSymbolIndex === c.mergedGlobals.symbolIndex) {

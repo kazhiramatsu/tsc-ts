@@ -321,46 +321,21 @@ export class Relation {
     const slots = this.slots;
     const mask = this.mask;
     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
-    const i = (h ^ (h >>> 15)) & mask;
-    const p0 = i << 1;
-    const sHi0 = slots[p0]! | 0;
-    if (sHi0 === 0) {
-      slots[p0] = kHi;
-      slots[p0 + 1] = kLo | r;
-      const count = (this.count + 1) | 0;
-      this.count = count;
-      if (count > this.growAt) this.grow();
-      return true;
-    }
-    if (sHi0 === kHi && ((slots[p0 + 1]! | 0) & ~63) === kLo) {
-      slots[p0 + 1] = kLo | r;
-      return false;
-    }
-    return this.setCollision(kHi, kLo, r, (i + 1) & mask);
-  }
-
-  private setCollision(kHi: number, kLo: number, r: number, i: number): boolean {
-    kHi = kHi | 0;
-    kLo = kLo | 0;
-    r = r | 0;
-    i = i | 0;
-    const slots = this.slots;
-    const mask = this.mask;
+    let i = (h ^ (h >>> 15)) & mask;
     for (;;) {
       const p = i << 1;
       const sHi = slots[p]! | 0;
-      if (sHi === kHi) {
-        if (((slots[p + 1]! | 0) & ~63) === kLo) {
-          slots[p + 1] = kLo | r;
-          return false;
-        }
-      } else if (sHi === 0) {
+      if (sHi === 0) {
         slots[p] = kHi;
         slots[p + 1] = kLo | r;
         const count = (this.count + 1) | 0;
         this.count = count;
         if (count > this.growAt) this.grow();
         return true;
+      }
+      if (sHi === kHi && ((slots[p + 1]! | 0) & ~63) === kLo) {
+        slots[p + 1] = kLo | r;
+        return false;
       }
       i = (i + 1) & mask;
     }
@@ -2203,7 +2178,31 @@ export class Relater extends TypeComparer {
       if (sHi0 === 0) {
         return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
       }
-      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i0 + 1) & mask);
+      const i1 = (i0 + 1) & mask;
+      const p1 = i1 << 1;
+      const sHi1 = slots[p1]! | 0;
+      if (sHi1 === 0) {
+        return this.recursiveTypeRelatedToMiss(source, target, basePacked, s, idLo);
+      }
+      if (sHi1 === s) {
+        const w1 = slots[p1 + 1]! | 0;
+        if ((w1 & ~63) === idLo) {
+          const entry = w1 & 63;
+          if (
+            entry !== RelationComparisonResult.None &&
+            (entry &
+              (RelationComparisonResult.ReportsUnmeasurable |
+                RelationComparisonResult.ReportsUnreliable |
+                RelationComparisonResult.Overflow)) ===
+              0 &&
+            (!reportErrors || (entry & RelationComparisonResult.Failed) === 0)
+          ) {
+            return (entry & RelationComparisonResult.Succeeded) !== 0 ? Ternary.True : Ternary.False;
+          }
+          return this.recursiveTypeRelatedToMiss(source, target, basePacked | (entry << 6), s, idLo);
+        }
+      }
+      return this.recursiveTypeRelatedToProbe(source, target, basePacked, s, idLo, (i1 + 1) & mask);
     }
     return this.recursiveTypeRelatedToSlowKey(source, target, reportErrors, intersectionState, recursionFlags);
   }

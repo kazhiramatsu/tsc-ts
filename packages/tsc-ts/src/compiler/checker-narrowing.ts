@@ -482,7 +482,8 @@ function tryApplyFlowMemoHit(c: Checker, f: FlowState, e: FlowMemoEntry, frameSt
   } else {
     c.flowTransients++;
   }
-  if (depth + e.height - 1 > f.maxDepth) f.maxDepth = depth + e.height - 1;
+  const nextMax = (depth + e.height - 1) | 0;
+  if (nextMax > f.maxDepth) f.maxDepth = nextMax;
   f.steps += e.steps - 1;
   if (flowMemoStats) {
     const s = fmStats!;
@@ -516,7 +517,7 @@ function storeFlowMemoEntry(
   e.flowContainer = f.flowContainer;
   e.type = t;
   e.gen = c.flowMemoGen;
-  e.height = height;
+  e.height = height | 0;
   e.steps = steps;
   e.frameSteps = frameSteps;
   e.flags = flags;
@@ -564,6 +565,7 @@ function storeFlowMemoEntry(
 }
 
 function takeSharedFlowHit(c: Checker, f: FlowState, index: number): void {
+  index = index | 0;
   if (index < f.minSharedHit) f.minSharedHit = index;
   if (!c.sharedFlowPure[index]! && f.memoSymbol !== undefined) c.flowTransients++;
 }
@@ -583,7 +585,7 @@ export class FlowWalk {
   constructor(start: FlowNode, type: Type, depth: number) {
     this.start = start;
     this.type = type;
-    this.depth = depth;
+    this.depth = depth | 0;
   }
 }
 
@@ -733,8 +735,8 @@ export function getFlowTypeOfReferenceAt(
     if (walk !== undefined) {
       walk.start = anchor;
       walk.type = evolvedType;
-      walk.depth = f.maxDepth;
-    } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth));
+      walk.depth = f.maxDepth | 0;
+    } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth | 0));
   }
   if (stateDepth !== 0 || !f.memoPinnedShared) c.sharedFlowCount = f.sharedFlowStart;
   c.flowStateDepth = stateDepth;
@@ -773,7 +775,7 @@ export function getTypeAtFlowNode(c: Checker, f: FlowState, start: FlowNode): Ty
     f.depth < 2000
   ) {
     f.steps++;
-    const nextDepth = f.depth + 1;
+    const nextDepth = (f.depth + 1) | 0;
     if (nextDepth > f.maxDepth) f.maxDepth = nextDepth;
     f.incomplete = false;
     return f.initialType;
@@ -927,7 +929,8 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         c.inlineLevel === 0 &&
         f.depth + walk.depth - 1 <= 2000
       ) {
-        if (f.depth + walk.depth - 1 > f.maxDepth) f.maxDepth = f.depth + walk.depth - 1;
+        const nextMax = (f.depth + walk.depth - 1) | 0;
+        if (nextMax > f.maxDepth) f.maxDepth = nextMax;
         t = complete(f, walk.type);
       } else if ((flags & FlowFlags.Assignment) !== 0) {
         const assigned = getTypeAtFlowAssignment(c, f, flow);

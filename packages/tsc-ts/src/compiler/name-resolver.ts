@@ -71,6 +71,17 @@ export class NameResolver {
   requireSymbol: Symbol | undefined;
   /** True for subclasses whose `lookup` produces fallback results (e.g. spelling suggestions) on table misses. */
   protected interceptsMisses: boolean;
+  /** True when unmerged symbols matching `meaning` can bypass virtual `lookupFound` (CheckerNameResolver). */
+  protected fastUnmergedLookup: boolean;
+  /** Upper bound of merged symbol ids; symbols with id === 0 or id > maxMergedSymbolId are unmerged. */
+  maxMergedSymbolId: number;
+  /** When true, `resolve` defers `symbolReferenced`/`onSuccessfullyResolvedSymbol` to direct calls in `resolveName`. */
+  protected deferResolvedHook: boolean;
+  /** Bit 0: `symbolReferenced` pending; Bit 1: `onSuccessfullyResolvedSymbol` pending. */
+  resolvedPendingFlags: number;
+  resolvedLastLocation: Node | undefined;
+  resolvedAssociatedDecl: Node | undefined;
+  resolvedWithinDeferred: boolean;
 
   constructor(compilerOptions: CompilerOptions) {
     this.compilerOptions = compilerOptions;
@@ -78,6 +89,13 @@ export class NameResolver {
     this.argumentsSymbol = undefined;
     this.requireSymbol = undefined;
     this.interceptsMisses = false;
+    this.fastUnmergedLookup = false;
+    this.maxMergedSymbolId = 0x7fffffff | 0;
+    this.deferResolvedHook = false;
+    this.resolvedPendingFlags = 0 | 0;
+    this.resolvedLastLocation = undefined;
+    this.resolvedAssociatedDecl = undefined;
+    this.resolvedWithinDeferred = false;
   }
 
   // Hooks
@@ -224,7 +242,21 @@ export class NameResolver {
             result = this.lookup(locals, name, meaning);
           } else if (locals.size !== 0 && meaning !== SymbolFlags.None) {
             const raw = locals.get(name);
-            result = raw !== undefined ? this.lookupFound(raw, meaning) : undefined;
+            if (raw === undefined) {
+              result = undefined;
+            } else if (this.fastUnmergedLookup && (raw.id === 0 || raw.id > this.maxMergedSymbolId)) {
+              if ((meaning & SymbolFlags.All) === 0) {
+                result = undefined;
+              } else if ((raw.flags & meaning) !== 0) {
+                result = raw;
+              } else if ((raw.flags & SymbolFlags.Alias) === 0) {
+                result = undefined;
+              } else {
+                result = this.lookupFound(raw, meaning);
+              }
+            } else {
+              result = this.lookupFound(raw, meaning);
+            }
           }
           if (result !== undefined) {
             let useResult = true;
@@ -437,19 +469,36 @@ export class NameResolver {
       current = current.parent;
     }
     // A use from inside the declaration it resolves to is a self-reference, not a use.
+    let pendingFlags = 0;
     if (
       isUse &&
       result !== undefined &&
       (lastSelfReferenceLocation === undefined || result !== symbolOfNode(lastSelfReferenceLocation))
-    )
-      this.symbolReferenced(result, meaning);
+    ) {
+      if (this.deferResolvedHook && propertyWithInvalidInitializer === undefined) pendingFlags = 1;
+      else this.symbolReferenced(result, meaning);
+    }
     if (result === undefined && !excludeGlobals) {
       const globalMeaning = meaning | SymbolFlags.GlobalLookup;
       if (interceptsMisses) {
         result = this.lookup(this.globals, name, globalMeaning);
       } else if (this.globals.size !== 0) {
         const rawGlobal = this.globals.get(name);
-        result = rawGlobal !== undefined ? this.lookupFound(rawGlobal, globalMeaning) : undefined;
+        if (rawGlobal === undefined) {
+          result = undefined;
+        } else if (this.fastUnmergedLookup && (rawGlobal.id === 0 || rawGlobal.id > this.maxMergedSymbolId)) {
+          if ((globalMeaning & SymbolFlags.All) === 0) {
+            result = undefined;
+          } else if ((rawGlobal.flags & globalMeaning) !== 0) {
+            result = rawGlobal;
+          } else if ((rawGlobal.flags & SymbolFlags.Alias) === 0) {
+            result = undefined;
+          } else {
+            result = this.lookupFound(rawGlobal, globalMeaning);
+          }
+        } else {
+          result = this.lookupFound(rawGlobal, globalMeaning);
+        }
       }
     }
     if (
@@ -467,7 +516,13 @@ export class NameResolver {
       )
         return undefined;
       if (result === undefined) this.onFailedToResolveSymbol(originalLocation, name, meaning, nameNotFoundMessage);
-      else
+      else if (this.deferResolvedHook) {
+        this.resolvedLastLocation = lastLocation;
+        this.resolvedAssociatedDecl = associatedDeclarationForContainingInitializerOrBindingName;
+        this.resolvedWithinDeferred = withinDeferredContext;
+        this.resolvedPendingFlags = (pendingFlags | 2) | 0;
+        return result;
+      } else
         this.onSuccessfullyResolvedSymbol(
           originalLocation,
           result,
@@ -477,6 +532,7 @@ export class NameResolver {
           withinDeferredContext,
         );
     }
+    if (pendingFlags !== 0) this.resolvedPendingFlags = pendingFlags | 0;
     return result;
   }
 
