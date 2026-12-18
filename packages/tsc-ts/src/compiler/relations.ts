@@ -262,7 +262,7 @@ export class Relation {
     const mask = keys.length - 1;
     for (let i = relationSlot(key) & mask; ; i = (i + 1) & mask) {
       const k = keys[i]!;
-      if (k === key) return this.results[i]!;
+      if (k === key) return this.results[i]! | 0;
       if (k === 0) return RelationComparisonResult.None;
     }
   }

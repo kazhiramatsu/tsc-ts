@@ -273,7 +273,7 @@ export class CompactIntLinkTable {
   private readonly table = new CompactLinkTable<number>();
 
   get(id: number): number {
-    return this.table.get(id) ?? 0;
+    return (this.table.get(id) ?? 0) | 0;
   }
 
   set(id: number, value: number): void {
