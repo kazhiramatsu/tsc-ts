@@ -34,6 +34,7 @@ import {
   getMappedType,
   IndexInfo,
   newTypeMapper,
+  SimpleTypeMapper,
   Signature,
   SignatureFlags,
   StructuredType,
@@ -1457,7 +1458,7 @@ function outerTypeParametersOf(c: Checker, declaration: Node, target: Type): Typ
   if (known !== undefined) return known;
   // The first instantiation records them; an identity instantiation computes them without creating a type.
   const probe = c.nodeLinks(declaration);
-  instantiateTypeWithAlias(c, target, newTypeMapper([c.anyType], [c.anyType]), undefined);
+  instantiateTypeWithAlias(c, target, new SimpleTypeMapper(c.anyType, c.anyType), undefined);
   return probe.outerTypeParameters ?? [];
 }
 

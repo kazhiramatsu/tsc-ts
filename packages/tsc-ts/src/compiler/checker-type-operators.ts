@@ -254,7 +254,7 @@ export function isGenericMappedType(c: Checker, t: Type): boolean {
     nameType !== undefined &&
     isGenericIndexType(
       c,
-      instantiateType(c, nameType, newTypeMapper([getTypeParameterFromMappedType(c, mapped)], [constraint])),
+      instantiateType(c, nameType, new SimpleTypeMapper(getTypeParameterFromMappedType(c, mapped), constraint)),
     )
   );
 }
@@ -1144,7 +1144,7 @@ export function isMappedTypeGenericIndexedAccess(c: Checker, t: Type): boolean {
 
 /** For `{ [P in K]: E }[X]`, E with P replaced by X. */
 export function substituteIndexedMappedType(c: Checker, objectType: MappedType, index: Type): Type {
-  const mapper = newTypeMapper([getTypeParameterFromMappedType(c, objectType)], [index]);
+  const mapper = new SimpleTypeMapper(getTypeParameterFromMappedType(c, objectType), index);
   const templateMapper = combineTypeMappers(c, objectType.mapper, mapper);
   const instantiatedTemplateType = instantiateType(
     c,
