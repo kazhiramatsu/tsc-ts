@@ -168,6 +168,8 @@ export const enum ObjectFlags {
   IdenticalBaseTypeCalculated = 1 << 27,
   IdenticalBaseTypeExists = 1 << 28,
   FromTypeNode = 1 << 29,
+  /** Non-deferred type reference known not to have generic type arguments (`isTypeReferenceWithGenericArguments`). */
+  NoGenericArguments = 1 << 30,
   /** Non-reference object type known to have zero outer type parameters (`getObjectTypeInstantiation`). */
   WithoutOuterTypeParameters = 1 << 30,
   /**
@@ -451,10 +453,13 @@ export class TypeListCache<V> {
   private secondOneArg: Type | undefined;
   private secondOneVal: V | undefined;
   private oneArg: Map<Type, V> | undefined;
-  // Fast inline slot for the first 2-type-argument entry with no alias or tag.
+  // Fast inline slot + direct (a.id, b.id) open-addressed table for 2-type-argument entries with no alias or tag.
   private firstTwoA: Type | undefined;
   private firstTwoB: Type | undefined;
   private firstTwoVal: V | undefined;
+  private twoKeys: Int32Array | undefined;
+  private twoVals: (V | undefined)[] | undefined;
+  private twoCount: number;
   // Open-addressed Int32Array hash table: pairs of (hash, entry + 1) per slot (0 = empty).
   // Single-entry caches keep the hash inline without allocating a slot table.
   private slots: Int32Array | undefined;
@@ -475,6 +480,9 @@ export class TypeListCache<V> {
     this.firstTwoA = undefined;
     this.firstTwoB = undefined;
     this.firstTwoVal = undefined;
+    this.twoKeys = undefined;
+    this.twoVals = undefined;
+    this.twoCount = 0;
     this.slots = undefined;
     this.mask = 0;
     this.growAt = 0;
@@ -513,61 +521,86 @@ export class TypeListCache<V> {
   /** Fast lookup for a 2-type-argument entry with no alias and tag 0 (no array allocation). */
   get2(a: Type, b: Type): V | undefined {
     if (this.firstTwoA === a && this.firstTwoB === b) return this.firstTwoVal;
-    const lists = this.lists;
-    if (lists === undefined) return undefined;
-    return this.get2Hashed(typeListHash2(a.id | 0, b.id | 0), a, b, lists);
+    const keys = this.twoKeys;
+    if (keys === undefined) return undefined;
+    return this.get2Table(a.id | 0, b.id | 0, keys);
   }
 
-  private get2Hashed(h: number, a: Type, b: Type, lists: (readonly Type[])[]): V | undefined {
-    const slots = this.slots;
-    if (slots === undefined) {
-      if (lists.length === 0 || this.firstHash !== h) return undefined;
-      const tags = this.tags;
-      const aliases = this.aliases;
-      const existing = lists[0]!;
-      if (
-        (tags === undefined || (tags[0]! | 0) === 0) &&
-        existing.length === 2 &&
-        existing[0] === a &&
-        existing[1] === b &&
-        (aliases === undefined || aliases[0] === undefined)
-      )
-        return this.values![0];
-      return undefined;
-    }
-    const mask = this.mask;
-    const tags = this.tags;
-    const aliases = this.aliases;
-    let i = (h ^ (h >>> 15)) & mask;
+  private get2Table(aId: number, bId: number, keys: Int32Array): V | undefined {
+    const vals = this.twoVals!;
+    const mask = (vals.length - 1) | 0;
+    let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
+    i = (i ^ (i >>> 15)) & mask;
     for (;;) {
       const p = i << 1;
-      const e1 = slots[p + 1]! | 0;
-      if (e1 === 0) return undefined;
-      if ((slots[p]! | 0) === h) {
-        const entry = (e1 - 1) | 0;
-        const existing = lists[entry]!;
-        if (
-          (tags === undefined || (tags[entry]! | 0) === 0) &&
-          existing.length === 2 &&
-          existing[0] === a &&
-          existing[1] === b &&
-          (aliases === undefined || aliases[entry] === undefined)
-        )
-          return this.values![entry];
-      }
+      const k0 = keys[p]! | 0;
+      if (k0 === aId && (keys[p + 1]! | 0) === bId) return vals[i];
+      if (k0 === 0) return undefined;
       i = (i + 1) & mask;
     }
   }
 
   /** Fast insert for a 2-type-argument entry with no alias and tag 0. */
-  set2(a: Type, b: Type, hash: number, types: readonly Type[], value: V): void {
+  set2(a: Type, b: Type, _hash: number, _types: readonly Type[], value: V): void {
     if (this.firstTwoA === undefined || (this.firstTwoA === a && this.firstTwoB === b)) {
       this.firstTwoA = a;
       this.firstTwoB = b;
       this.firstTwoVal = value;
       return;
     }
-    this.setTable(hash | 0, types, undefined, 0, value);
+    this.set2Table(a.id | 0, b.id | 0, value);
+  }
+
+  private set2Table(aId: number, bId: number, value: V): void {
+    let keys = this.twoKeys;
+    let vals = this.twoVals;
+    if (keys === undefined) {
+      keys = new Int32Array(16);
+      vals = new Array<V | undefined>(8).fill(undefined);
+      this.twoKeys = keys;
+      this.twoVals = vals;
+      this.twoCount = 0;
+    } else if (this.twoCount >= (vals!.length >> 1)) {
+      const oldCap = vals!.length;
+      const newCap = oldCap << 1;
+      const nKeys = new Int32Array(newCap << 1);
+      const nVals = new Array<V | undefined>(newCap).fill(undefined);
+      const nMask = (newCap - 1) | 0;
+      for (let j = 0; j < oldCap; j = (j + 1) | 0) {
+        const jp = j << 1;
+        const oa = keys[jp]! | 0;
+        if (oa === 0) continue;
+        const ob = keys[jp + 1]! | 0;
+        let ni = (Math.imul(oa, 0x9e3779b1) ^ Math.imul(ob, 0x85ebca6b)) | 0;
+        ni = (ni ^ (ni >>> 15)) & nMask;
+        while ((nKeys[ni << 1]! | 0) !== 0) ni = (ni + 1) & nMask;
+        const np = ni << 1;
+        nKeys[np] = oa;
+        nKeys[np + 1] = ob;
+        nVals[ni] = vals![j];
+      }
+      this.twoKeys = keys = nKeys;
+      this.twoVals = vals = nVals;
+    }
+    const mask = (vals!.length - 1) | 0;
+    let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
+    i = (i ^ (i >>> 15)) & mask;
+    for (;;) {
+      const p = i << 1;
+      const k0 = keys[p]! | 0;
+      if (k0 === 0) {
+        keys[p] = aId;
+        keys[p + 1] = bId;
+        vals![i] = value;
+        this.twoCount = (this.twoCount + 1) | 0;
+        return;
+      }
+      if (k0 === aId && (keys[p + 1]! | 0) === bId) {
+        vals![i] = value;
+        return;
+      }
+      i = (i + 1) & mask;
+    }
   }
 
   get(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): V | undefined {
@@ -584,9 +617,8 @@ export class TypeListCache<V> {
       const a = types[0]!;
       const b = types[1]!;
       if (this.firstTwoA === a && this.firstTwoB === b) return this.firstTwoVal;
-      const lists = this.lists;
-      if (lists === undefined) return undefined;
-      return this.get2Hashed(hash | 0, a, b, lists);
+      const keys = this.twoKeys;
+      return keys !== undefined ? this.get2Table(a.id | 0, b.id | 0, keys) : undefined;
     }
     const lists = this.lists;
     if (lists === undefined) return undefined;
@@ -694,14 +726,8 @@ export class TypeListCache<V> {
       return;
     }
     if (len === 2 && alias === undefined && wantTag === 0) {
-      const a = types[0]!;
-      const b = types[1]!;
-      if (this.firstTwoA === undefined || (this.firstTwoA === a && this.firstTwoB === b)) {
-        this.firstTwoA = a;
-        this.firstTwoB = b;
-        this.firstTwoVal = value;
-        return;
-      }
+      this.set2(types[0]!, types[1]!, hash, types, value);
+      return;
     }
     this.setTable(hash | 0, types, alias, wantTag, value);
   }
@@ -822,6 +848,9 @@ export class TypeListCache<V> {
     this.firstTwoA = undefined;
     this.firstTwoB = undefined;
     this.firstTwoVal = undefined;
+    this.twoKeys = undefined;
+    this.twoVals = undefined;
+    this.twoCount = 0;
     this.slots = undefined;
     this.mask = 0;
     this.growAt = 0;
@@ -839,21 +868,21 @@ export class TypeListCache<V> {
  * and share one list for them. A list must not change once it is in the table.
  */
 export class TypeListTable {
-  // Fast O(1) 2-level dense paged table indexed by Type.id (2048 entries/page) for single-type lists.
+  // Fast O(1) 2-level dense paged table indexed by Type.id (512 entries/page = 4KiB) for single-type lists.
   private readonly oneArgPages: ((Type[] | undefined)[] | undefined)[] = [];
   private oneArgOverflow: Map<Type, Type[]> | undefined = undefined;
   // Open-addressed Int32Array hash table: pairs of (hash, index + 1) per slot (0 = empty).
-  private slots = new Int32Array(2048);
-  private mask = 1023;
-  private growAt = 512;
+  private slots = new Int32Array(256);
+  private mask = 127;
+  private growAt = 64;
   private readonly lists: Type[][] = [];
 
   /** Fast intern for a 1-element list without computing a hash. */
   intern1(arg: Type, types: Type[], borrowed = false): Type[] {
     const id = arg.id | 0;
     if ((id >>> 0) < 1048576) {
-      const pageIdx = id >>> 11;
-      const slot = id & 2047;
+      const pageIdx = id >>> 9;
+      const slot = id & 511;
       const pages = this.oneArgPages;
       let page = pages[pageIdx];
       if (page !== undefined) {
@@ -861,7 +890,7 @@ export class TypeListTable {
         if (existing !== undefined) return existing;
       } else {
         while (pages.length <= pageIdx) pages.push(undefined);
-        page = new Array<Type[] | undefined>(2048);
+        page = new Array<Type[] | undefined>(512);
         pages[pageIdx] = page;
       }
       const owned = borrowed ? [arg] : types;
@@ -1019,10 +1048,13 @@ export class ReferenceCache {
   private secondOneArg: Type | undefined = undefined;
   private secondOneRef: TypeReference | undefined = undefined;
   private oneArg: Map<Type, TypeReference> | undefined = undefined;
-  // Fast inline slot for the first 2-argument generic reference (ZodType<Out, In>, Record<K, V>, ...).
+  // Fast inline slot + direct (a.id, b.id) open-addressed table for 2-argument generic references.
   private firstTwoA: Type | undefined = undefined;
   private firstTwoB: Type | undefined = undefined;
   private firstTwoRef: TypeReference | undefined = undefined;
+  private twoKeys: Int32Array | undefined = undefined;
+  private twoVals: (TypeReference | undefined)[] | undefined = undefined;
+  private twoCount = 0;
   private firstHash = 0;
   private first: TypeReference | undefined = undefined;
   private slots: Int32Array | undefined = undefined;
@@ -1055,43 +1087,74 @@ export class ReferenceCache {
 
   get2(a: Type, b: Type): TypeReference | undefined {
     if (this.firstTwoA === a && this.firstTwoB === b) return this.firstTwoRef;
-    const slots = this.slots;
-    if (slots === undefined) {
-      const first = this.first;
-      if (first === undefined) return undefined;
-      const h = typeListHash2(a.id | 0, b.id | 0);
-      if (this.firstHash !== h) return undefined;
-      const args = first.resolvedTypeArguments!;
-      return args.length === 2 && args[0] === a && args[1] === b ? first : undefined;
-    }
-    return this.get2Table(typeListHash2(a.id | 0, b.id | 0), a, b, slots);
+    const keys = this.twoKeys;
+    return keys !== undefined ? this.get2Table(a.id | 0, b.id | 0, keys) : undefined;
   }
 
-  private get2Table(h: number, a: Type, b: Type, slots: Int32Array): TypeReference | undefined {
-    const refs = this.refs!;
-    const mask = this.mask;
-    let i = (h ^ (h >>> 15)) & mask;
+  private get2Table(aId: number, bId: number, keys: Int32Array): TypeReference | undefined {
+    const vals = this.twoVals!;
+    const mask = (vals.length - 1) | 0;
+    let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
+    i = (i ^ (i >>> 15)) & mask;
     for (;;) {
       const p = i << 1;
-      const e1 = slots[p + 1]! | 0;
-      if (e1 === 0) return undefined;
-      if ((slots[p]! | 0) === h) {
-        const ref = refs[(e1 - 1) | 0]!;
-        const args = ref.resolvedTypeArguments!;
-        if (args.length === 2 && args[0] === a && args[1] === b) return ref;
-      }
+      const k0 = keys[p]! | 0;
+      if (k0 === aId && (keys[p + 1]! | 0) === bId) return vals[i];
+      if (k0 === 0) return undefined;
       i = (i + 1) & mask;
     }
   }
 
-  add2(hash: number, a: Type, b: Type, reference: TypeReference): void {
+  add2(_hash: number, a: Type, b: Type, reference: TypeReference): void {
     if (this.firstTwoA === undefined) {
       this.firstTwoA = a;
       this.firstTwoB = b;
       this.firstTwoRef = reference;
       return;
     }
-    this.addTable(hash | 0, reference);
+    this.add2Table(a.id | 0, b.id | 0, reference);
+  }
+
+  private add2Table(aId: number, bId: number, reference: TypeReference): void {
+    let keys = this.twoKeys;
+    let vals = this.twoVals;
+    if (keys === undefined) {
+      keys = new Int32Array(16);
+      vals = new Array<TypeReference | undefined>(8).fill(undefined);
+      this.twoKeys = keys;
+      this.twoVals = vals;
+      this.twoCount = 0;
+    } else if (this.twoCount >= (vals!.length >> 1)) {
+      const oldCap = vals!.length;
+      const newCap = oldCap << 1;
+      const nKeys = new Int32Array(newCap << 1);
+      const nVals = new Array<TypeReference | undefined>(newCap).fill(undefined);
+      const nMask = (newCap - 1) | 0;
+      for (let j = 0; j < oldCap; j = (j + 1) | 0) {
+        const jp = j << 1;
+        const oa = keys[jp]! | 0;
+        if (oa === 0) continue;
+        const ob = keys[jp + 1]! | 0;
+        let ni = (Math.imul(oa, 0x9e3779b1) ^ Math.imul(ob, 0x85ebca6b)) | 0;
+        ni = (ni ^ (ni >>> 15)) & nMask;
+        while ((nKeys[ni << 1]! | 0) !== 0) ni = (ni + 1) & nMask;
+        const np = ni << 1;
+        nKeys[np] = oa;
+        nKeys[np + 1] = ob;
+        nVals[ni] = vals![j];
+      }
+      this.twoKeys = keys = nKeys;
+      this.twoVals = vals = nVals;
+    }
+    const mask = (vals!.length - 1) | 0;
+    let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
+    i = (i ^ (i >>> 15)) & mask;
+    while ((keys[i << 1]! | 0) !== 0) i = (i + 1) & mask;
+    const p = i << 1;
+    keys[p] = aId;
+    keys[p + 1] = bId;
+    vals![i] = reference;
+    this.twoCount = (this.twoCount + 1) | 0;
   }
 
   get(hash: number, typeArguments: readonly Type[]): TypeReference | undefined {
@@ -1107,8 +1170,8 @@ export class ReferenceCache {
       const a = typeArguments[0]!;
       const b = typeArguments[1]!;
       if (this.firstTwoA === a && this.firstTwoB === b) return this.firstTwoRef;
-      const slots = this.slots;
-      if (slots !== undefined) return this.get2Table(hash | 0, a, b, slots);
+      const keys = this.twoKeys;
+      return keys !== undefined ? this.get2Table(a.id | 0, b.id | 0, keys) : undefined;
     }
     const h = hash | 0;
     const slots = this.slots;
@@ -1117,7 +1180,6 @@ export class ReferenceCache {
       if (first === undefined || this.firstHash !== h) return undefined;
       const args = first.resolvedTypeArguments!;
       if (args === typeArguments) return first;
-      if (len === 2) return args.length === 2 && args[0] === typeArguments[0] && args[1] === typeArguments[1] ? first : undefined;
       return this.getFirstSlow(typeArguments, first);
     }
     return this.getTable(h, typeArguments, slots);
@@ -1131,9 +1193,6 @@ export class ReferenceCache {
     h = h | 0;
     const refs = this.refs!;
     const mask = this.mask;
-    const len = typeArguments.length;
-    const t0 = len === 2 ? typeArguments[0] : undefined;
-    const t1 = len === 2 ? typeArguments[1] : undefined;
     let i = (h ^ (h >>> 15)) & mask;
     for (;;) {
       const p = i << 1;
@@ -1142,11 +1201,7 @@ export class ReferenceCache {
       if ((slots[p]! | 0) === h) {
         const ref = refs[(e1 - 1) | 0]!;
         const args = ref.resolvedTypeArguments!;
-        if (
-          args === typeArguments ||
-          (len === 2 ? args.length === 2 && args[0] === t0 && args[1] === t1 : sameTypeListParts(args, typeArguments))
-        )
-          return ref;
+        if (args === typeArguments || sameTypeListParts(args, typeArguments)) return ref;
       }
       i = (i + 1) & mask;
     }
@@ -1159,10 +1214,8 @@ export class ReferenceCache {
       this.add1(args[0]!, reference);
       return;
     }
-    if (args.length === 2 && this.firstTwoA === undefined) {
-      this.firstTwoA = args[0]!;
-      this.firstTwoB = args[1]!;
-      this.firstTwoRef = reference;
+    if (args.length === 2) {
+      this.add2(hash, args[0]!, args[1]!, reference);
       return;
     }
     this.addTable(hash | 0, reference);
@@ -1336,16 +1389,6 @@ export class TypeExtra implements ProgramLifetime {
   instantiations: TypeListCache<Type> | undefined;
   // TypeReference
   node: Node | undefined;
-  // UnionType
-  resolvedReducedType: Type | undefined;
-  regularType: Type | undefined;
-  origin: Type | undefined;
-  keyPropertyName: string;
-  constituentMap: Map<Type, Type> | undefined;
-  constituentIds: Int32Array | undefined;
-  membershipTests: number;
-  // IntersectionType
-  uniqueLiteralFilledInstantiation: Type | undefined;
 
   constructor() {
     this.resolvedBaseConstraint = undefined;
@@ -1354,6 +1397,20 @@ export class TypeExtra implements ProgramLifetime {
     this.indexInfos = undefined;
     this.instantiations = undefined;
     this.node = undefined;
+  }
+}
+
+/** Rarely set fields of `UnionType`, kept separate so `TypeExtra` stays 64B (half of 128B). */
+export class UnionExtra implements ProgramLifetime {
+  resolvedReducedType: Type | undefined;
+  regularType: Type | undefined;
+  origin: Type | undefined;
+  keyPropertyName: string;
+  constituentMap: Map<Type, Type> | undefined;
+  constituentIds: Int32Array | undefined;
+  membershipTests: number;
+
+  constructor() {
     this.resolvedReducedType = undefined;
     this.regularType = undefined;
     this.origin = undefined;
@@ -1361,8 +1418,16 @@ export class TypeExtra implements ProgramLifetime {
     this.constituentMap = undefined;
     this.constituentIds = undefined;
     this.membershipTests = 0;
-    this.uniqueLiteralFilledInstantiation = undefined;
   }
+}
+
+function unionExtra(t: UnionType): UnionExtra {
+  let extra = t.unionExtra;
+  if (extra === undefined) {
+    extra = new UnionExtra();
+    t.unionExtra = extra;
+  }
+  return extra;
 }
 
 /** The extra fields of `t`, created if it has none yet. */
@@ -2114,57 +2179,60 @@ export function unionOrIntersectionMembers(t: UnionOrIntersectionType): UnionOrI
   return members;
 }
 
-/** A union; all of its own fields are rarely set and live in `extra`. */
+/** A union; all of its own fields are rarely set and live in `unionExtra`. */
 export class UnionType extends UnionOrIntersectionType {
+  unionExtra: UnionExtra | undefined;
+
   constructor(objectFlags: ObjectFlags, id: number, types: Type[]) {
     super(TypeFlags.Union, objectFlags, id, types);
+    this.unionExtra = undefined;
   }
 
   get resolvedReducedType(): Type | undefined {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.resolvedReducedType : undefined;
   }
 
   set resolvedReducedType(t: Type | undefined) {
-    if (t !== undefined || this.extra !== undefined) typeExtra(this).resolvedReducedType = t;
+    if (t !== undefined || this.unionExtra !== undefined) unionExtra(this).resolvedReducedType = t;
   }
 
   get regularType(): Type | undefined {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.regularType : undefined;
   }
 
   set regularType(t: Type | undefined) {
-    if (t !== undefined || this.extra !== undefined) typeExtra(this).regularType = t;
+    if (t !== undefined || this.unionExtra !== undefined) unionExtra(this).regularType = t;
   }
 
   /** The denormalized union, intersection or index type the union came from. */
   get origin(): Type | undefined {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.origin : undefined;
   }
 
   set origin(t: Type | undefined) {
-    if (t !== undefined || this.extra !== undefined) typeExtra(this).origin = t;
+    if (t !== undefined || this.unionExtra !== undefined) unionExtra(this).origin = t;
   }
 
   /** A property with a unique unit type in every object of the union; '' if not computed, '\0' if none. */
   get keyPropertyName(): string {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.keyPropertyName : '';
   }
 
   set keyPropertyName(name: string) {
-    if (name !== '' || this.extra !== undefined) typeExtra(this).keyPropertyName = name;
+    if (name !== '' || this.unionExtra !== undefined) unionExtra(this).keyPropertyName = name;
   }
 
   get constituentMap(): Map<Type, Type> | undefined {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.constituentMap : undefined;
   }
 
   set constituentMap(map: Map<Type, Type> | undefined) {
-    if (map !== undefined || this.extra !== undefined) typeExtra(this).constituentMap = map;
+    if (map !== undefined || this.unionExtra !== undefined) unionExtra(this).constituentMap = map;
   }
 
   /**
@@ -2173,39 +2241,32 @@ export class UnionType extends UnionOrIntersectionType {
    * about five times that.
    */
   get constituentIds(): Int32Array | undefined {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.constituentIds : undefined;
   }
 
   set constituentIds(ids: Int32Array | undefined) {
-    if (ids !== undefined || this.extra !== undefined) typeExtra(this).constituentIds = ids;
+    if (ids !== undefined || this.unionExtra !== undefined) unionExtra(this).constituentIds = ids;
   }
 
   get membershipTests(): number {
-    const extra = this.extra;
+    const extra = this.unionExtra;
     return extra !== undefined ? extra.membershipTests : 0;
   }
 
   set membershipTests(tests: number) {
-    if (tests !== 0 || this.extra !== undefined) typeExtra(this).membershipTests = tests;
+    if (tests !== 0 || this.unionExtra !== undefined) unionExtra(this).membershipTests = tests;
   }
 }
 
 export class IntersectionType extends UnionOrIntersectionType {
   resolvedApparentType: Type | undefined;
+  uniqueLiteralFilledInstantiation: Type | undefined;
 
   constructor(objectFlags: ObjectFlags, id: number, types: Type[]) {
     super(TypeFlags.Intersection, objectFlags, id, types);
     this.resolvedApparentType = undefined;
-  }
-
-  get uniqueLiteralFilledInstantiation(): Type | undefined {
-    const extra = this.extra;
-    return extra !== undefined ? extra.uniqueLiteralFilledInstantiation : undefined;
-  }
-
-  set uniqueLiteralFilledInstantiation(t: Type | undefined) {
-    if (t !== undefined || this.extra !== undefined) typeExtra(this).uniqueLiteralFilledInstantiation = t;
+    this.uniqueLiteralFilledInstantiation = undefined;
   }
 }
 

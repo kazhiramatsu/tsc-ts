@@ -288,6 +288,8 @@ function resolveObjectTypeMembers(
           ? c.getSimpleTypeMapper(typeParameters[0]!, typeArguments[0]!)
           : newTypeMapper(typeParameters, typeArguments);
     pending = pendingInstantiatedTable(c, source, mapper);
+    if (pending !== undefined && ((t.objectFlags & ObjectFlags.Reference) === 0 || (t as TypeReference).target !== source))
+      pending.setSideOwner(declared);
     members = pending === undefined ? instantiateSymbolTable(c, declared.declaredMembers, mapper) : undefined;
     callSignatures = instantiateSignatures(c, declared.declaredCallSignatures, mapper);
     constructSignatures = instantiateSignatures(c, declared.declaredConstructSignatures, mapper);
@@ -307,7 +309,9 @@ function resolveObjectTypeMembers(
       false,
       false,
     );
-    pending.owner = declared;
+    pending.baseAndFlags |= PendingFlags.HasOwner;
+    if ((t.objectFlags & ObjectFlags.Reference) === 0 || (t as TypeReference).target !== source)
+      pending.setSideOwner(declared);
   }
   // The last type argument, the `this` type argument where the reference has one.
   const lastArgument =
@@ -382,6 +386,7 @@ const enum PendingFlags {
   HasOwnMembers = 1 << 2,
   HasRequiredOwnMembers = 1 << 3,
   FirstBaseIsType = 1 << 4,
+  HasOwner = 1 << 5,
 }
 
 const noBaseTypes: (Type | undefined)[] = [];
@@ -396,6 +401,8 @@ class PendingExtraBases {
   otherBaseProperties: (Symbol[] | undefined)[] = noBaseProperties;
   /** `--fast` L10: cached `getPropertiesOfType` order with declared members standing in (when `hasBases`). */
   orderedProperties: Symbol[] | undefined = undefined;
+  /** Non-reference / side-state owner fallback (unset in normal `TypeReference` runs). */
+  sideOwner: InterfaceType | undefined = undefined;
 }
 
 export class PendingInstantiatedMembers extends PendingMembers {
@@ -411,7 +418,6 @@ export class PendingInstantiatedMembers extends PendingMembers {
   readonly positions: Map<string, number>;
   /**
    * Low 8 bits: `PendingFlags`; upper 24 bits: `baseCount` (number of inherited bases recorded).
-   * Packing both into one int32 shrinks `PendingInstantiatedMembers` from 144B to 128B.
    */
   baseAndFlags: number;
   /** Base 0: `Type` when `PendingFlags.FirstBaseIsType` is set, else `Symbol[]` properties. */
@@ -421,11 +427,9 @@ export class PendingInstantiatedMembers extends PendingMembers {
   /** Lookups of one or two members need not create a table. Symbol names are immutable. */
   firstInstantiated: Symbol | undefined = undefined;
   secondInstantiated: Symbol | undefined = undefined;
-  firstPos: number;
-  secondPos: number;
+  /** Packed `(firstPos + 1) | ((secondPos + 1) << 16)` (0 = unset); shrinks class 128B -> 120B. */
+  posPair: number;
   instantiatedByPos: (Symbol | undefined)[] | undefined;
-  /** References: the holder of the declared members of the class or interface. */
-  owner: InterfaceType | undefined;
 
   constructor(
     c: Checker,
@@ -450,10 +454,21 @@ export class PendingInstantiatedMembers extends PendingMembers {
     this.positions = positions;
     this.firstBase = undefined;
     this.extraBases = undefined;
-    this.firstPos = -1;
-    this.secondPos = -1;
+    this.posPair = 0;
     this.instantiatedByPos = undefined;
-    this.owner = undefined;
+  }
+
+  setSideOwner(declared: InterfaceType): void {
+    this.ensureExtra().sideOwner = declared;
+  }
+
+  private ownerOf(t: StructuredType): InterfaceType | undefined {
+    if ((this.baseAndFlags & PendingFlags.HasOwner) === 0) return undefined;
+    if ((t.objectFlags & ObjectFlags.Reference) !== 0) {
+      return sideOf(this.c, (t as TypeReference).target as InterfaceType);
+    }
+    const ex = this.extraBases;
+    return ex !== undefined ? ex.sideOwner : undefined;
   }
 
   private ensureExtra(): PendingExtraBases {
@@ -521,8 +536,9 @@ export class PendingInstantiatedMembers extends PendingMembers {
   memberAt(position: number, source: Symbol): Symbol {
     const pos = position | 0;
     if (this.state(pos) === MemberState.Kept) return source;
-    if (pos === this.firstPos) return this.firstInstantiated!;
-    if (pos === this.secondPos) return this.secondInstantiated!;
+    const pp = this.posPair | 0;
+    if (pos === ((pp & 0xffff) - 1)) return this.firstInstantiated!;
+    if (pos === ((pp >>> 16) - 1)) return this.secondInstantiated!;
     const byPos = this.instantiatedByPos;
     if (byPos !== undefined) {
       const known = byPos[pos];
@@ -583,12 +599,14 @@ export class PendingInstantiatedMembers extends PendingMembers {
 
   private ownMemberCacheKept(pos: number, source: Symbol, toFirst: boolean): Symbol {
     pos = pos | 0;
-    if (toFirst) {
-      this.firstInstantiated = source;
-      this.firstPos = pos;
-    } else {
-      this.secondInstantiated = source;
-      this.secondPos = pos;
+    if ((pos >>> 0) < 65535) {
+      if (toFirst) {
+        this.firstInstantiated = source;
+        this.posPair = (this.posPair & ~0xffff) | ((pos + 1) & 0xffff);
+      } else {
+        this.secondInstantiated = source;
+        this.posPair = (this.posPair & 0xffff) | (((pos + 1) & 0xffff) << 16);
+      }
     }
     return source;
   }
@@ -596,15 +614,17 @@ export class PendingInstantiatedMembers extends PendingMembers {
   ownMemberInstantiate(pos: number, source: Symbol): Symbol {
     pos = pos | 0;
     const symbol = newInstantiatedSymbol(this.c, source, this.mapper);
-    if (this.firstInstantiated === undefined) {
-      this.firstInstantiated = symbol;
-      this.firstPos = pos;
-      return symbol;
-    }
-    if (this.secondInstantiated === undefined) {
-      this.secondInstantiated = symbol;
-      this.secondPos = pos;
-      return symbol;
+    if ((pos >>> 0) < 65535) {
+      if (this.firstInstantiated === undefined) {
+        this.firstInstantiated = symbol;
+        this.posPair = (this.posPair & ~0xffff) | ((pos + 1) & 0xffff);
+        return symbol;
+      }
+      if (this.secondInstantiated === undefined) {
+        this.secondInstantiated = symbol;
+        this.posPair = (this.posPair & 0xffff) | (((pos + 1) & 0xffff) << 16);
+        return symbol;
+      }
     }
     let byPos = this.instantiatedByPos;
     if (byPos === undefined) {
@@ -731,7 +751,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
   lazyPropertiesInOrder(t: StructuredType): Symbol[] | undefined {
     if ((this.baseAndFlags & PendingFlags.Resolving) !== 0) return undefined;
     if ((this.baseAndFlags & PendingFlags.HasBases) === 0) {
-      const order = this.namedMemberOrder(t.symbol);
+      const order = this.namedMemberOrder(t, t.symbol);
       return order !== undefined ? order.declaredProperties : undefined;
     }
     const ex = this.extraBases;
@@ -741,7 +761,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
     // Fast single-base reuse across instantiations of the same generic class/interface:
     // when the base returns the same cached property array reference, the sorted order is identical.
     let singleBaseProps: Symbol[] | undefined;
-    const owner = this.owner;
+    const owner = this.ownerOf(t);
     if (count === 1) {
       const base = this.baseAt(0);
       if (base !== undefined) {
@@ -822,10 +842,10 @@ export class PendingInstantiatedMembers extends PendingMembers {
   }
 
   /** The table of own members, as instantiateSymbolTable or createInstantiatedSymbolTable builds it. */
-  ownTable(): SymbolTable {
+  ownTable(owner: InterfaceType | undefined): SymbolTable {
     const table = new Map<string, Symbol>();
     if (this.sourceMembers.length === 0) return table;
-    const sourceTable = this.owner !== undefined ? this.owner.declaredMembers : undefined;
+    const sourceTable = owner !== undefined ? owner.declaredMembers : undefined;
     if (sourceTable === undefined) {
       const list = this.sourceMembers;
       for (let i = 0; i < list.length; i++) {
@@ -857,7 +877,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
     if (!hasBases) {
       // The properties are the source's named members, in the order cached for the source
       // (`NamedMemberOrder`), and they are all of the table, which is built only when asked for.
-      const order = this.namedMemberOrder(t.symbol);
+      const order = this.namedMemberOrder(t, t.symbol);
       if (order !== undefined) {
         const sourceMembers = this.sourceMembers;
         const positions = order.positions;
@@ -868,8 +888,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
         }
         this.firstInstantiated = undefined;
         this.secondInstantiated = undefined;
-        this.firstPos = -1;
-        this.secondPos = -1;
+        this.posPair = 0;
         this.instantiatedByPos = undefined;
         t.membersValue = undefined;
         t.propertiesValue = properties;
@@ -877,11 +896,10 @@ export class PendingInstantiatedMembers extends PendingMembers {
         return;
       }
     }
-    const members = this.ownTable();
+    const members = this.ownTable(this.ownerOf(t));
     this.firstInstantiated = undefined;
     this.secondInstantiated = undefined;
-    this.firstPos = -1;
-    this.secondPos = -1;
+    this.posPair = 0;
     this.instantiatedByPos = undefined;
     if (!hasBases) {
       t.membersValue = members;
@@ -907,7 +925,7 @@ export class PendingInstantiatedMembers extends PendingMembers {
   private keepTableOnDemand(t: StructuredType, members: SymbolTable): void {
     const properties = t.propertiesValue;
     if (properties.length !== members.size) return;
-    const owner = this.owner;
+    const owner = this.ownerOf(t);
     const last = owner !== undefined ? owner.lastMemberNames : this.c.memberNamesOfLists.get(this.sourceMembers);
     let names = last !== undefined && hasMemberNames(last, properties, members) ? last : undefined;
     if (names === undefined) {
@@ -929,9 +947,9 @@ export class PendingInstantiatedMembers extends PendingMembers {
    * The property order of the source's instantiations for `container` (computed for the first container
    * asked for), or undefined.
    */
-  private namedMemberOrder(container: Symbol | undefined): NamedMemberOrder | undefined {
+  private namedMemberOrder(t: StructuredType, container: Symbol | undefined): NamedMemberOrder | undefined {
     const c = this.c;
-    const owner = this.owner;
+    const owner = this.ownerOf(t);
     let order = owner !== undefined ? owner.namedMemberOrder : c.namedMemberOrdersOfLists.get(this.sourceMembers);
     if (order === undefined) {
       order = namedMemberOrderOf(c, this.sourceMembers, container, owner !== undefined);
@@ -1192,7 +1210,7 @@ function pendingInstantiatedTable(
     plan.hasOwnMembers,
     plan.hasRequiredOwnMembers,
   );
-  pending.owner = declared;
+  pending.baseAndFlags |= PendingFlags.HasOwner;
   return pending;
 }
 
@@ -2573,12 +2591,15 @@ export function getPropertyOfTypeEx(
 }
 
 function rememberPendingHit(pending: PendingInstantiatedMembers, hit: Symbol, pos: number): Symbol {
-  if (pending.firstInstantiated === undefined) {
-    pending.firstInstantiated = hit;
-    pending.firstPos = pos | 0;
-  } else if (pending.secondInstantiated === undefined) {
-    pending.secondInstantiated = hit;
-    pending.secondPos = pos | 0;
+  pos = pos | 0;
+  if ((pos >>> 0) < 65535) {
+    if (pending.firstInstantiated === undefined) {
+      pending.firstInstantiated = hit;
+      pending.posPair = (pending.posPair & ~0xffff) | ((pos + 1) & 0xffff);
+    } else if (pending.secondInstantiated === undefined) {
+      pending.secondInstantiated = hit;
+      pending.posPair = (pending.posPair & 0xffff) | (((pos + 1) & 0xffff) << 16);
+    }
   }
   return hit;
 }

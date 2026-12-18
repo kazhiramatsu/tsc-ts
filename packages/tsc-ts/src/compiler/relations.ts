@@ -144,6 +144,7 @@ import {
   resolvedPropertiesAreOptional,
   positionsOfNamesFoundInSource,
   firstUnmatchedProperty,
+  PendingInstantiatedMembers,
 } from './checker-members.js';
 import {
   getParentOfSymbol,
@@ -1242,6 +1243,7 @@ function isTypeReferenceWithGenericArguments(c: Checker, t: Type): boolean {
   if (
     (objectFlags & ObjectFlags.Reference) === 0 ||
     (t.flags & TypeFlags.Object) === 0 ||
+    (objectFlags & ObjectFlags.NoGenericArguments) !== 0 ||
     (objectFlags & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
       ObjectFlags.CouldContainTypeVariablesComputed ||
     (t as TypeReference).node !== undefined
@@ -1249,6 +1251,7 @@ function isTypeReferenceWithGenericArguments(c: Checker, t: Type): boolean {
     return false;
   for (const a of getTypeArguments(c, t))
     if ((a.flags & TypeFlags.TypeParameter) !== 0 || isTypeReferenceWithGenericArguments(c, a)) return true;
+  if ((objectFlags & ObjectFlags.SideState) === 0) t.objectFlags = objectFlags | ObjectFlags.NoGenericArguments;
   return false;
 }
 
@@ -2165,6 +2168,8 @@ export class Relater extends TypeComparer {
       ((t - 1) >>> 0) < RelationKeyIdLimit - 1 &&
       ((sObjFlags & ObjectFlags.Reference) === 0 ||
         (tObjFlags & ObjectFlags.Reference) === 0 ||
+        (sObjFlags & ObjectFlags.NoGenericArguments) !== 0 ||
+        (tObjFlags & ObjectFlags.NoGenericArguments) !== 0 ||
         (sObjFlags & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
           ObjectFlags.CouldContainTypeVariablesComputed ||
         (tObjFlags & (ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables)) ===
@@ -5177,8 +5182,21 @@ function getUnmatchedPropertyRecording(
   requireOptionalProperties: boolean,
   recorded: (Symbol | undefined)[],
 ): Symbol | undefined {
-  const plainMembers = getPlainResolvedMembers(source);
-  const allAug = plainMembers !== undefined ? c.augmentMemberNames : undefined;
+  let plainMembers: SymbolTable | undefined;
+  let plainPending: PendingInstantiatedMembers | undefined;
+  if (
+    source.flags === TypeFlags.Object &&
+    (source.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved
+  ) {
+    const st = source as StructuredType;
+    const sym = source.symbol;
+    if (sym === undefined || (sym.flags & SymbolFlags.ValueModule) === 0) {
+      const pm = st.pendingMembers;
+      if (pm === undefined) plainMembers = st.membersValue;
+      else if (pm instanceof PendingInstantiatedMembers) plainPending = pm;
+    }
+  }
+  const allAug = plainMembers !== undefined || plainPending !== undefined ? c.augmentMemberNames : undefined;
   const augFirst = c.augmentFirstMask | 0;
   const augLast = c.augmentLastMask | 0;
   for (let i = 0; i < targetProperties.length; i++) {
@@ -5196,8 +5214,8 @@ function getUnmatchedPropertyRecording(
     }
     const name = targetProp.name;
     let sourceProp: Symbol | undefined;
-    if (plainMembers !== undefined) {
-      const s = plainMembers.get(name);
+    if (plainMembers !== undefined || plainPending !== undefined) {
+      const s = plainMembers !== undefined ? plainMembers.get(name) : plainPending!.get(name);
       if (s !== undefined) {
         sourceProp = (s.flags & SymbolFlags.Value) !== 0 ? s : getPropertyOfType(c, source, name);
       } else if (allAug !== undefined) {

@@ -724,27 +724,34 @@ export function getFlowTypeOfReferenceAt(
   }
   f.sharedFlowStart = c.sharedFlowCount;
   c.flowInvocationCount++;
-  f.keepsWalk =
+  const canWalk =
     c.flowLoopStack.length === 0 &&
     c.flowReduceLabels.length === 0 &&
-    c.inlineLevel === 0 &&
-    isDottedReference(reference);
-  if (flowMemoOn) {
-    const rk = reference.kind;
-    if (rk === SyntaxKind.Identifier) {
+    c.inlineLevel === 0;
+  const rk = reference.kind;
+  if (rk === SyntaxKind.Identifier) {
+    const notThisQuery = !isThisInTypeQuery(reference);
+    f.keepsWalk = canWalk && notThisQuery;
+    if (flowMemoOn && notThisQuery) {
       const symbol = c.resolvedSymbols.get(reference.id);
-      if (symbol !== undefined && symbol !== c.unknownSymbol && !isThisInTypeQuery(reference)) {
+      if (symbol !== undefined && symbol !== c.unknownSymbol) {
         const memo = c.flowMemo;
         if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
         f.memoSymbol = symbol;
         f.memoHash = (Math.imul(symbol.id, 0x85ebca6b) + declaredType.id) | 0;
       }
-    } else if (rk === SyntaxKind.ThisKeyword) {
+    }
+  } else if (rk === SyntaxKind.ThisKeyword) {
+    f.keepsWalk = canWalk;
+    if (flowMemoOn) {
       const memo = c.flowMemo;
       if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
       f.memoSymbol = thisMemoSymbol;
       f.memoHash = (0x517cc1b7 + declaredType.id) | 0;
-    } else if (rk === SyntaxKind.PropertyAccessExpression && (reference.flags & NodeFlags.OptionalChain) === 0) {
+    }
+  } else {
+    f.keepsWalk = canWalk && isDottedReference(reference);
+    if (flowMemoOn && rk === SyntaxKind.PropertyAccessExpression && (reference.flags & NodeFlags.OptionalChain) === 0) {
       const pa = reference as PropertyAccessExpression;
       const pname = pa.name;
       if (pname.kind === SyntaxKind.Identifier) {
@@ -1067,6 +1074,13 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         }
         t = assigned;
       } else if ((flags & FlowFlags.Call) !== 0) {
+        const call = flow.node!;
+        const cid = call.id | 0;
+        const cslot = cid & 255;
+        if ((c.recentEffectIds[cslot]! | 0) === cid && c.recentEffectSigs[cslot] === undefined) {
+          flow = flow.antecedent!;
+          continue;
+        }
         const narrowed = getTypeAtFlowCall(c, f, flow);
         if (narrowed === undefined) {
           flow = flow.antecedent!;
@@ -1076,12 +1090,28 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
       } else if ((flags & FlowFlags.Condition) !== 0) t = getTypeAtFlowCondition(c, f, flow);
       else if ((flags & FlowFlags.SwitchClause) !== 0) t = getTypeAtSwitchClause(c, f, flow as FlowSwitchClause);
       else if ((flags & FlowFlags.BranchLabel) !== 0) {
-        const antecedents = getBranchLabelAntecedents(c, flow);
-        if (antecedents.length === 1) {
-          flow = antecedents[0]!;
-          continue;
+        if (c.flowReduceLabels.length === 0) {
+          const antecedents = flow.antecedents;
+          if (antecedents === undefined) {
+            if (flow.antecedent !== undefined) {
+              flow = flow.antecedent;
+              continue;
+            }
+            t = getTypeAtFlowBranchLabel(c, f, emptyFlowNodes);
+          } else if (antecedents.length === 1) {
+            flow = antecedents[0]!;
+            continue;
+          } else {
+            t = getTypeAtFlowBranchLabel(c, f, antecedents);
+          }
+        } else {
+          const antecedents = getBranchLabelAntecedents(c, flow);
+          if (antecedents.length === 1) {
+            flow = antecedents[0]!;
+            continue;
+          }
+          t = getTypeAtFlowBranchLabel(c, f, antecedents);
         }
-        t = getTypeAtFlowBranchLabel(c, f, antecedents);
       } else if ((flags & FlowFlags.LoopLabel) !== 0) {
         const antecedents = flow.antecedents;
         if (antecedents === undefined) {
@@ -1193,12 +1223,14 @@ export function convertAutoToAny(c: Checker, t: Type): Type {
   return t;
 }
 
+const emptyFlowNodes: FlowNode[] = [];
+
 /** A branch label's antecedents, as limited by the innermost reduce label being passed that targets it. */
 export function getBranchLabelAntecedents(c: Checker, flow: FlowNode): FlowNode[] {
   const reduceLabels = c.flowReduceLabels;
   for (let i = reduceLabels.length - 1; i >= 0; i--)
     if (reduceLabels[i]!.target === flow) return reduceLabels[i]!.antecedents!;
-  return flow.antecedents ?? (flow.antecedent !== undefined ? [flow.antecedent] : []);
+  return flow.antecedents ?? (flow.antecedent !== undefined ? [flow.antecedent] : emptyFlowNodes);
 }
 
 // ---- Assignments and calls
@@ -1485,12 +1517,19 @@ function narrowTypeByAssertion(c: Checker, f: FlowState, t: Type, expr: Node): T
 
 /** The signature of a call whose effects (type predicates, `never` returns) apply to control flow. */
 export function getEffectsSignature(c: Checker, node: Node): Signature | undefined {
+  const nid = node.id | 0;
+  const slot = nid & 255;
+  if ((c.recentEffectIds[slot]! | 0) === nid) return c.recentEffectSigs[slot];
   const links = c.existingNodeLinks(node);
-  if (links !== undefined) {
-    const signature = links.effectsSignature;
-    if (signature !== undefined) return signature === c.unknownSignature ? undefined : signature;
+  let res: Signature | undefined;
+  if (links !== undefined && links.effectsSignature !== undefined) {
+    res = links.effectsSignature === c.unknownSignature ? undefined : links.effectsSignature;
+  } else {
+    res = getEffectsSignatureSlow(c, node);
   }
-  return getEffectsSignatureSlow(c, node);
+  c.recentEffectIds[slot] = nid;
+  c.recentEffectSigs[slot] = res;
+  return res;
 }
 
 function getEffectsSignatureSlow(c: Checker, node: Node): Signature | undefined {

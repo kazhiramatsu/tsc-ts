@@ -8,7 +8,7 @@ import {
   type ExportAssignment,
   type Identifier,
   ModuleDeclaration,
-  type Node,
+  Node,
   NodeFlags,
   PatternAmbientModule,
   type QualifiedName,
@@ -56,9 +56,9 @@ import { type Checker, createDiagnosticForNode } from './checker.js';
 import {
   emptySymbols,
   InterfaceType,
-  type Type,
+  Type,
   TypeFlags,
-  type Signature,
+  Signature,
   TypeReference,
   UnionOrIntersectionType,
 } from './checker-types.js';
@@ -220,6 +220,17 @@ export class CheckerNameResolver extends NameResolver {
 }
 
 function checkerSymbolReferenced(c: Checker, symbol: Symbol, meaning: SymbolFlags): void {
+  const decl = symbol.declaration;
+  if (symbol.id !== 0) {
+    if (decl === undefined) {
+      if ((symbol.flags & SymbolFlags.Transient) !== 0) return;
+    } else if (symbol.declarations === undefined && (decl.flags & NodeFlags.Ambient) !== 0) {
+      return;
+    }
+    if (c.fastMode && !c.checkUnused && (decl === undefined || decl.kind !== SyntaxKind.BindingElement)) {
+      return;
+    }
+  }
   meaning = meaning | 0;
   const kinds = c.symbolReferenceKinds;
   const id = getSymbolId(symbol);
@@ -1402,56 +1413,59 @@ export function mergeSymbolTable(
 
 /** Merges `source` into `target`, cloning a non-transient target first. */
 export function mergeSymbol(c: Checker, target: Symbol, source: Symbol, unidirectional: boolean): Symbol {
+  if (target instanceof InstantiatedSymbol) return mergeSymbol(c, target.instTarget, source, unidirectional);
+  if (source instanceof InstantiatedSymbol) return mergeSymbol(c, target, source.instTarget, unidirectional);
+  let merged = target;
   if (
-    (target.flags & getExcludedSymbolFlags(source.flags)) === 0 ||
-    ((source.flags | target.flags) & SymbolFlags.Assignment) !== 0
+    (merged.flags & getExcludedSymbolFlags(source.flags)) === 0 ||
+    ((source.flags | merged.flags) & SymbolFlags.Assignment) !== 0
   ) {
-    if (source === target) return target;
-    if ((target.flags & SymbolFlags.Transient) === 0) {
-      const resolvedTarget = resolveSymbol(c, target)!;
+    if (source === merged) return merged;
+    if ((merged.flags & SymbolFlags.Transient) === 0) {
+      const resolvedTarget = resolveSymbol(c, merged)!;
       if (resolvedTarget === c.unknownSymbol) return source;
       if (
         (resolvedTarget.flags & getExcludedSymbolFlags(source.flags)) === 0 ||
         ((source.flags | resolvedTarget.flags) & SymbolFlags.Assignment) !== 0
       )
-        target = cloneSymbol(c, resolvedTarget);
+        merged = cloneSymbol(c, resolvedTarget);
       else {
-        reportMergeSymbolError(c, target, source);
+        reportMergeSymbolError(c, merged, source);
         return source;
       }
-    } else if (sharedSources(c, target) !== undefined) target = copySharedSymbol(c, target);
+    } else if (sharedSources(c, merged) !== undefined) merged = copySharedSymbol(c, merged);
     if (
       (source.flags & SymbolFlags.ValueModule) !== 0 &&
-      (target.flags & SymbolFlags.ValueModule) !== 0 &&
-      (target.flags & SymbolFlags.ConstEnumOnlyModule) !== 0 &&
+      (merged.flags & SymbolFlags.ValueModule) !== 0 &&
+      (merged.flags & SymbolFlags.ConstEnumOnlyModule) !== 0 &&
       (source.flags & SymbolFlags.ConstEnumOnlyModule) === 0
     )
-      target.flags &= ~SymbolFlags.ConstEnumOnlyModule;
+      merged.flags &= ~SymbolFlags.ConstEnumOnlyModule;
     let sourceFlags = source.flags;
-    if ((target.flags & SymbolFlags.ConstEnumOnlyModule) === 0) sourceFlags &= ~SymbolFlags.ConstEnumOnlyModule;
-    target.flags |= sourceFlags;
-    if (source.valueDeclaration !== undefined) setValueDeclaration(target, source.valueDeclaration);
+    if ((merged.flags & SymbolFlags.ConstEnumOnlyModule) === 0) sourceFlags &= ~SymbolFlags.ConstEnumOnlyModule;
+    merged.flags |= sourceFlags;
+    if (source.valueDeclaration !== undefined) setValueDeclaration(merged, source.valueDeclaration);
     const sn = declarationCount(source);
-    for (let si = 0; si < sn; si++) addDeclaration(target, declarationAt(source, si));
+    for (let si = 0; si < sn; si++) addDeclaration(merged, declarationAt(source, si));
     if (source.members !== undefined) {
-      if (target.members === undefined) target.members = new Map<string, Symbol>();
-      mergeSymbolTable(c, target.members, source.members, unidirectional, undefined);
+      if (merged.members === undefined) merged.members = new Map<string, Symbol>();
+      mergeSymbolTable(c, merged.members, source.members, unidirectional, undefined);
     }
     if (source.exports !== undefined) {
-      if (target.exports === undefined) target.exports = new Map<string, Symbol>();
-      mergeSymbolTable(c, target.exports, source.exports, unidirectional, target);
+      if (merged.exports === undefined) merged.exports = new Map<string, Symbol>();
+      mergeSymbolTable(c, merged.exports, source.exports, unidirectional, merged);
     }
-    if (!unidirectional) recordMergedSymbol(c, target, source);
-  } else if ((target.flags & SymbolFlags.NamespaceModule) !== 0) {
+    if (!unidirectional) recordMergedSymbol(c, merged, source);
+  } else if ((merged.flags & SymbolFlags.NamespaceModule) !== 0) {
     // `var globalThis` already reports a conflict with the built-in.
-    if (target !== c.globalThisSymbol)
+    if (merged !== c.globalThisSymbol)
       c.error(
         getNameOfDeclaration(source.declaration!),
         Diagnostics.Cannot_augment_module_0_with_value_exports_because_it_resolves_to_a_non_module_entity,
-        symbolToString(c, target),
+        symbolToString(c, merged),
       );
-  } else reportMergeSymbolError(c, target, source);
-  return target;
+  } else reportMergeSymbolError(c, merged, source);
+  return merged;
 }
 
 function reportMergeSymbolError(c: Checker, target: Symbol, source: Symbol): void {
@@ -1902,6 +1916,11 @@ export function getMembersOfSymbol(c: Checker, symbol: Symbol): SymbolTable {
 }
 
 function getResolvedMembersOrExports(c: Checker, symbol: Symbol, isStatic: boolean): SymbolTable {
+  if (symbol instanceof InstantiatedSymbol) {
+    return isStatic
+      ? getResolvedMembersOrExports(c, symbol.instTarget, true)
+      : getResolvedMembersOrExports(c, symbol.instTarget, false);
+  }
   const links = c.symbolLinks(symbol);
   const cached = isStatic ? links.resolvedExports : links.resolvedMembers;
   if (cached !== undefined) return cached;
@@ -2633,35 +2652,35 @@ export function findResolutionCycleStartIndex(
 function resolutionHasProperty(c: Checker, target: ResolutionTarget, propertyName: number): boolean {
   switch (propertyName) {
     case TypeSystemPropertyName.Type: {
-      const sym = target as Symbol;
-      return sym instanceof InstantiatedSymbol
-        ? sym.instType !== undefined
-        : c.symbolTypes.get(getSymbolId(sym)) !== undefined;
+      if (!(target instanceof Symbol)) return false;
+      return target instanceof InstantiatedSymbol
+        ? target.instType !== undefined
+        : c.symbolTypes.get(getSymbolId(target)) !== undefined;
     }
     case TypeSystemPropertyName.DeclaredType:
-      return c.symbolLinks(target as Symbol).declaredType !== undefined;
+      return target instanceof Symbol && c.symbolLinks(target).declaredType !== undefined;
     case TypeSystemPropertyName.ResolvedTypeArguments:
       return (
-        typeReferenceOf(target as Type).resolvedTypeArguments !== undefined ||
-        sideOf(c, typeReferenceOf(target as Type)).resolvedTypeArguments !== undefined
+        target instanceof TypeReference &&
+        (target.resolvedTypeArguments !== undefined || sideOf(c, target).resolvedTypeArguments !== undefined)
       );
     case TypeSystemPropertyName.ResolvedBaseTypes:
-      return sideOf(c, interfaceTypeOf(target as Type)).baseTypesResolved;
+      return target instanceof InterfaceType && sideOf(c, target).baseTypesResolved;
     case TypeSystemPropertyName.ResolvedBaseConstructorType:
-      return sideOf(c, interfaceTypeOf(target as Type)).resolvedBaseConstructorType !== undefined;
+      return target instanceof InterfaceType && sideOf(c, target).resolvedBaseConstructorType !== undefined;
     case TypeSystemPropertyName.ResolvedReturnType:
       return (
-        (target as Signature).resolvedReturnType !== undefined ||
-        signatureSideOf(c, target as Signature).resolvedReturnType !== undefined
+        target instanceof Signature &&
+        (target.resolvedReturnType !== undefined || signatureSideOf(c, target).resolvedReturnType !== undefined)
       );
     case TypeSystemPropertyName.ResolvedBaseConstraint:
-      return sideOf(c, target as Type).resolvedBaseConstraint !== undefined;
+      return target instanceof Type && sideOf(c, target).resolvedBaseConstraint !== undefined;
     case TypeSystemPropertyName.InitializerIsUndefined:
-      return ((c.existingNodeLinks(target as Node)?.flags ?? 0) & (1 << 25)) !== 0;
+      return target instanceof Node && ((c.existingNodeLinks(target)?.flags ?? 0) & (1 << 25)) !== 0;
     case TypeSystemPropertyName.WriteType:
-      return c.symbolLinks(target as Symbol).writeType !== undefined;
+      return target instanceof Symbol && c.symbolLinks(target).writeType !== undefined;
     case TypeSystemPropertyName.AliasTarget:
-      return c.symbolLinks(target as Symbol).aliasTarget !== undefined;
+      return target instanceof Symbol && c.symbolLinks(target).aliasTarget !== undefined;
   }
   return false;
 }

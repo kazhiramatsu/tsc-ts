@@ -199,23 +199,22 @@ const enum IdSetPaging {
 
 /**
  * Values are private to the checker. Only get, set and clear observe them,
- * so a page can append new entries and move the last entry on deletion.
- * Each byte stores the one-based position of the slot's value. A zero byte
- * decodes to 255, outside the array until all 256 slots have values. Once
- * full, the only zero byte belongs to the last value.
+ * so a page can store only the values it holds and keep a byte per slot to
+ * find them. Each byte stores the one-based position of the slot's value.
+ * A zero byte decodes to 255, outside the array until all 256 slots have
+ * values. Once full, the only zero byte belongs to the last value.
  */
 class CompactLinkPage<T> {
   readonly positions = new Uint8Array(LinkPaging.Size);
   readonly values: T[] = [];
 }
 
-/** A sparse column with one byte per id on touched pages and one array slot per stored value. */
+/** A sparse column with one byte per slot of each page it touches and only the stored values. */
 export class CompactLinkTable<T> {
   private readonly pages: (CompactLinkPage<T> | undefined)[] = [];
   size = 0;
 
   get(id: number): T | undefined {
-    id = id | 0;
     const page = this.pages[id >> LinkPaging.Bits];
     if (page === undefined) return undefined;
     const at = ((page.positions[id & LinkPaging.Mask]! | 0) - 1) & LinkPaging.Mask;
@@ -224,7 +223,6 @@ export class CompactLinkTable<T> {
   }
 
   set(id: number, value: T | undefined): void {
-    id = id | 0;
     if (value === undefined) {
       this.delete(id);
       return;
@@ -233,16 +231,16 @@ export class CompactLinkTable<T> {
     let page = this.pages[index];
     if (page === undefined) {
       while (this.pages.length <= index) this.pages.push(undefined);
-      this.pages[index] = page = new CompactLinkPage<T>();
+      page = new CompactLinkPage<T>();
+      this.pages[index] = page;
     }
     const slot = id & LinkPaging.Mask;
-    const positions = page.positions;
+    const at = ((page.positions[slot]! | 0) - 1) & LinkPaging.Mask;
     const values = page.values;
-    const at = ((positions[slot]! | 0) - 1) & LinkPaging.Mask;
     const length = values.length;
     if (at >= length) {
       values.push(value);
-      positions[slot] = length + 1;
+      page.positions[slot] = length + 1;
       this.size++;
     } else {
       values[at] = value;
@@ -250,23 +248,21 @@ export class CompactLinkTable<T> {
   }
 
   private delete(id: number): void {
-    id = id | 0;
     const page = this.pages[id >> LinkPaging.Bits];
     if (page === undefined) return;
     const slot = id & LinkPaging.Mask;
-    const positions = page.positions;
+    const at = ((page.positions[slot]! | 0) - 1) & LinkPaging.Mask;
     const values = page.values;
-    const at = ((positions[slot]! | 0) - 1) & LinkPaging.Mask;
     const length = values.length;
     if (at >= length) return;
     if (at !== length - 1) {
       // Locate the last entry before clearing the deleted slot. This also
       // finds the unique zero on a full page. Deletion is infrequent.
-      const last = positions.indexOf(length & LinkPaging.Mask);
+      const last = page.positions.indexOf(length & LinkPaging.Mask);
       values[at] = values[length - 1]!;
-      positions[last] = at + 1;
+      page.positions[last] = at + 1;
     }
-    positions[slot] = 0;
+    page.positions[slot] = 0;
     values.pop();
     this.size--;
   }

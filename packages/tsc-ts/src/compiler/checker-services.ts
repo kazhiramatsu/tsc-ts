@@ -131,7 +131,15 @@ import {
 } from './checker-type-nodes.js';
 import { CheckMode, type Signature, type Type } from './checker-types.js';
 import { getNodeAtPosition } from './parser.js';
-import { CheckFlags, getSymbolId, InternalSymbolName, setDeclarations, type Symbol, SymbolFlags } from './symbol.js';
+import {
+  CheckFlags,
+  getSymbolId,
+  InstantiatedSymbol,
+  InternalSymbolName,
+  setDeclarations,
+  type Symbol,
+  SymbolFlags,
+} from './symbol.js';
 import { SyntaxKind } from './syntax-kind.js';
 
 // ---- Symbols at locations
@@ -419,7 +427,8 @@ function getApplicableIndexSymbol(c: Checker, t: Type, keyType: Type): Symbol | 
       const symbol = c.newSymbolWithCheckFlags(SymbolFlags.Property, InternalSymbolName.Index, CheckFlags.IndexSymbol);
       setDeclarations(symbol, declarations);
       symbol.valueDeclaration = declarations[0]!;
-      symbol.parent = t.symbol;
+      const parent = t.symbol;
+      symbol.parent = parent instanceof InstantiatedSymbol ? parent.instTarget : parent;
       c.symbolTypes.set(getSymbolId(symbol), info.valueType);
       info.indexSymbol = symbol;
     }

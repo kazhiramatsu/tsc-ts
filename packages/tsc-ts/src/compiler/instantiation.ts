@@ -728,61 +728,19 @@ function getObjectTypeInstantiation(
   alias: TypeAlias | undefined,
 ): Type {
   const flags = type.objectFlags;
-  if ((flags & ObjectFlags.WithoutOuterTypeParameters) !== 0) return type;
-  if ((flags & (ObjectFlags.Reference | ObjectFlags.InstantiationExpressionType)) === 0) {
-    const declaration = type.symbol!.declaration!;
-    const links = c.existingNodeLinks(declaration);
-    if (links !== undefined) {
-      const typeParameters = links.outerTypeParameters;
-      if (typeParameters !== undefined) {
-        const tpLen = typeParameters.length;
-        if (tpLen === 0) {
-          type.objectFlags = flags | ObjectFlags.WithoutOuterTypeParameters;
-          return type;
-        }
-        if (
-          tpLen === 1 &&
-          alias === undefined &&
-          type.alias === undefined &&
-          type.mapper === undefined &&
-          (flags & ObjectFlags.SingleSignatureType) === 0
-        ) {
-          const target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
-          if ((target.objectFlags & ObjectFlags.SideState) === 0) {
-            const extra = target.extra;
-            const instantiations = extra !== undefined ? extra.instantiations : undefined;
-            if (instantiations !== undefined) {
-              const singleArg = getMappedType(typeParameters[0]!, mapper);
-              const cached = instantiations.get1(singleArg);
-              if (cached !== undefined) return cached;
-              return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
-            }
-          }
-        }
-      }
-    }
-  }
-  return getObjectTypeInstantiationFallback(c, type, mapper, alias);
-}
-
-function getObjectTypeInstantiationFallback(
-  c: Checker,
-  type: ObjectType,
-  mapper: TypeMapper,
-  alias: TypeAlias | undefined,
-): Type {
-  const flags = type.objectFlags;
+  if ((flags & (ObjectFlags.Reference | ObjectFlags.WithoutOuterTypeParameters)) === ObjectFlags.WithoutOuterTypeParameters)
+    return type;
   let declaration: Node;
   let target: ObjectType;
-  if ((flags & ObjectFlags.Reference) !== 0) {
+  if ((flags & (ObjectFlags.Reference | ObjectFlags.InstantiationExpressionType)) === 0) {
+    declaration = type.symbol!.declaration!;
+    target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
+  } else if ((flags & ObjectFlags.Reference) !== 0) {
     const ex = type.extra;
     declaration = ex !== undefined ? ex.node! : undefined!;
     target = c.resolvedTypes.get(declaration.id) as ObjectType;
-  } else if ((flags & ObjectFlags.InstantiationExpressionType) !== 0) {
-    declaration = (type as InstantiationExpressionType).node!;
-    target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
   } else {
-    declaration = type.symbol!.declaration!;
+    declaration = (type as InstantiationExpressionType).node!;
     target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
   }
   const links = c.existingNodeLinks(declaration);
@@ -1490,12 +1448,15 @@ export function settledKeepsSymbolType(c: Checker, symbol: Symbol): number {
 export function newInstantiatedSymbol(c: Checker, symbol: Symbol, mapper: TypeMapper): Symbol {
   if (symbol instanceof InstantiatedSymbol) {
     // Instantiate the original with combined mappers, preserving identities.
-    mapper = combineTypeMappers(c, symbol.instMapper, mapper);
-    symbol = symbol.instTarget;
-  } else if ((symbol.checkFlags & CheckFlags.Instantiated) !== 0) {
+    return newInstantiatedSymbol(c, symbol.instTarget, combineTypeMappers(c, symbol.instMapper, mapper));
+  }
+  if ((symbol.checkFlags & CheckFlags.Instantiated) !== 0) {
     const symbolId = getSymbolId(symbol);
-    symbol = c.symbolTargets.get(symbolId)!;
-    mapper = combineTypeMappers(c, c.symbolMappers.get(symbolId), mapper);
+    return newInstantiatedSymbol(
+      c,
+      c.symbolTargets.get(symbolId)!,
+      combineTypeMappers(c, c.symbolMappers.get(symbolId), mapper),
+    );
   }
   const result = c.newInstantiatedSymbol(symbol.flags, symbol.name, symbol, mapper);
   result.initInstantiatedFrom(symbol);

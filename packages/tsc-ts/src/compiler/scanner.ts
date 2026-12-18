@@ -208,6 +208,26 @@ for (const [text, kind] of textToKeyword) {
   for (let i = 0; i < text.length; i++) keywordUnits[base + i] = text.charCodeAt(i);
 }
 
+// Unified ASCII token dispatch table (0 = slow, 1 = ident start, 2 = '.', 3 = '=', >= 18 = single-char SyntaxKind).
+const asciiDispatchTable = new Uint8Array(128);
+for (let c = CharacterCodes.A; c <= CharacterCodes.Z; c++) asciiDispatchTable[c] = 1;
+for (let c = CharacterCodes.a; c <= CharacterCodes.z; c++) asciiDispatchTable[c] = 1;
+asciiDispatchTable[CharacterCodes._] = 1;
+asciiDispatchTable[CharacterCodes.$] = 1;
+asciiDispatchTable[CharacterCodes.dot] = 2;
+asciiDispatchTable[CharacterCodes.equals] = 3;
+asciiDispatchTable[CharacterCodes.openParen] = SyntaxKind.OpenParenToken;
+asciiDispatchTable[CharacterCodes.closeParen] = SyntaxKind.CloseParenToken;
+asciiDispatchTable[CharacterCodes.comma] = SyntaxKind.CommaToken;
+asciiDispatchTable[CharacterCodes.colon] = SyntaxKind.ColonToken;
+asciiDispatchTable[CharacterCodes.semicolon] = SyntaxKind.SemicolonToken;
+asciiDispatchTable[CharacterCodes.openBrace] = SyntaxKind.OpenBraceToken;
+asciiDispatchTable[CharacterCodes.closeBrace] = SyntaxKind.CloseBraceToken;
+asciiDispatchTable[CharacterCodes.openBracket] = SyntaxKind.OpenBracketToken;
+asciiDispatchTable[CharacterCodes.closeBracket] = SyntaxKind.CloseBracketToken;
+asciiDispatchTable[CharacterCodes.tilde] = SyntaxKind.TildeToken;
+asciiDispatchTable[CharacterCodes.at] = SyntaxKind.AtToken;
+
 /** The keyword kind of `text`, or `Identifier`. */
 export function getIdentifierToken(text: string): SyntaxKind {
   if (text.length < 2 || text.length > 12) return SyntaxKind.Identifier;
@@ -813,7 +833,7 @@ export class Scanner {
   /** @internal */ commentDirectives: CommentDirective[];
   /** @internal */ skipJSDocLeadingAsterisks: number;
   // The code units zeroed by `setTextEnd`.
-  private readonly cutUnits: Uint16Array;
+  private cutUnits: Uint16Array | undefined;
   private readonly identifiers: IdentifierTable;
   // The entry `getIdentifierValue` last interned, -1 for none.
   private lastEntry: number;
@@ -831,10 +851,11 @@ export class Scanner {
   private carriageReturnAt: number;
   private atSignFrom: number;
   private atSignAt: number;
-  // Cached references to module-level keyword lookup tables so `scan()` avoids per-token TLS global loads.
+  // Cached references to module-level lookup tables so `scan()` avoids per-token TLS global loads.
   private readonly kwSlots: Int32Array;
   private readonly kwLens: Uint8Array;
   private readonly kwUnits: Uint16Array;
+  private readonly asciiDispatch: Uint8Array;
 
   /**
    * With `unitsOnDemand`, the code units of the text are copied only for the ranges passed to
@@ -897,7 +918,7 @@ export class Scanner {
     this.hashEnd = -1 | 0;
     this.commentDirectives = [];
     this.skipJSDocLeadingAsterisks = 0;
-    this.cutUnits = new Uint16Array(4);
+    this.cutUnits = undefined;
     this.identifiers = new IdentifierTable();
     this.lastEntry = -1;
     this.textKind = TextKind.Unknown;
@@ -910,6 +931,7 @@ export class Scanner {
     this.kwSlots = keywordSlots;
     this.kwLens = keywordLens;
     this.kwUnits = keywordUnits;
+    this.asciiDispatch = asciiDispatchTable;
   }
 
   /** Releases pooled scratch buffers back to the thread-local pool once scanning finishes. */
@@ -974,7 +996,8 @@ export class Scanner {
   /** @internal Like `setText(text.substring(0, end))` without copying, but keeps comment directives; pass the text length to undo. */
   setTextEnd(end: number): void {
     const chars = this.chars;
-    const cut = this.cutUnits;
+    let cut = this.cutUnits;
+    if (cut === undefined) this.cutUnits = cut = new Uint16Array(4);
     // Restore the units zeroed by the previous call, then zero the units past `end`.
     if (this.end < this.text.length) for (let i = 0; i < 4; i++) chars[this.end + i] = cut[i];
     if (end < this.text.length)
@@ -1300,117 +1323,96 @@ export class Scanner {
     this.fullStartPos = curPos;
     let flags = TokenFlags.None;
     let ch = CharacterCodes.EOF;
-    if (this.skipTriviaFlag !== 0) {
-      for (; curPos < end; curPos = (curPos + 1) | 0) {
-        const c = chars[curPos]! | 0;
-        if (c > CharacterCodes.space) {
-          ch = c;
-          break;
+    if (curPos < end) {
+      if (this.skipTriviaFlag !== 0) {
+        // `chars[end]` is guaranteed 0, so a non-whitespace or sentinel 0 always terminates.
+        for (; ; curPos = (curPos + 1) | 0) {
+          const c = chars[curPos]! | 0;
+          if (c > CharacterCodes.space) {
+            ch = c;
+            break;
+          }
+          if (c === CharacterCodes.space || c === CharacterCodes.tab) {
+          } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
+            flags |= TokenFlags.PrecedingLineBreak;
+          } else {
+            if (curPos < end) ch = c;
+            break;
+          }
         }
-        if (c === CharacterCodes.space || c === CharacterCodes.tab) {
-        } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
-          flags |= TokenFlags.PrecedingLineBreak;
-        } else {
-          ch = c;
-          break;
-        }
+        this.pos = curPos;
+      } else {
+        ch = chars[curPos]! | 0;
       }
-      this.pos = curPos;
-    } else if (curPos < end) {
-      ch = chars[curPos]! | 0;
     }
     this.tokenFlags = flags;
     this.tokenStart = curPos;
-    // Leaf fast path: ASCII identifiers/keywords + top punctuation tokens cover ~92% of tokens
+    // Leaf fast path: unified ASCII dispatch table covers identifiers/keywords + top punctuation (~92% of tokens)
     // without touching the 45-case `scanSlow` switch or spilling callee-saved registers.
-    if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
-      let p = (curPos + 1) | 0;
-      let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
-      let next = 0;
-      for (; p < end; p = (p + 1) | 0) {
-        const c = chars[p]! | 0;
-        if ((((c | 32) - 97) >>> 0) < 26) {
-          hash = Math.imul(hash ^ c, 0x01000193);
-          continue;
-        }
-        if (((c - 48) >>> 0) >= 10 && c !== CharacterCodes._ && c !== CharacterCodes.$) {
-          next = c;
-          break;
-        }
-        hash = Math.imul(hash ^ c, 0x01000193);
-      }
-      if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
-        this.pos = p;
-        this.valueStart = curPos;
-        this.valueEnd = p;
-        const finished = hash ^ (hash >>> 15);
-        this.valueHash = finished;
-        this.hashStart = curPos;
-        this.hashEnd = p;
-        const length = (p - curPos) | 0;
-        if (ch < 97 || ch > 122 || length < 2 || length > 12) return (this.token = SyntaxKind.Identifier);
-        const kind = this.kwSlots[Math.imul(finished, 1630) >>> 23]! | 0;
-        if (kind === 0) return (this.token = SyntaxKind.Identifier);
-        if (kind < 0) return this.scanKeywordCollision(curPos, p);
-        if ((this.kwLens[kind]! | 0) === length) {
-          const base = (kind * 12) | 0;
-          const kwUnits = this.kwUnits;
-          let k = 0;
-          for (; k < length; k = (k + 1) | 0) {
-            if ((chars[(curPos + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
+    if ((ch >>> 0) < 128) {
+      const tok = this.asciiDispatch[ch]! | 0;
+      if (tok === 1) {
+        let p = (curPos + 1) | 0;
+        let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
+        let next = 0;
+        // `chars[end]` is guaranteed 0 by `constructor`/`setText`/`setTextEnd`, terminating the loop.
+        for (; ; p = (p + 1) | 0) {
+          const c = chars[p]! | 0;
+          if ((((c | 32) - 97) >>> 0) < 26) {
+            hash = Math.imul(hash ^ c, 0x01000193);
+            continue;
           }
-          if (k === length) return (this.token = kind);
+          if (((c - 48) >>> 0) >= 10 && c !== CharacterCodes._ && c !== CharacterCodes.$) {
+            next = c;
+            break;
+          }
+          hash = Math.imul(hash ^ c, 0x01000193);
         }
-        return (this.token = SyntaxKind.Identifier);
+        if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
+          this.pos = p;
+          this.valueStart = curPos;
+          this.valueEnd = p;
+          const finished = hash ^ (hash >>> 15);
+          this.valueHash = finished;
+          this.hashStart = curPos;
+          this.hashEnd = p;
+          const length = (p - curPos) | 0;
+          if (((ch - 97) >>> 0) >= 26 || ((length - 2) >>> 0) >= 11) return (this.token = SyntaxKind.Identifier);
+          const kind = this.kwSlots[Math.imul(finished, 1630) >>> 23]! | 0;
+          if (kind === 0) return (this.token = SyntaxKind.Identifier);
+          if (kind < 0) return this.scanKeywordCollision(curPos, p);
+          if ((this.kwLens[kind]! | 0) === length) {
+            const base = (kind * 12) | 0;
+            const kwUnits = this.kwUnits;
+            let k = 0;
+            for (; k < length; k = (k + 1) | 0) {
+              if ((chars[(curPos + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
+            }
+            if (k === length) return (this.token = kind);
+          }
+          return (this.token = SyntaxKind.Identifier);
+        }
+        return this.scanNonAsciiIdentifier();
       }
-      return this.scanNonAsciiIdentifier();
-    }
-    switch (ch) {
-      case CharacterCodes.openParen:
+      if (tok >= 4) {
         this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.OpenParenToken);
-      case CharacterCodes.closeParen:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.CloseParenToken);
-      case CharacterCodes.comma:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.CommaToken);
-      case CharacterCodes.colon:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.ColonToken);
-      case CharacterCodes.semicolon:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.SemicolonToken);
-      case CharacterCodes.openBrace:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.OpenBraceToken);
-      case CharacterCodes.closeBrace:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.CloseBraceToken);
-      case CharacterCodes.openBracket:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.OpenBracketToken);
-      case CharacterCodes.closeBracket:
-        this.pos = (curPos + 1) | 0;
-        return (this.token = SyntaxKind.CloseBracketToken);
-      case CharacterCodes.dot: {
+        return (this.token = tok);
+      }
+      if (tok === 2) {
         const next = chars[(curPos + 1) | 0]! | 0;
         if (next !== CharacterCodes.dot && ((next - CharacterCodes._0) >>> 0) >= 10) {
           this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.DotToken);
         }
-        break;
-      }
-      case CharacterCodes.equals: {
+      } else if (tok === 3) {
         const next = chars[(curPos + 1) | 0]! | 0;
         if (next !== CharacterCodes.equals && next !== CharacterCodes.greaterThan) {
           this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.EqualsToken);
         }
-        break;
       }
-      case CharacterCodes.EOF:
-        return (this.token = SyntaxKind.EndOfFile);
+    } else if (ch === CharacterCodes.EOF) {
+      return (this.token = SyntaxKind.EndOfFile);
     }
     return this.scanSlow(ch, curPos, end);
   }

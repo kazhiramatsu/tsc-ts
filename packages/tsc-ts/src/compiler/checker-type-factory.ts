@@ -3004,6 +3004,38 @@ export function createTypeReference(c: Checker, target: Type, typeArguments: Typ
   return createTypeReferenceEx(c, target, typeArguments, ObjectFlags.None);
 }
 
+/** Pre-computes `CouldContainTypeVariablesComputed` for a 1-arg unaliased non-deferred `TypeReference`. */
+function knownRefVarFlags1(t0: Type): ObjectFlags {
+  const f0 = t0.flags;
+  const o0 = t0.objectFlags;
+  if ((f0 & TypeFlags.Instantiable) !== 0 || (o0 & ObjectFlags.CouldContainTypeVariables) !== 0)
+    return ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables;
+  if ((f0 & TypeFlags.StructuredOrInstantiable) === 0 || (o0 & ObjectFlags.CouldContainTypeVariablesComputed) !== 0)
+    return ObjectFlags.CouldContainTypeVariablesComputed;
+  return ObjectFlags.None;
+}
+
+/** Pre-computes `CouldContainTypeVariablesComputed` for a 2-arg unaliased non-deferred `TypeReference`. */
+function knownRefVarFlags2(t0: Type, t1: Type): ObjectFlags {
+  const f0 = t0.flags;
+  const o0 = t0.objectFlags;
+  const f1 = t1.flags;
+  const o1 = t1.objectFlags;
+  if (
+    (f0 & TypeFlags.Instantiable) !== 0 ||
+    (o0 & ObjectFlags.CouldContainTypeVariables) !== 0 ||
+    (f1 & TypeFlags.Instantiable) !== 0 ||
+    (o1 & ObjectFlags.CouldContainTypeVariables) !== 0
+  )
+    return ObjectFlags.CouldContainTypeVariablesComputed | ObjectFlags.CouldContainTypeVariables;
+  if (
+    ((f0 & TypeFlags.StructuredOrInstantiable) === 0 || (o0 & ObjectFlags.CouldContainTypeVariablesComputed) !== 0) &&
+    ((f1 & TypeFlags.StructuredOrInstantiable) === 0 || (o1 & ObjectFlags.CouldContainTypeVariablesComputed) !== 0)
+  )
+    return ObjectFlags.CouldContainTypeVariablesComputed;
+  return ObjectFlags.None;
+}
+
 /** Single-argument `createTypeReference` without allocating a temporary 1-element array. */
 export function createTypeReference1(c: Checker, target: Type, t0: Type): Type {
   const generic = sideOf(c, target as InterfaceType);
@@ -3017,7 +3049,7 @@ export function createTypeReference1(c: Checker, target: Type, t0: Type): Type {
   }
   const type = newObjectType(
     c,
-    ObjectFlags.Reference | (t0.objectFlags & ObjectFlags.PropagatingFlags),
+    ObjectFlags.Reference | (t0.objectFlags & ObjectFlags.PropagatingFlags) | knownRefVarFlags1(t0),
     target.symbol,
   ) as TypeReference;
   type.target = target;
@@ -3040,7 +3072,7 @@ export function createTypeReference2(c: Checker, target: Type, t0: Type, t1: Typ
   const hash = typeListHash2(t0.id | 0, t1.id | 0);
   const type = newObjectType(
     c,
-    ObjectFlags.Reference | ((t0.objectFlags | t1.objectFlags) & ObjectFlags.PropagatingFlags),
+    ObjectFlags.Reference | ((t0.objectFlags | t1.objectFlags) & ObjectFlags.PropagatingFlags) | knownRefVarFlags2(t0, t1),
     target.symbol,
   ) as TypeReference;
   type.target = target;
@@ -3063,7 +3095,10 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
     }
     const type = newObjectType(
       c,
-      ObjectFlags.Reference | objectFlags | getPropagatingFlagsOfTypes(typeArguments, TypeFlags.None),
+      ObjectFlags.Reference |
+        objectFlags |
+        (t0.objectFlags & ObjectFlags.PropagatingFlags) |
+        (objectFlags === ObjectFlags.None ? knownRefVarFlags1(t0) : ObjectFlags.None),
       target.symbol,
     ) as TypeReference;
     type.target = target;
@@ -3084,7 +3119,10 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
     const hash = typeListHash2(t0.id | 0, t1.id | 0);
     const type = newObjectType(
       c,
-      ObjectFlags.Reference | objectFlags | getPropagatingFlagsOfTypes(typeArguments, TypeFlags.None),
+      ObjectFlags.Reference |
+        objectFlags |
+        ((t0.objectFlags | t1.objectFlags) & ObjectFlags.PropagatingFlags) |
+        (objectFlags === ObjectFlags.None ? knownRefVarFlags2(t0, t1) : ObjectFlags.None),
       target.symbol,
     ) as TypeReference;
     type.target = target;

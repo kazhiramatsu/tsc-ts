@@ -283,12 +283,11 @@ export function checkExpressionEx(c: Checker, node: Node, checkMode: CheckMode):
   c.currentNode = node;
   c.instantiationCount = 0;
   c.flowInstResets++;
-  const t = instantiateTypeWithSingleGenericCallSignature(
-    c,
-    node,
-    checkExpressionWorker(c, node, checkMode),
-    checkMode,
-  );
+  const raw = checkExpressionWorker(c, node, checkMode);
+  const t =
+    (checkMode & (CheckMode.Inferential | CheckMode.SkipGenericFunctions)) !== 0
+      ? instantiateTypeWithSingleGenericCallSignature(c, node, raw, checkMode)
+      : raw;
   if (isConstEnumObjectTypeLocal(t)) checkConstEnumAccess(c, node, t);
   c.currentNode = saveCurrentNode;
   if (recordable) {
@@ -788,7 +787,10 @@ export function checkIdentifier(c: Checker, node: Identifier, checkMode: CheckMo
   } else if (isAlias) declaration = getDeclarationOfAliasSymbol(symbol);
   else return t;
   if (declaration === undefined) return t;
-  const isParameter = getRootDeclaration(declaration).kind === SyntaxKind.Parameter;
+  const declKind = declaration.kind;
+  const isParameter =
+    declKind === SyntaxKind.Parameter ||
+    (declKind === SyntaxKind.BindingElement && getRootDeclaration(declaration).kind === SyntaxKind.Parameter);
   // The CommonJS `module` symbol is declared by its source file.
   const declarationContainer = declaration.parent !== undefined ? getControlFlowContainer(declaration) : undefined;
   let flowContainer = getControlFlowContainer(node);
@@ -806,6 +808,7 @@ export function checkIdentifier(c: Checker, node: Identifier, checkMode: CheckMo
   )
     flowContainer = getControlFlowContainer(flowContainer);
   const isNeverInitialized =
+    isOuterVariable &&
     immediateDeclaration !== undefined &&
     immediateDeclaration.kind === SyntaxKind.VariableDeclaration &&
     immediateDeclaration.parent!.parent!.kind !== SyntaxKind.ForInStatement &&
@@ -820,7 +823,7 @@ export function checkIdentifier(c: Checker, node: Identifier, checkMode: CheckMo
     (isOuterVariable && !isNeverInitialized) ||
     isSpreadDestructuringAssignmentTarget(node) ||
     isModuleExports ||
-    isSameScopedBindingElement(node, declaration) ||
+    (declKind === SyntaxKind.BindingElement && isSameScopedBindingElement(node, declaration)) ||
     (t !== c.autoType &&
       t !== c.autoArrayType &&
       (!c.strictNullChecks ||
@@ -829,7 +832,7 @@ export function checkIdentifier(c: Checker, node: Identifier, checkMode: CheckMo
         isInAmbientOrTypeNode(node) ||
         node.parent!.kind === SyntaxKind.ExportSpecifier)) ||
     node.parent!.kind === SyntaxKind.NonNullExpression ||
-    (declaration.kind === SyntaxKind.VariableDeclaration &&
+    (declKind === SyntaxKind.VariableDeclaration &&
       (declaration as VariableDeclaration).exclamationToken !== undefined) ||
     (declaration.flags & NodeFlags.Ambient) !== 0;
   let initialType: Type;
@@ -840,7 +843,7 @@ export function checkIdentifier(c: Checker, node: Identifier, checkMode: CheckMo
   else initialType = getOptionalType(c, t, false);
   let flowType = getFlowTypeOfReference(c, node, t, initialType, flowContainer);
   if (isAutomaticTypeInNonNull) flowType = getNonNullableType(c, flowType);
-  if (!isEvolvingArrayOperationTarget(c, node) && typeIsAutomatic) {
+  if (typeIsAutomatic && !isEvolvingArrayOperationTarget(c, node)) {
     if (flowType === c.autoType || flowType === c.autoArrayType) {
       if (c.noImplicitAny) {
         c.error(

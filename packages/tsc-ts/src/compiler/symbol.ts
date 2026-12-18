@@ -215,6 +215,12 @@ export class Symbol implements ProgramLifetime {
     this.declaration = node;
   }
 
+  /** Fast path for a freshly created symbol's initial declaration. */
+  initFirstDeclaration(node: Node, isValue: boolean): void {
+    this.declaration = node;
+    if (isValue) this.bits |= SymbolBits.ValueDeclarationIsFirst;
+  }
+
   /**
    * The declaration of the symbol's value. Almost always the first declaration, which a bit of `bits`
    * says; any other is kept in the rare fields.

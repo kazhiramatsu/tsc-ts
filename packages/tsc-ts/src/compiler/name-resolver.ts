@@ -197,10 +197,10 @@ export class NameResolver {
     const stops = resolveStopsAt;
     let current = location;
     loop: while (current !== undefined) {
-      // An ancestor of a kind nothing below reads (an expression, mostly) is only stepped over.
+      // An ancestor of a kind nothing below reads (an expression, or a block with no locals) is only stepped over.
       let kind = current.kind | 0;
       let stop = stops[kind]! | 0;
-      while (stop === 0) {
+      while (stop === 0 || (kind === SyntaxKind.Block && (current as Block).locals === undefined)) {
         lastLocation = current;
         current = current.parent;
         if (current === undefined) break loop;
@@ -263,46 +263,20 @@ export class NameResolver {
             }
           }
           if (result !== undefined) {
-            let useResult = true;
-            if (kind === SyntaxKind.Block || kind === SyntaxKind.SourceFile) {
-              // Fast exit: Block and SourceFile have no signature/conditional/module-attributes filter.
-            } else if (
-              kind === SyntaxKind.ModuleDeclaration &&
-              (current as ModuleDeclaration).attributes !== undefined &&
-              lastLocation === (current as ModuleDeclaration).attributes
-            ) {
-              useResult = false;
-            } else if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
-              // Type parameters are in scope in the whole signature, but local types only in the
-              // body; parameters only in the body, parameter list and return type. JSDoc types
-              // are parented above type parameters, so this doesn't apply to them.
-              if ((meaning & result.flags & SymbolFlags.Type) !== 0 && lastLocation.kind !== SyntaxKind.JSDoc) {
-                useResult =
-                  (result.flags & SymbolFlags.TypeParameter) !== 0 &&
-                  ((lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
-                    lastLocation === getType(current) ||
-                    lastLocation.kind === SyntaxKind.Parameter ||
-                    lastLocation.kind === SyntaxKind.JSDocParameterTag ||
-                    lastLocation.kind === SyntaxKind.JSDocReturnTag ||
-                    lastLocation.kind === SyntaxKind.TypeParameter);
-              }
-              if ((meaning & result.flags & (SymbolFlags.Variable | SymbolFlags.Function)) !== 0) {
-                if (this.useOuterVariableScopeInParameter(result, current, lastLocation)) useResult = false;
-                else if ((result.flags & SymbolFlags.FunctionScopedVariable) !== 0) {
-                  // Initializers referencing later parameters are checked separately.
-                  useResult =
-                    lastLocation.kind === SyntaxKind.Parameter ||
-                    (lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
-                    (lastLocation === getType(current) && isInParameter(result.valueDeclaration));
-                }
-              }
-            } else if (current instanceof ConditionalTypeNode) {
-              // `infer T` is only in scope in the true branch.
-              useResult = lastLocation === (current as ConditionalTypeNode).trueType;
-            }
-            if (useResult) break loop;
+            if (
+              kind === SyntaxKind.Block ||
+              kind === SyntaxKind.SourceFile ||
+              this.shouldUseLocalResult(current, kind, lastLocation, result, meaning)
+            )
+              break loop;
             result = undefined;
           }
+        }
+        // A Block only carries locals; after probing it, no other stop flag applies.
+        if (kind === SyntaxKind.Block) {
+          lastLocation = current;
+          current = current.parent;
+          continue;
         }
       }
       if (trackDeferred && !withinDeferredContext && (stop & StopFlags.Deferred) !== 0) {
@@ -332,15 +306,7 @@ export class NameResolver {
           break;
         }
         case SyntaxKind.PropertyDeclaration:
-          if (!isStatic(current)) {
-            const ctor = findConstructorDeclaration(current.parent!);
-            if (ctor !== undefined) {
-              const ctorLocals = getLocalsOf(ctor);
-              // Remembered to report later.
-              if (ctorLocals !== undefined && this.lookup(ctorLocals, name, meaning & SymbolFlags.Value) !== undefined)
-                propertyWithInvalidInitializer = current;
-            }
-          }
+          if (this.hasInvalidPropertyInitializerRef(current, name, meaning)) propertyWithInvalidInitializer = current;
           break;
         case SyntaxKind.ClassDeclaration:
         case SyntaxKind.ClassExpression:
@@ -360,54 +326,14 @@ export class NameResolver {
           }
           break;
         }
-        case SyntaxKind.ExpressionWithTypeArguments: {
-          const heritage = current.parent!;
-          if (
-            lastLocation === (current as ExpressionWithTypeArguments).expression &&
-            heritage instanceof HeritageClause &&
-            (heritage as HeritageClause).token === SyntaxKind.ExtendsKeyword
-          ) {
-            const container = (heritage as HeritageClause).parent!;
-            if (isClassLike(container)) {
-              const classSymbol = this.getSymbolOfDeclaration(container);
-              result =
-                classSymbol === undefined
-                  ? undefined
-                  : this.lookup(classSymbol.members ?? emptyTable, name, meaning & SymbolFlags.Type);
-              if (result !== undefined) {
-                if (nameNotFoundMessage !== undefined)
-                  this.error(
-                    originalLocation!,
-                    Diagnostics.Base_class_expressions_cannot_reference_class_type_parameters,
-                    noArgs,
-                  );
-                return undefined;
-              }
-            }
-          }
+        case SyntaxKind.ExpressionWithTypeArguments:
+          if (this.checkExtendsTypeParamConflict(current, lastLocation, name, meaning, nameNotFoundMessage, originalLocation))
+            return undefined;
           break;
-        }
-        case SyntaxKind.ComputedPropertyName: {
-          // A class's computed property names can't reference its own type parameters.
-          const grandparent = current.parent!.parent!;
-          if (isClassLike(grandparent) || grandparent.kind === SyntaxKind.InterfaceDeclaration) {
-            const containerSymbol = this.getSymbolOfDeclaration(grandparent);
-            result =
-              containerSymbol === undefined
-                ? undefined
-                : this.lookup(containerSymbol.members ?? emptyTable, name, meaning & SymbolFlags.Type);
-            if (result !== undefined) {
-              if (nameNotFoundMessage !== undefined)
-                this.error(
-                  originalLocation!,
-                  Diagnostics.A_computed_property_name_cannot_reference_a_type_parameter_from_its_containing_type,
-                  noArgs,
-                );
-              return undefined;
-            }
-          }
+        case SyntaxKind.ComputedPropertyName:
+          if (this.checkComputedPropTypeParamConflict(current, name, meaning, nameNotFoundMessage, originalLocation))
+            return undefined;
           break;
-        }
         case SyntaxKind.FunctionExpression: {
           const functionName = (current as FunctionExpression).name;
           if ((meaning & SymbolFlags.Function) !== 0 && functionName !== undefined && name === functionName.text) {
@@ -519,6 +445,174 @@ export class NameResolver {
         }
       }
     }
+    if (result !== undefined) {
+      if (nameNotFoundMessage !== undefined) {
+        if (this.deferResolvedHook && propertyWithInvalidInitializer === undefined) {
+          this.resolvedLastLocation = lastLocation;
+          this.resolvedAssociatedDecl = associatedDeclarationForContainingInitializerOrBindingName;
+          this.resolvedWithinDeferred = withinDeferredContext;
+          this.resolvedPendingFlags = (pendingFlags | 2) | 0;
+          return result;
+        }
+        return this.finishResolvePostLoop(
+          result,
+          originalLocation,
+          name,
+          meaning,
+          nameNotFoundMessage,
+          propertyWithInvalidInitializer,
+          lastLocation,
+          associatedDeclarationForContainingInitializerOrBindingName,
+          withinDeferredContext,
+          pendingFlags,
+        );
+      }
+      if (pendingFlags !== 0) this.resolvedPendingFlags = pendingFlags | 0;
+      return result;
+    }
+    return this.finishResolvePostLoop(
+      result,
+      originalLocation,
+      name,
+      meaning,
+      nameNotFoundMessage,
+      propertyWithInvalidInitializer,
+      lastLocation,
+      associatedDeclarationForContainingInitializerOrBindingName,
+      withinDeferredContext,
+      pendingFlags,
+    );
+  }
+
+  private shouldUseLocalResult(
+    current: Node,
+    kind: number,
+    lastLocation: Node | undefined,
+    result: Symbol,
+    meaning: SymbolFlags,
+  ): boolean {
+    if (
+      kind === SyntaxKind.ModuleDeclaration &&
+      (current as ModuleDeclaration).attributes !== undefined &&
+      lastLocation === (current as ModuleDeclaration).attributes
+    ) {
+      return false;
+    }
+    if (isFunctionLike(current) && lastLocation !== undefined && lastLocation !== getBody(current)) {
+      let useResult = true;
+      if ((meaning & result.flags & SymbolFlags.Type) !== 0 && lastLocation.kind !== SyntaxKind.JSDoc) {
+        useResult =
+          (result.flags & SymbolFlags.TypeParameter) !== 0 &&
+          ((lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
+            lastLocation === getType(current) ||
+            lastLocation.kind === SyntaxKind.Parameter ||
+            lastLocation.kind === SyntaxKind.JSDocParameterTag ||
+            lastLocation.kind === SyntaxKind.JSDocReturnTag ||
+            lastLocation.kind === SyntaxKind.TypeParameter);
+      }
+      if ((meaning & result.flags & (SymbolFlags.Variable | SymbolFlags.Function)) !== 0) {
+        if (this.useOuterVariableScopeInParameter(result, current, lastLocation)) useResult = false;
+        else if ((result.flags & SymbolFlags.FunctionScopedVariable) !== 0) {
+          useResult =
+            lastLocation.kind === SyntaxKind.Parameter ||
+            (lastLocation.flags & NodeFlags.Synthesized) !== 0 ||
+            (lastLocation === getType(current) && isInParameter(result.valueDeclaration));
+        }
+      }
+      return useResult;
+    }
+    if (current instanceof ConditionalTypeNode) {
+      return lastLocation === (current as ConditionalTypeNode).trueType;
+    }
+    return true;
+  }
+
+  private hasInvalidPropertyInitializerRef(current: Node, name: string, meaning: SymbolFlags): boolean {
+    if (!isStatic(current)) {
+      const ctor = findConstructorDeclaration(current.parent!);
+      if (ctor !== undefined) {
+        const ctorLocals = getLocalsOf(ctor);
+        if (ctorLocals !== undefined && this.lookup(ctorLocals, name, meaning & SymbolFlags.Value) !== undefined)
+          return true;
+      }
+    }
+    return false;
+  }
+
+  private checkExtendsTypeParamConflict(
+    current: Node,
+    lastLocation: Node | undefined,
+    name: string,
+    meaning: SymbolFlags,
+    nameNotFoundMessage: DiagnosticMessage | undefined,
+    originalLocation: Node | undefined,
+  ): boolean {
+    const heritage = current.parent!;
+    if (
+      lastLocation === (current as ExpressionWithTypeArguments).expression &&
+      heritage instanceof HeritageClause &&
+      (heritage as HeritageClause).token === SyntaxKind.ExtendsKeyword
+    ) {
+      const container = (heritage as HeritageClause).parent!;
+      if (isClassLike(container)) {
+        const classSymbol = this.getSymbolOfDeclaration(container);
+        const found =
+          classSymbol === undefined
+            ? undefined
+            : this.lookup(classSymbol.members ?? emptyTable, name, meaning & SymbolFlags.Type);
+        if (found !== undefined) {
+          if (nameNotFoundMessage !== undefined)
+            this.error(
+              originalLocation!,
+              Diagnostics.Base_class_expressions_cannot_reference_class_type_parameters,
+              noArgs,
+            );
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private checkComputedPropTypeParamConflict(
+    current: Node,
+    name: string,
+    meaning: SymbolFlags,
+    nameNotFoundMessage: DiagnosticMessage | undefined,
+    originalLocation: Node | undefined,
+  ): boolean {
+    const grandparent = current.parent!.parent!;
+    if (isClassLike(grandparent) || grandparent.kind === SyntaxKind.InterfaceDeclaration) {
+      const containerSymbol = this.getSymbolOfDeclaration(grandparent);
+      const found =
+        containerSymbol === undefined
+          ? undefined
+          : this.lookup(containerSymbol.members ?? emptyTable, name, meaning & SymbolFlags.Type);
+      if (found !== undefined) {
+        if (nameNotFoundMessage !== undefined)
+          this.error(
+            originalLocation!,
+            Diagnostics.A_computed_property_name_cannot_reference_a_type_parameter_from_its_containing_type,
+            noArgs,
+          );
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private finishResolvePostLoop(
+    result: Symbol | undefined,
+    originalLocation: Node | undefined,
+    name: string,
+    meaning: SymbolFlags,
+    nameNotFoundMessage: DiagnosticMessage | undefined,
+    propertyWithInvalidInitializer: Node | undefined,
+    lastLocation: Node | undefined,
+    associatedDeclarationForContainingInitializerOrBindingName: Node | undefined,
+    withinDeferredContext: boolean,
+    pendingFlags: number,
+  ): Symbol | undefined {
     if (
       result === undefined &&
       originalLocation !== undefined &&

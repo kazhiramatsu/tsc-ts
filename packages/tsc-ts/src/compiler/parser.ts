@@ -536,7 +536,7 @@ export class Parser extends ScannerErrorReporter {
    */
   countedNodes: number;
   /** Start positions of parenthesized arrow function candidates that turned out not to be arrows. */
-  notParenthesizedArrow: Set<number>;
+  notParenthesizedArrow: Set<number> | undefined;
   /** Pairs of [start, end) statement indexes that may need reparsing for top-level await. */
   possibleAwaitSpans: number[];
   /** Nodes produced by JSDoc reparsing to insert before the current list element. */
@@ -614,7 +614,7 @@ export class Parser extends ScannerErrorReporter {
     this.identifierCount = 0;
     this.nodeCount = 0;
     this.countedNodes = 0;
-    this.notParenthesizedArrow = new Set<number>();
+    this.notParenthesizedArrow = undefined;
     this.possibleAwaitSpans = [];
     this.reparseList = [];
     this.reparseLists = [this.reparseList];
@@ -5135,9 +5135,9 @@ export class Parser extends ScannerErrorReporter {
 
   parsePossibleParenthesizedArrowFunctionExpression(allowReturnTypeInArrowFunction: boolean): Expression | undefined {
     const tokenPos = this.scanner.getTokenStart();
-    if (this.notParenthesizedArrow.has(tokenPos)) return undefined;
+    if (this.notParenthesizedArrow !== undefined && this.notParenthesizedArrow.has(tokenPos)) return undefined;
     const result = this.parseParenthesizedArrowFunctionExpression(false, allowReturnTypeInArrowFunction);
-    if (result === undefined) this.notParenthesizedArrow.add(tokenPos);
+    if (result === undefined) (this.notParenthesizedArrow ??= new Set<number>()).add(tokenPos);
     return result;
   }
 

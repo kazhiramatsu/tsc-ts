@@ -1381,8 +1381,8 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
   const positions = Atomics.load(schedule, 4);
   const ownerBase = plan !== undefined ? plan.layout.resolved : -1;
   const retireFlags = retirementAt(schedule) + 1;
-  const takerLimit = count >= 8 && count < 16 ? 1 : 0;
-  const stays = count >= 8 && count < 16;
+  const takerLimit = count >= 4 && count < 16 ? 1 : 0;
+  const stays = count >= 4 && count < 16;
   const sticky = count >= 16 || (count >= 8 && positions >= 24_000);
   let cursor = fastLocalityCursors.get(index);
   if (cursor === undefined) {
@@ -1427,28 +1427,16 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
       bestLane = v;
     }
   }
-  let overflowSteal = false;
   if (bestLane < 0) {
-    // Tail-drain fallback: every remaining non-empty lane already has its primary thief.
-    // Rather than retiring idle while straggler lanes finish, help drain the fullest lane
-    // from the back without displacing its primary thief's `takerOwner` slot.
-    for (let v = 0; v < count; v++) {
-      if (v === index) continue;
-      const left = takeable(v);
-      if (left > bestLeft) {
-        bestLeft = left;
-        bestLane = v;
-      }
-    }
-    if (bestLane < 0) {
-      leave();
-      Atomics.store(schedule, 1, 0);
-      return -1;
-    }
-    overflowSteal = true;
+    // Every remaining non-empty lane already has its own checker and its admitted primary thief
+    // (mirrors `tsc-rs` `shard.rs::next_fixture`); retiring avoids cold-cache stampedes on
+    // lanes that hold expensive private/library closures (e.g. zod in playwright, hono core).
+    leave();
+    Atomics.store(schedule, 1, 0);
+    return -1;
   }
   let from = bestLane;
-  if (!overflowSteal && (sticky || stays) && cursor.last >= 0 && cursor.last !== index) {
+  if ((sticky || stays) && cursor.last >= 0 && cursor.last !== index) {
     const last = cursor.last;
     if (admits(last)) {
       const lastLeft = takeable(last);
@@ -1457,10 +1445,8 @@ function takeFastLocalityPosition(schedule: Int32Array, index: number, plan: Sch
       }
     }
   }
-  if (!overflowSteal && (sticky || stays)) cursor.last = from;
-  if (overflowSteal) {
-    leave();
-  } else if (from !== cursor.lane) {
+  if (sticky || stays) cursor.last = from;
+  if (from !== cursor.lane) {
     leave();
     if (takerLimit > 0 && ownerBase >= 0 && Atomics.load(schedule, retireFlags + from) === 0) {
       Atomics.store(schedule, ownerBase + from, index);

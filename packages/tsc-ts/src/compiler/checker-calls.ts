@@ -826,7 +826,7 @@ function checkArgument(
   context: InferenceContext | undefined,
   checkMode: CheckMode,
 ): Type {
-  if (arg.kind === SyntaxKind.SyntheticExpression) return checkSyntheticExpression(c, arg as SyntheticExpression);
+  if (arg instanceof SyntheticExpression) return checkSyntheticExpression(c, arg);
   return checkExpressionWithContextualType(c, arg, paramType, context, checkMode);
 }
 
@@ -866,8 +866,8 @@ function getSpreadArgumentType(
     if (isSpreadArgument(arg)) {
       // A spread in the last position to a rest parameter: both are `...x` forms.
       const spreadType =
-        arg.kind === SyntaxKind.SyntheticExpression
-          ? (arg as SyntheticExpression).type
+        arg instanceof SyntheticExpression
+          ? arg.type
           : checkExpressionWithContextualType(c, (arg as SpreadElement).expression, restType, context, checkMode);
       if (isArrayLikeType(c, spreadType)) return getMutableArrayOrTupleType(c, spreadType);
       const errorNode = arg.kind === SyntaxKind.SpreadElement ? (arg as SpreadElement).expression : arg;
@@ -884,8 +884,8 @@ function getSpreadArgumentType(
     const arg = args.slots[args.start + i];
     if (isSpreadArgument(arg)) {
       const spreadType =
-        arg.kind === SyntaxKind.SyntheticExpression
-          ? (arg as SyntheticExpression).type
+        arg instanceof SyntheticExpression
+          ? arg.type
           : checkExpression(c, (arg as SpreadElement).expression);
       if (isArrayLikeType(c, spreadType)) {
         types.push(spreadType);

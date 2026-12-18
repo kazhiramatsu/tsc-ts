@@ -321,7 +321,7 @@ export function bindSourceFile(file: SourceFile): void {
   if (file.isBound) return;
   const binder = new Binder(file);
   binder.bind(file);
-  binder.bindDeferredExpandoAssignments(binder.expandoAssignments);
+  if (binder.expandoAssignments !== undefined) binder.bindDeferredExpandoAssignments(binder.expandoAssignments);
   file.symbolCount = binder.symbolCount;
   file.isBound = true;
 }
@@ -423,10 +423,10 @@ class Binder extends NodeVisitor {
   /** Whether the walk has reached the file's CommonJS module indicator. */
   seenCommonJSModuleIndicator: boolean;
   symbolCount: number;
-  readonly notConstEnumOnlyModules: Set<Symbol>;
-  readonly expandoAssignments: ExpandoAssignment[];
+  notConstEnumOnlyModules: Set<Symbol> | undefined;
+  expandoAssignments: ExpandoAssignment[] | undefined;
   /** For the module instance states of the file's module declarations (`getModuleInstanceState`). */
-  private readonly statementsByName: StatementsByName;
+  private statementsByName: StatementsByName | undefined;
   /** When lazily binding deferred `.d.ts` type members, redirect writes for `deferredContainer` to `deferredMembers`. */
   deferredContainer: Node | undefined = undefined;
   deferredMembers: SymbolTable | undefined = undefined;
@@ -457,9 +457,9 @@ class Binder extends NodeVisitor {
     this.inAssignmentPattern = false;
     this.seenParseError = false;
     this.symbolCount = 0;
-    this.notConstEnumOnlyModules = new Set<Symbol>();
-    this.expandoAssignments = [];
-    this.statementsByName = new StatementsByName();
+    this.notConstEnumOnlyModules = undefined;
+    this.expandoAssignments = undefined;
+    this.statementsByName = undefined;
   }
 
   visitNode(node: Node): boolean {
@@ -504,10 +504,15 @@ class Binder extends NodeVisitor {
     if (name !== InternalSymbolName.Missing) {
       let symbol = symbolTable.size !== 0 ? symbolTable.get(name) : undefined;
       if (symbol === undefined) {
-        symbol = this.newSymbol(SymbolFlags.None, name);
-        symbolTable.set(name, symbol);
-        this.addDeclarationToSymbol(symbol, node, includes);
+        symbol = this.newSymbol(includes, name);
         symbol.parent = parent;
+        symbolTable.set(name, symbol);
+        if ((includes & SymbolFlags.ConstEnumOnlyModule) === 0) {
+          setSymbol(node, symbol);
+          symbol.initFirstDeclaration(node, (includes & SymbolFlags.Value) !== 0);
+        } else {
+          this.addDeclarationToSymbol(symbol, node, includes);
+        }
         return symbol;
       }
       if ((symbol.flags & excludes) === 0 && (symbol.parent === undefined || symbol.parent === parent)) {
@@ -847,7 +852,7 @@ class Binder extends NodeVisitor {
       (symbol.flags & (SymbolFlags.Function | SymbolFlags.Class | SymbolFlags.RegularEnum)) !== 0
     ) {
       symbol.flags &= ~SymbolFlags.ConstEnumOnlyModule;
-      this.notConstEnumOnlyModules.add(symbol);
+      (this.notConstEnumOnlyModules ??= new Set<Symbol>()).add(symbol);
     }
     if ((symbolFlags & SymbolFlags.Value) !== 0) setValueDeclaration(symbol, node);
   }
@@ -856,7 +861,12 @@ class Binder extends NodeVisitor {
     const symbol = this.newSymbol(symbolFlags, name);
     if ((symbolFlags & (SymbolFlags.EnumMember | SymbolFlags.ClassMember)) !== 0)
       symbol.parent = getSymbol(this.container);
-    this.addDeclarationToSymbol(symbol, node, symbolFlags);
+    if ((symbolFlags & SymbolFlags.ConstEnumOnlyModule) === 0) {
+      setSymbol(node, symbol);
+      symbol.initFirstDeclaration(node, (symbolFlags & SymbolFlags.Value) !== 0);
+    } else {
+      this.addDeclarationToSymbol(symbol, node, symbolFlags);
+    }
     return symbol;
   }
 
@@ -2152,16 +2162,16 @@ class Binder extends NodeVisitor {
     const constEnumOnlyModule =
       (symbol.flags & (SymbolFlags.Function | SymbolFlags.Class | SymbolFlags.RegularEnum)) === 0 &&
       state === ModuleInstanceState.ConstEnumOnly &&
-      !this.notConstEnumOnlyModules.has(symbol);
+      (this.notConstEnumOnlyModules === undefined || !this.notConstEnumOnlyModules.has(symbol));
     if (constEnumOnlyModule) symbol.flags |= SymbolFlags.ConstEnumOnlyModule;
     else {
       symbol.flags &= ~SymbolFlags.ConstEnumOnlyModule;
-      this.notConstEnumOnlyModules.add(symbol);
+      (this.notConstEnumOnlyModules ??= new Set<Symbol>()).add(symbol);
     }
   }
 
   declareModuleSymbol(node: ModuleDeclaration): ModuleInstanceState {
-    const state = getModuleInstanceState(node, this.statementsByName);
+    const state = getModuleInstanceState(node, (this.statementsByName ??= new StatementsByName()));
     const instantiated = state !== ModuleInstanceState.NonInstantiated;
     this.declareSymbolAndAddToSymbolTable(
       node,
@@ -2431,7 +2441,7 @@ class Binder extends NodeVisitor {
   }
 
   bindExpandoPropertyAssignment(node: Node): void {
-    this.expandoAssignments.push(new ExpandoAssignment(node, this.container, this.blockScopeContainer));
+    (this.expandoAssignments ??= []).push(new ExpandoAssignment(node, this.container, this.blockScopeContainer));
   }
 
   bindDeferredExpandoAssignments(assignments: readonly ExpandoAssignment[]): void {

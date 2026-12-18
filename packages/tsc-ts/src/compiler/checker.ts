@@ -422,6 +422,8 @@ export class Checker implements TypeChecking {
   readonly isolatedModules: boolean;
   readonly preserveConstEnums: boolean;
   readonly noUncheckedIndexedAccess: boolean;
+  /** True when `noUnusedLocals` or `noUnusedParameters` is enabled in compiler options. */
+  readonly checkUnused: boolean;
   /** Cached `--fast` flag to avoid repeated module-global loads on hot checker paths. */
   readonly fastMode = isFastMode();
   /** Member names of Function/CallableFunction/NewableFunction/Object once all four have MembersResolved. */
@@ -499,14 +501,12 @@ export class Checker implements TypeChecking {
    * so far; null where a list repeats a name.
    */
   readonly propertyListIndexes = new Map<Symbol[], PropertyListIndex | number | null>();
-  // Types, targets and mappers of symbols keep a slot per id: they are dense enough, and read on hot
-  // paths. The other symbol columns, which most symbols leave empty, keep only their values
-  // (CompactLinkTable).
+  // Symbol types, targets and mappers keep a dense 64-slot (512B) page per id: they are read on hot paths.
   /** The type of a value symbol. */
   readonly symbolTypes = new LinkTable<Type>();
-  /** For instantiated and synthetic symbols, the symbol they come from. */
+  /** For non-InstantiatedSymbol synthetic/mapped symbols, the symbol they come from. */
   readonly symbolTargets = new LinkTable<Symbol>();
-  /** The mapper of an instantiated symbol or a mapped type property. */
+  /** The mapper of a mapped-type or non-InstantiatedSymbol property. */
   readonly symbolMappers = new LinkTable<TypeMapper>();
   /** The literal type of a property name. */
   readonly symbolNameTypes = new CompactLinkTable<Type>();
@@ -855,6 +855,9 @@ export class Checker implements TypeChecking {
   sharedFlowDirtyCount = 0;
   /** Exact per-checker flow memo (`FlowMemoEntry`, checker-narrowing.ts): empty until first use. */
   readonly flowMemo: FlowMemoEntry[] = [];
+  /** 256-slot L1-hot direct-mapped front cache for `getEffectsSignature(c, node)`. */
+  readonly recentEffectIds = new Int32Array(256);
+  readonly recentEffectSigs: (Signature | undefined)[] = createEmptyRecentEffects();
   /** Generation of the in-place `sharedFlow*` and `memoCache*` slabs referenced by `flowMemo`. */
   flowMemoGen = 1;
   /**
@@ -981,6 +984,7 @@ export class Checker implements TypeChecking {
     this.isolatedModules = getIsolatedModules(options);
     this.preserveConstEnums = shouldPreserveConstEnums(options);
     this.noUncheckedIndexedAccess = options.noUncheckedIndexedAccess === true;
+    this.checkUnused = options.noUnusedLocals === true || options.noUnusedParameters === true;
 
     this.undefinedSymbol = this.newSymbol(SymbolFlags.Property, 'undefined');
     this.argumentsSymbol = this.newSymbol(SymbolFlags.Property, 'arguments');
@@ -1543,11 +1547,20 @@ export function disposeChecker(c: Checker): void {
   c.memoCacheNodes.length = 0;
   c.memoCacheTypes.length = 0;
   c.memoCacheCount = 0;
+  c.recentEffectIds.fill(0);
+  const recentSigs = c.recentEffectSigs;
+  for (let i = 0; i < recentSigs.length; i = (i + 1) | 0) recentSigs[i] = undefined;
   c.relationComparers = [];
   c.inferenceCaches.unstartedInferences.clear();
   c.inferenceCaches.longInferTargets.clear();
   c.inferenceCaches.fastInferMemo = undefined;
   c.inferenceCaches.freeStates.length = 0;
+}
+
+function createEmptyRecentEffects(): (Signature | undefined)[] {
+  const arr = new Array<Signature | undefined>(256);
+  for (let i = 0; i < 256; i = (i + 1) | 0) arr[i] = undefined;
+  return arr;
 }
 
 export const enum VarianceReporting {

@@ -81,14 +81,15 @@ export function getRootDeclaration(node: Node): Node {
 export function getCombinedModifierFlags(node: Node): ModifierFlags {
   // Locals stay non-optional: native builds box a `Node | undefined` local at every assignment.
   let current = getRootDeclaration(node);
-  let flags = getModifierFlags(current);
+  let flags = ModifierFlags.None;
   if (current.kind === SyntaxKind.VariableDeclaration) {
     const parent = current.parent;
     if (parent === undefined) return flags;
     current = parent;
+  } else if (current.kind !== SyntaxKind.VariableDeclarationList) {
+    flags = getModifierFlags(current);
   }
   if (current.kind === SyntaxKind.VariableDeclarationList) {
-    flags |= getModifierFlags(current);
     const parent = current.parent;
     if (parent === undefined) return flags;
     current = parent;

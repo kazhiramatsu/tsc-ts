@@ -3,7 +3,9 @@ import { resolvedReturnTypeOf } from './side-state.js';
 import {
   type ArrayLiteralExpression,
   type BinaryExpression,
+  type CallExpression,
   type ConditionalExpression,
+  type NewExpression,
   type Node,
   type ParameterDeclaration,
   type PropertyAssignment,
@@ -319,21 +321,10 @@ function isCheckedWithoutContextualTypeSlow(node: Node, parent: Node): boolean {
       // Only the initializer is contextually typed by the declaration.
       return getInitializer(parent) !== node;
     case SyntaxKind.CallExpression:
-    case SyntaxKind.NewExpression: {
       // Only the arguments are contextually typed by the parameters; the callee is not.
-      const args = getArguments(parent);
-      if (args !== undefined) {
-        for (
-          let childIndex = 0, childList = args, childEnd = childList.length | 0;
-          childIndex < childEnd;
-          childIndex++
-        ) {
-          const arg = childList.slots[childList.start + childIndex]!;
-          if (arg === node) return false;
-        }
-      }
-      return true;
-    }
+      return (parent as CallExpression).expression === node;
+    case SyntaxKind.NewExpression:
+      return (parent as NewExpression).expression === node;
     case SyntaxKind.ObjectLiteralExpression:
       // Only a method takes the property's contextual type.
       return node.kind !== SyntaxKind.MethodDeclaration;
