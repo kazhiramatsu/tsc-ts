@@ -149,6 +149,13 @@ export function getTypeOfSymbol(c: Checker, symbol: Symbol): Type {
     if (sharing.computing === symbol) sharing.computing = undefined;
     else return threadTypeOfSymbol(c, symbol);
   }
+  // Every kind below starts by returning the type `symbolTypes` has for the symbol: asked here once, for
+  // a symbol that has its id (one without an id has no type yet, and gets its id where it did).
+  const id = symbol.id;
+  if (id !== 0) {
+    const cached = c.symbolTypes.get(id);
+    if (cached !== undefined) return cached;
+  }
   const checkFlags = symbol.checkFlags;
   if ((checkFlags & CheckFlags.DeferredType) !== 0) return getTypeOfSymbolWithDeferredType(c, symbol);
   if ((checkFlags & CheckFlags.Instantiated) !== 0) return getTypeOfInstantiatedSymbol(c, symbol);
