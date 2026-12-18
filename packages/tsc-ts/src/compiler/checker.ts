@@ -499,11 +499,9 @@ export class Checker implements TypeChecking {
   readonly resolvedSignatures = new CompactLinkTable<Signature>();
   /** Merged symbols, indexed by the id of the symbol merged into them. */
   mergedSymbols: Map<number, Symbol>;
-  /**
-   * The ids that `mergedSymbols` has, or had: most symbols are merged into none, and `getMergedSymbol`
-   * finds that here without probing the map.
-   */
-  readonly mergedSymbolIds = new PagedIdSet();
+  /** Direct lookups share the program's pages until the first local merge. */
+  mergedSymbolIndex: LinkTable<Symbol>;
+  maxMergedSymbolId = 0;
   /** Globals merged from the default libraries, shared with other checkers. */
   libGlobals: LibGlobals | undefined;
   /** The program's globals and module augmentations as another checker merged them, shared with it. */
@@ -909,8 +907,16 @@ export class Checker implements TypeChecking {
       for (let i = 0; i < this.files.length; i++) index.set(this.files[i]!, i);
       this.fileIndex = index;
     }
-    // PagedIdSet uses typed arrays, which stay local to a checker.
-    for (const id of this.mergedSymbols.keys()) this.mergedSymbolIds.add(id);
+    if (merged !== undefined) {
+      this.mergedSymbolIndex = merged.symbolIndex;
+      this.maxMergedSymbolId = merged.maxMergedSymbolId;
+    } else {
+      this.mergedSymbolIndex = new LinkTable<Symbol>();
+      for (const [id, target] of this.mergedSymbols) {
+        this.mergedSymbolIndex.set(id, target);
+        if (id > this.maxMergedSymbolId) this.maxMergedSymbolId = id;
+      }
+    }
     this.globalThisSymbol = this.newSymbol(SymbolFlags.Module, 'globalThis');
     this.globalThisSymbol.checkFlags = CheckFlags.Readonly;
     this.globalThisSymbol.exports = this.globals;
@@ -1278,7 +1284,7 @@ export function disposeChecker(c: Checker): void {
     if (c.mergedGlobals === undefined || c.mergedSymbols !== c.mergedGlobals.mergedSymbols) c.mergedSymbols.clear();
     c.globals.clear();
   }
-  c.mergedSymbolIds.clear();
+  if (c.mergedGlobals === undefined || c.mergedSymbolIndex !== c.mergedGlobals.symbolIndex) c.mergedSymbolIndex.clear();
   c.sharedSymbolCopies.clear();
   c.memberPositionsInLists.clear();
   c.memberNamesOfLists.clear();

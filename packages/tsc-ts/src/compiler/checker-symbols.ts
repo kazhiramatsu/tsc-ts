@@ -48,6 +48,7 @@ import {
   isStatic,
 } from './binder-utilities.js';
 import { type Diagnostic, type DiagnosticMessage, Diagnostics, compareDiagnostics } from './diagnostics.js';
+import { LinkTable } from './link-tables.js';
 import { NameResolver } from './name-resolver.js';
 import { SyntaxKind } from './syntax-kind.js';
 import { type Checker, createDiagnosticForNode } from './checker.js';
@@ -889,6 +890,8 @@ export class LibGlobals {
 export class MergedGlobals {
   /** Stable for this program, including the exact order of its libraries. */
   readonly fileIndex: ReadonlyMap<SourceFile, number>;
+  readonly symbolIndex: LinkTable<Symbol>;
+  readonly maxMergedSymbolId: number;
   readonly globals: SymbolTable;
   readonly mergedSymbols: Map<number, Symbol>;
   readonly ambientModuleSymbols: Symbol[];
@@ -904,6 +907,8 @@ export class MergedGlobals {
 
   constructor(c: Checker) {
     this.fileIndex = c.fileIndex;
+    this.symbolIndex = c.mergedSymbolIndex;
+    this.maxMergedSymbolId = c.maxMergedSymbolId;
     this.globals = new Map(c.globals);
     // Each checker sets its own `globalThis` and `undefined`, in the same places in the table.
     this.globals.set(c.globalThisSymbol.name, new Symbol(SymbolFlags.None, 'globalThis'));
@@ -1019,13 +1024,20 @@ function setMergedSymbol(c: Checker, id: number, target: Symbol): void {
   if (c.mergedSymbolChanges !== undefined) c.mergedSymbolChanges.set(c.mergedSymbols, id, target);
   else {
     // Copy only on the first write by a worker. The main checker's map is
-    // separate from the published one. Each checker has its own id bitmap.
+    // separate from the published one.
     if (c.mergedGlobals !== undefined && c.mergedSymbols === c.mergedGlobals.mergedSymbols) {
       c.mergedSymbols = new Map(c.mergedSymbols);
     }
     c.mergedSymbols.set(id, target);
   }
-  c.mergedSymbolIds.add(id);
+  if (id > c.maxMergedSymbolId) c.maxMergedSymbolId = id;
+  // The publishing checker shares the index too, even when it borrowed
+  // the map from the default libraries. Its changes still go in the log.
+  if (c.mergedGlobals !== undefined && c.mergedSymbolIndex === c.mergedGlobals.symbolIndex) {
+    const local = new LinkTable<Symbol>();
+    for (const [key, value] of c.mergedSymbols) local.set(key, value);
+    c.mergedSymbolIndex = local;
+  } else c.mergedSymbolIndex.set(id, target);
 }
 
 /** Merges script locals into globals; ambient modules and augmentations wait for global types. */
@@ -1415,11 +1427,7 @@ function recordMergedSymbol(c: Checker, target: Symbol, source: Symbol): void {
 
 export function getMergedSymbol(c: Checker, symbol: Symbol): Symbol {
   const id = symbol.id;
-  if (id !== 0 && c.mergedSymbolIds.has(id)) {
-    const merged = c.mergedSymbols.get(id);
-    if (merged !== undefined) return merged;
-  }
-  return symbol;
+  return id === 0 || id > c.maxMergedSymbolId ? symbol : c.mergedSymbolIndex.get(id) ?? symbol;
 }
 
 export function getParentOfSymbol(c: Checker, symbol: Symbol): Symbol | undefined {
