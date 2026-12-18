@@ -1991,7 +1991,7 @@ export function createUnionOrIntersectionProperty(
   let propFlags = SymbolFlags.None;
   let singleProp: Symbol | undefined;
   let propSet: Symbol[] | undefined;
-  const indexTypes: Type[] = [];
+  let indexTypes: Type[] | undefined;
   const isUnion = (containingType.flags & TypeFlags.Union) !== 0;
   // Flags propagated when present in every constituent.
   let checkFlags = isUnion ? CheckFlags.None : CheckFlags.Readonly;
@@ -2049,9 +2049,11 @@ export function createUnionOrIntersectionProperty(
       if (indexInfo !== undefined) {
         propFlags = (propFlags & ~SymbolFlags.Accessor) | SymbolFlags.Property;
         checkFlags |= CheckFlags.WritePartial | (indexInfo.isReadonly ? CheckFlags.Readonly : 0);
+        if (indexTypes === undefined) indexTypes = [];
         indexTypes.push(isTupleType(t) ? (getRestTypeOfTupleType(c, t) ?? c.undefinedType) : indexInfo.valueType);
       } else if (isObjectLiteralType(t) && (t.objectFlags & ObjectFlags.ContainsSpread) === 0) {
         checkFlags |= CheckFlags.WritePartial;
+        if (indexTypes === undefined) indexTypes = [];
         indexTypes.push(c.undefinedType);
       } else checkFlags |= CheckFlags.ReadPartial;
     }
@@ -2076,7 +2078,7 @@ export function createUnionOrIntersectionProperty(
       checkFlags &= ~(CheckFlags.ContainsWritePublic | CheckFlags.ContainsWriteProtected);
     else if ((checkFlags & CheckFlags.ContainsWriteProtected) !== 0) checkFlags &= ~CheckFlags.ContainsWritePublic;
   }
-  if (propSet === undefined && (checkFlags & CheckFlags.ReadPartial) === 0 && indexTypes.length === 0) {
+  if (propSet === undefined && (checkFlags & CheckFlags.ReadPartial) === 0 && indexTypes === undefined) {
     if (!mergedInstantiations) return singleProp;
     // Merged instantiations get a clone without a union parent, so `Array<T>.length` prints as such.
     let singlePropType: Type | undefined;
@@ -2122,7 +2124,7 @@ export function createUnionOrIntersectionProperty(
     if ((t.flags & TypeFlags.Never) !== 0 && t !== c.uniqueLiteralType) checkFlags |= CheckFlags.HasNeverType;
     propTypes.push(t);
   }
-  for (const t of indexTypes) propTypes.push(t);
+  if (indexTypes !== undefined) for (const t of indexTypes) propTypes.push(t);
   const result = c.newSymbolWithCheckFlags(propFlags | optionalFlag, name, checkFlags | syntheticFlag);
   setDeclarations(result, declarations);
   if (!hasNonUniformValueDeclaration && firstValueDeclaration !== undefined) {
@@ -2399,9 +2401,12 @@ export function getTypeWithThisArgument(
     const typeArguments = getTypeArguments(c, t);
     const count = typeArguments.length;
     if (target.typeParameterCount() !== count) return t;
-    const withThis: Type[] = [];
-    for (let i = 0; i < count; i++) withThis.push(typeArguments[i]!);
-    withThis.push(thisArgument ?? target.thisType!);
+    const receiver = thisArgument ?? target.thisType!;
+    if (count === 0) return createTypeReference(c, target, [receiver]);
+    if (count === 1) return createTypeReference(c, target, [typeArguments[0]!, receiver]);
+    const withThis = new Array<Type>(count + 1);
+    for (let i = 0; i < count; i++) withThis[i] = typeArguments[i]!;
+    withThis[count] = receiver;
     return createTypeReference(c, target, withThis);
   }
   if ((t.flags & TypeFlags.Intersection) !== 0) {

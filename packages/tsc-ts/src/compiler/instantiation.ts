@@ -782,6 +782,8 @@ export function instantiateTypes(c: Checker, types: Type[], mapper: TypeMapper |
   for (let i = 0; i < types.length; i++) {
     const mapped = instantiateType(c, types[i]!, mapper);
     if (mapped !== types[i]!) {
+      if (types.length === 1) return [mapped];
+      if (types.length === 2) return i === 0 ? [mapped, instantiateType(c, types[1]!, mapper)] : [types[0]!, mapped];
       const result: Type[] = [];
       for (let j = 0; j < i; j++) result.push(types[j]!);
       result.push(mapped);

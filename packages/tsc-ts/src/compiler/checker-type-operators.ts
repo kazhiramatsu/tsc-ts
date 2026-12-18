@@ -2036,12 +2036,16 @@ export function getConditionalTypeInstantiation(
 ): Type {
   const root = t.root;
   if (root.outerTypeParameters.length === 0) return t;
-  const typeArguments: Type[] = [];
+  const typeArguments = c.freeTypeLists.pop() ?? [];
   for (const tp of root.outerTypeParameters) typeArguments.push(mapper.map(tp));
   const tag = forConstraint ? 1 : 0;
   const hash = typeListHash(typeArguments, alias, tag);
   let result = root.instantiations.get(hash, typeArguments, alias, tag);
-  if (result === undefined) {
+  if (result !== undefined) {
+    typeArguments.length = 0;
+    c.freeTypeLists.push(typeArguments);
+  } else {
+    // The mapper and the cache now own this list.
     const newMapper = newTypeMapper(root.outerTypeParameters, typeArguments);
     const checkType = root.checkType;
     const distributionType = root.isDistributive ? getReducedType(c, getMappedType(checkType, newMapper)) : undefined;
