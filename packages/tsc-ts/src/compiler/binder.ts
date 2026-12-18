@@ -504,6 +504,30 @@ class Binder extends NodeVisitor {
     includes: SymbolFlags,
     excludes: SymbolFlags,
   ): Symbol {
+    let name: string;
+    if (parent !== undefined) {
+      const isDefaultExport =
+        hasSyntacticModifier(node, ModifierFlags.Default) ||
+        (node.kind === SyntaxKind.ExportSpecifier && moduleExportNameIsDefault(getName(node)!));
+      name = isDefaultExport ? InternalSymbolName.Default : this.getDeclarationName(node);
+    } else {
+      name = this.getDeclarationName(node);
+    }
+    if (name !== InternalSymbolName.Missing) {
+      let symbol = symbolTable.size !== 0 ? symbolTable.get(name) : undefined;
+      if (symbol === undefined) {
+        symbol = this.newSymbol(SymbolFlags.None, name);
+        symbolTable.set(name, symbol);
+        this.addDeclarationToSymbol(symbol, node, includes);
+        symbol.parent = parent;
+        return symbol;
+      }
+      if ((symbol.flags & excludes) === 0 && (symbol.parent === undefined || symbol.parent === parent)) {
+        this.addDeclarationToSymbol(symbol, node, includes);
+        if (symbol.parent === undefined) symbol.parent = parent;
+        return symbol;
+      }
+    }
     return this.declareSymbolEx(symbolTable, parent, node, includes, excludes, false, false);
   }
 
@@ -1484,8 +1508,16 @@ class Binder extends NodeVisitor {
   addAntecedent(label: FlowNode, antecedent: FlowNode): void {
     if ((antecedent.flags & FlowFlags.Unreachable) !== 0) return;
     const antecedents = label.antecedents;
-    if (antecedents === undefined) label.antecedents = [antecedent];
-    else {
+    if (antecedents === undefined) {
+      const first = label.antecedent;
+      if (first === undefined) {
+        label.antecedent = antecedent;
+      } else {
+        if (first === antecedent) return;
+        label.antecedents = [first, antecedent];
+        label.antecedent = undefined;
+      }
+    } else {
       if (antecedents.indexOf(antecedent) >= 0) return;
       antecedents.push(antecedent);
     }
@@ -1494,10 +1526,8 @@ class Binder extends NodeVisitor {
 
   /** The label, its only antecedent, or unreachable if it has none. */
   finishFlowLabel(label: FlowNode): FlowNode {
-    const antecedents = label.antecedents;
-    if (antecedents === undefined) return this.unreachableFlow;
-    if (antecedents.length === 1) return antecedents[0]!;
-    return label;
+    if (label.antecedents !== undefined) return label;
+    return label.antecedent ?? this.unreachableFlow;
   }
 
   setContinueTarget(node: Node, target: FlowNode): FlowNode {
@@ -1732,10 +1762,13 @@ class Binder extends NodeVisitor {
     // them, and by exceptions in them. Analysis that starts past the finally block only considers
     // normal completion, and returns from an IIFE only the returns, so ReduceLabel nodes give the
     // finally label a reduced set of antecedents for those paths.
+    const normalAntecedents = labelAntecedents(normalExitLabel);
+    const exceptionAntecedents = labelAntecedents(exceptionLabel);
+    const returnAntecedents = labelAntecedents(returnLabel);
     const finallyLabel = this.createBranchLabel();
     finallyLabel.antecedents = combineFlowLists(
-      normalExitLabel.antecedents,
-      combineFlowLists(exceptionLabel.antecedents, returnLabel.antecedents),
+      normalAntecedents,
+      combineFlowLists(exceptionAntecedents, returnAntecedents),
     );
     this.currentFlow = finallyLabel;
     this.bind(node.finallyBlock);
@@ -1745,21 +1778,21 @@ class Binder extends NodeVisitor {
       return;
     }
     // Returns in the try or catch block of an IIFE continue through the finally block.
-    if (this.currentReturnTarget !== undefined && returnLabel.antecedents !== undefined)
+    if (this.currentReturnTarget !== undefined && returnAntecedents !== undefined)
       this.addAntecedent(
         this.currentReturnTarget,
-        new FlowReduceLabel(finallyLabel, returnLabel.antecedents, this.currentFlow),
+        new FlowReduceLabel(finallyLabel, returnAntecedents, this.currentFlow),
       );
     // So do exceptions, to an enclosing try statement.
-    if (this.currentExceptionTarget !== undefined && exceptionLabel.antecedents !== undefined)
+    if (this.currentExceptionTarget !== undefined && exceptionAntecedents !== undefined)
       this.addAntecedent(
         this.currentExceptionTarget,
-        new FlowReduceLabel(finallyLabel, exceptionLabel.antecedents, this.currentFlow),
+        new FlowReduceLabel(finallyLabel, exceptionAntecedents, this.currentFlow),
       );
     // `try { return 1; } finally { … }` ends unreachable.
     this.currentFlow =
-      normalExitLabel.antecedents !== undefined
-        ? new FlowReduceLabel(finallyLabel, normalExitLabel.antecedents, this.currentFlow)
+      normalAntecedents !== undefined
+        ? new FlowReduceLabel(finallyLabel, normalAntecedents, this.currentFlow)
         : this.unreachableFlow;
   }
 
@@ -2697,6 +2730,12 @@ function getInitializerSymbol(symbol: Symbol | undefined): Symbol | undefined {
 function setFlowNodeReferenced(flow: FlowNode): void {
   // Referenced on first use, Shared after that.
   flow.flags |= (flow.flags & FlowFlags.Referenced) === 0 ? FlowFlags.Referenced : FlowFlags.Shared;
+}
+
+function labelAntecedents(label: FlowNode): FlowNode[] | undefined {
+  if (label.antecedents !== undefined) return label.antecedents;
+  const single = label.antecedent;
+  return single !== undefined ? [single] : undefined;
 }
 
 function combineFlowLists(head: FlowNode[] | undefined, tail: FlowNode[] | undefined): FlowNode[] | undefined {

@@ -157,7 +157,7 @@ import { Scanner, ScannerErrorReporter, skipTrivia, tokenToString } from './scan
 import { typeToString } from './type-printer.js';
 import type { ScriptTarget as LanguageTarget } from './types.js';
 import { SyntaxKind } from './syntax-kind.js';
-import { getDeclarations, SymbolFlags } from './symbol.js';
+import { declarationAt, declarationCount, SymbolFlags } from './symbol.js';
 
 /** Runs the grammar checks of every node of `file`. */
 export function checkGrammarSourceFile(c: Checker, file: SourceFile): void {
@@ -1453,8 +1453,11 @@ function getFirstAccessorOfPair(c: Checker, node: Node): Node {
   const symbol = getSymbolOfDeclaration(c, node);
   if (symbol === undefined) return node;
   const otherKind = node.kind === SyntaxKind.GetAccessor ? SyntaxKind.SetAccessor : SyntaxKind.GetAccessor;
-  for (const declaration of getDeclarations(symbol))
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) {
+    const declaration = declarationAt(symbol, i);
     if (declaration.kind === otherKind && declaration.pos < node.pos) return declaration;
+  }
   return node;
 }
 

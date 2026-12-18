@@ -53,7 +53,7 @@ import { getJSDoc } from './parser.js';
 import { isAssignmentOperator, isLeftHandSideExpression, isStringLiteralLike, nodeIsMissing } from './ast-utilities.js';
 import { Scanner, computeLineOfPosition, skipTrivia } from './scanner.js';
 import { SyntaxKind } from './syntax-kind.js';
-import { getDeclarations, InternalSymbolName, type Symbol } from './symbol.js';
+import { declarationAt, declarationCount, InternalSymbolName, type Symbol } from './symbol.js';
 
 // Modifiers and flags
 
@@ -1013,7 +1013,11 @@ export function moduleExportNameIsDefault(node: Node): boolean {
 }
 
 export function getDeclarationOfKind(symbol: Symbol, kind: SyntaxKind): Node | undefined {
-  for (const declaration of getDeclarations(symbol)) if (declaration.kind === kind) return declaration;
+  const n = declarationCount(symbol);
+  for (let i = 0; i < n; i++) {
+    const declaration = declarationAt(symbol, i);
+    if (declaration.kind === kind) return declaration;
+  }
   return undefined;
 }
 

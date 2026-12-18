@@ -1968,6 +1968,7 @@ function planLocalityStaticSchedule(
   checked: CheckedProgram,
   count: number,
   checkedOrder: readonly number[],
+  costs: CheckCosts | undefined,
 ): CheckPlan {
   const ranges: number[] = [];
   if (count <= 1 || checkedOrder.length === 0) {
@@ -1983,15 +1984,30 @@ function planLocalityStaticSchedule(
     members[association.checkers[i]!]!.push(i);
   }
   const len = textLengths(checked.program);
-  let totalLen = 0;
-  for (let k = 0; k < checkedOrder.length; k++) totalLen += len[checkedOrder[k]!]!;
-  // Only genuinely heavy tail-risk files move ahead of program order: at least 1/200 of an average
-  // checker's share (tsrs's tuning for 10k-file repos) and at least 2.5x the average file size
-  // so small/medium repos keep ~93% of files in cache-warm directory/program order.
-  const heavyThreshold = Math.max(totalLen / (count * 200), (totalLen * 2.5) / checkedOrder.length);
-  // On small projects (e.g. hono), put the heaviest file's bucket on c0 (first worker / P-core);
+  const smallProject = checkedOrder.length < 250;
+  const fileCost = costs !== undefined ? costs.cost : len;
+  const fileImp = costs !== undefined ? costs.imports : undefined;
+  const weight: number[] = [];
+  for (let i = 0; i < len.length; i++) weight.push(0);
+  let totalW = 0;
+  for (let k = 0; k < checkedOrder.length; k++) {
+    const idx = checkedOrder[k]!;
+    let w = fileCost[idx]!;
+    if (smallProject && fileImp !== undefined) {
+      const imps = fileImp[idx];
+      if (imps !== undefined) {
+        for (let j = 0; j < imps.length; j++) w += 0.5 * len[imps[j]!]!;
+      }
+    }
+    weight[idx] = w;
+    totalW += w;
+  }
+  // Move truly heavy and tail-risk files (>= 2.0x avg cost) ahead of program order within each warm
+  // directory bucket without disturbing directory locality of normal files.
+  const heavyThreshold = Math.max(totalW / (count * 200), (totalW * 2.0) / checkedOrder.length);
+  // On small projects (e.g. hono), put the heaviest file's bucket on c0 (main thread / P-core);
   // larger projects keep localityCheckerAssociation's order to preserve exact diagnostic parity.
-  if (checkedOrder.length < 250) {
+  if (smallProject) {
     const bucketOrder: number[] = [];
     const bucketMax: number[] = [];
     const bucketSum: number[] = [];
@@ -2001,7 +2017,7 @@ function planLocalityStaticSchedule(
       let sm = 0;
       const list = members[c]!;
       for (let k = 0; k < list.length; k++) {
-        const v = len[list[k]!]!;
+        const v = weight[list[k]!]!;
         if (v > mx) mx = v;
         sm += v;
       }
@@ -2022,10 +2038,10 @@ function planLocalityStaticSchedule(
       const light: number[] = [];
       for (let k = 0; k < list.length; k++) {
         const idx = list[k]!;
-        if (len[idx]! > heavyThreshold) heavy.push(idx);
+        if (weight[idx]! > heavyThreshold) heavy.push(idx);
         else light.push(idx);
       }
-      if (heavy.length > 1) heavy.sort((a, b) => len[b]! - len[a]! || a - b);
+      if (heavy.length > 1) heavy.sort((a, b) => weight[b]! - weight[a]! || a - b);
       if (light.length > 1) light.sort((a, b) => a - b);
       for (let k = 0; k < heavy.length; k++) order.push(heavy[k]!);
       for (let k = 0; k < light.length; k++) order.push(light[k]!);
@@ -3168,7 +3184,12 @@ export function startParallelCheck(
   const helped = dynamicCheck && checking && helpsRanges && hostTakesHelp();
   const planFixed = (checkers: number): CheckPlan =>
     useFastLocality
-      ? planLocalityStaticSchedule(checked, checkers, checkedOrder)
+      ? planLocalityStaticSchedule(
+          checked,
+          checkers,
+          checkedOrder,
+          checkers > 1 && checkedOrder.length > 0 ? costOf() : undefined,
+        )
       : planStaticSchedule(
           checked,
           checkers,
@@ -3680,8 +3701,8 @@ export function startParallelCheck(
   if (spawnOrder.length > 4 && plan.ranges.length >= 2 * count && checkedOrder.length < 600) {
     const smallProject = checkedOrder.length < 250;
     const cInfo = smallProject ? costOf() : costs;
+    const len = smallProject ? textLengths(checked.program) : undefined;
     const fileCost = cInfo !== undefined ? cInfo.cost : textLengths(checked.program);
-    const fileLen = cInfo !== undefined ? cInfo.libraryCost : undefined;
     const fileImp = cInfo !== undefined ? cInfo.imports : undefined;
     const bMax: number[] = [];
     const bSum: number[] = [];
@@ -3694,10 +3715,10 @@ export function startParallelCheck(
         const idx = order[p]!;
         if (idx < 0) continue;
         let w = fileCost[idx]!;
-        if (smallProject && fileImp !== undefined && fileLen !== undefined) {
+        if (smallProject && fileImp !== undefined && len !== undefined) {
           const imps = fileImp[idx];
           if (imps !== undefined) {
-            for (let k = 0; k < imps.length; k++) w += 0.5 * fileLen[imps[k]!]!;
+            for (let k = 0; k < imps.length; k++) w += 0.5 * len[imps[k]!]!;
           }
         }
         if (w > mx) mx = w;

@@ -4302,10 +4302,14 @@ export class Parser extends ScannerErrorReporter {
         if (k === 0) {
           hasContent = true;
           i = (i + 1) | 0;
-          while (i < len) {
-            const c2 = chars[i]! | 0;
-            if (c2 >= 128 || (table[c2]! | 0) > 1) break;
-            i = (i + 1) | 0;
+          if (isDeferredIdentChar(ch)) {
+            while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
+          } else {
+            while (i < len) {
+              const c2 = chars[i]! | 0;
+              if (c2 >= 128 || (table[c2]! | 0) > 1) break;
+              i = (i + 1) | 0;
+            }
           }
           continue;
         }
@@ -4397,6 +4401,7 @@ export class Parser extends ScannerErrorReporter {
             continue;
           }
           i = (i + 1) | 0;
+          while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
           continue;
         }
         // k === 8: 'i' -> check 'infer' or 'import('
@@ -4433,6 +4438,7 @@ export class Parser extends ScannerErrorReporter {
           continue;
         }
         i = (i + 1) | 0;
+        while (i < len && isDeferredIdentChar(chars[i]! | 0)) i = (i + 1) | 0;
       } else {
         if (ch !== 0xa0) hasContent = true;
         i = (i + 1) | 0;

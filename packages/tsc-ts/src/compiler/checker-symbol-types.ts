@@ -145,13 +145,27 @@ import {
 
 export function getTypeOfSymbol(c: Checker, symbol: Symbol): Type {
   if (symbol instanceof InstantiatedSymbol) {
-    let type = symbol.instType;
-    if (type === undefined) {
-      type = instantiateType(c, getTypeOfSymbol(c, symbol.instTarget), symbol.instMapper);
-      symbol.instType = type;
-    }
-    return type;
+    const type = symbol.instType;
+    if (type !== undefined) return type;
+    return getTypeOfInstantiatedSymbolMiss(c, symbol);
   }
+  if (c.threadSharing === undefined) {
+    const id = symbol.id;
+    if (id !== 0) {
+      const cached = c.symbolTypes.get(id);
+      if (cached !== undefined) return cached;
+    }
+  }
+  return getTypeOfSymbolMiss(c, symbol);
+}
+
+function getTypeOfInstantiatedSymbolMiss(c: Checker, symbol: InstantiatedSymbol): Type {
+  const type = instantiateType(c, getTypeOfSymbol(c, symbol.instTarget), symbol.instMapper);
+  symbol.instType = type;
+  return type;
+}
+
+function getTypeOfSymbolMiss(c: Checker, symbol: Symbol): Type {
   // TSC_TS_SHARE: checker threads share the value types of variables and properties (shared-results.ts).
   if (c.threadSharing !== undefined && isSharedValueSymbol(symbol)) {
     const sharing = c.threadSharing;
@@ -160,10 +174,12 @@ export function getTypeOfSymbol(c: Checker, symbol: Symbol): Type {
   }
   // Every kind below starts by returning the type `symbolTypes` has for the symbol: asked here once, for
   // a symbol that has its id (one without an id has no type yet, and gets its id where it did).
-  const id = symbol.id;
-  if (id !== 0) {
-    const cached = c.symbolTypes.get(id);
-    if (cached !== undefined) return cached;
+  if (c.threadSharing !== undefined) {
+    const id = symbol.id;
+    if (id !== 0) {
+      const cached = c.symbolTypes.get(id);
+      if (cached !== undefined) return cached;
+    }
   }
   const checkFlags = symbol.checkFlags;
   if ((checkFlags & CheckFlags.DeferredType) !== 0) return getTypeOfSymbolWithDeferredType(c, symbol);

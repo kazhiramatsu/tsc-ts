@@ -2406,7 +2406,45 @@ export function getPropertyOfTypeEx(
   skipObjectFunctionPropertyAugment: boolean,
   includeTypeOnlyMembers: boolean,
 ): Symbol | undefined {
-  const flags = t.flags;
+  let flags = t.flags;
+  if (flags !== TypeFlags.Object) {
+    if ((flags & (TypeFlags.String | TypeFlags.StringLiteral)) !== 0) {
+      t = c.globalStringType;
+      flags = t.flags;
+    } else if ((flags & (TypeFlags.Number | TypeFlags.NumberLiteral | TypeFlags.Enum)) !== 0) {
+      t = c.globalNumberType;
+      flags = t.flags;
+    } else if ((flags & TypeFlags.BooleanLiteral) !== 0) {
+      t = c.globalBooleanType;
+      flags = t.flags;
+    } else if (
+      (flags & (TypeFlags.Any | TypeFlags.Void | TypeFlags.Undefined | TypeFlags.Null | TypeFlags.Never)) !== 0 ||
+      (flags === TypeFlags.Unknown && c.strictNullChecks)
+    ) {
+      return undefined;
+    } else if ((flags & TypeFlags.Union) !== 0 && (t.objectFlags & ObjectFlags.ContainsIntersections) === 0) {
+      return getPropertyOfUnionOrIntersectionType(
+        c,
+        t as UnionOrIntersectionType,
+        name,
+        skipObjectFunctionPropertyAugment,
+      );
+    } else if (
+      flags === TypeFlags.Intersection &&
+      (t.objectFlags &
+        (ObjectFlags.SideState | ObjectFlags.IsNeverIntersectionComputed | ObjectFlags.IsNeverIntersection)) ===
+        ObjectFlags.IsNeverIntersectionComputed &&
+      (t as IntersectionType).resolvedApparentType === t
+    ) {
+      const prop = getPropertyOfUnionOrIntersectionType(c, t as IntersectionType, name, true);
+      if (prop !== undefined) return prop;
+      if (!skipObjectFunctionPropertyAugment)
+        return getPropertyOfUnionOrIntersectionType(c, t as IntersectionType, name, false);
+      return undefined;
+    } else {
+      return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+    }
+  }
   if (flags === TypeFlags.Object) {
     if ((t.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.MembersResolved) {
       const resolved = t as StructuredType;
@@ -2426,7 +2464,16 @@ export function getPropertyOfTypeEx(
           return undefined;
         } else {
           const allAug = c.augmentMemberNames;
-          if (allAug !== undefined && !allAug.has(name)) return undefined;
+          if (allAug !== undefined) {
+            const len = name.length;
+            if (
+              len !== 0 &&
+              ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+                (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+            )
+              return undefined;
+            if (!allAug.has(name)) return undefined;
+          }
         }
       } else {
         return getPropertyOfPendingMembers(
@@ -2439,24 +2486,6 @@ export function getPropertyOfTypeEx(
         );
       }
     }
-  } else if ((flags & TypeFlags.Union) !== 0 && (t.objectFlags & ObjectFlags.ContainsIntersections) === 0) {
-    return getPropertyOfUnionOrIntersectionType(
-      c,
-      t as UnionOrIntersectionType,
-      name,
-      skipObjectFunctionPropertyAugment,
-    );
-  } else if (
-    flags === TypeFlags.Intersection &&
-    (t.objectFlags & (ObjectFlags.SideState | ObjectFlags.IsNeverIntersectionComputed | ObjectFlags.IsNeverIntersection)) ===
-      ObjectFlags.IsNeverIntersectionComputed &&
-    (t as IntersectionType).resolvedApparentType === t
-  ) {
-    const prop = getPropertyOfUnionOrIntersectionType(c, t as IntersectionType, name, true);
-    if (prop !== undefined) return prop;
-    if (!skipObjectFunctionPropertyAugment)
-      return getPropertyOfUnionOrIntersectionType(c, t as IntersectionType, name, false);
-    return undefined;
   }
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
 }
@@ -2511,7 +2540,16 @@ function getPropertyOfPendingMembers(
     } else {
       if (skipObjectFunctionPropertyAugment) return undefined;
       const allAug = c.augmentMemberNames;
-      if (allAug !== undefined && !allAug.has(name)) return undefined;
+      if (allAug !== undefined) {
+        const len = name.length;
+        if (
+          len !== 0 &&
+          ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+            (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+        )
+          return undefined;
+        if (!allAug.has(name)) return undefined;
+      }
     }
   } else if (pending instanceof PropertyMembers) {
     const names = pending.names;
@@ -2527,7 +2565,16 @@ function getPropertyOfPendingMembers(
         return undefined;
       } else {
         const allAug = c.augmentMemberNames;
-        if (allAug !== undefined && !allAug.has(name)) return undefined;
+        if (allAug !== undefined) {
+          const len = name.length;
+          if (
+            len !== 0 &&
+            ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+              (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+          )
+            return undefined;
+          if (!allAug.has(name)) return undefined;
+        }
       }
     }
   } else {
@@ -2540,7 +2587,16 @@ function getPropertyOfPendingMembers(
     } else {
       if (skipObjectFunctionPropertyAugment) return undefined;
       const allAug = c.augmentMemberNames;
-      if (allAug !== undefined && !allAug.has(name)) return undefined;
+      if (allAug !== undefined) {
+        const len = name.length;
+        if (
+          len !== 0 &&
+          ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+            (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+        )
+          return undefined;
+        if (!allAug.has(name)) return undefined;
+      }
     }
   }
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
@@ -3609,6 +3665,18 @@ function someLiteralOrPrivateProperty(c: Checker, props: Symbol[]): boolean {
  * not instantiated yet, or else the one with the most properties.
  */
 function getCostliestConstituent(c: Checker, t: IntersectionType): Type | undefined {
+  if (c.fastMode) {
+    // Under `--fast`, skip an unresolved mapped type without an `as` clause BEFORE calling
+    // `resolveStructuredTypeMembers` on every constituent (`tsrs` `some_property_reduces_to_never`).
+    for (const current of t.types) {
+      if (
+        (current.objectFlags & (ObjectFlags.Mapped | ObjectFlags.MembersResolved)) === ObjectFlags.Mapped &&
+        getNameTypeFromMappedType(c, mappedTypeTarget(current as MappedType)) === undefined
+      ) {
+        return current;
+      }
+    }
+  }
   let costliest: Type | undefined;
   let costliestPending = 0;
   let costliestProperties = 0;

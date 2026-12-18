@@ -953,7 +953,11 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         }
         t = getTypeAtFlowBranchLabel(c, f, antecedents);
       } else if ((flags & FlowFlags.LoopLabel) !== 0) {
-        const antecedents = flow.antecedents!;
+        const antecedents = flow.antecedents;
+        if (antecedents === undefined) {
+          flow = flow.antecedent!;
+          continue;
+        }
         if (antecedents.length === 1) {
           flow = antecedents[0]!;
           continue;
@@ -1063,7 +1067,7 @@ export function getBranchLabelAntecedents(c: Checker, flow: FlowNode): FlowNode[
   const reduceLabels = c.flowReduceLabels;
   for (let i = reduceLabels.length - 1; i >= 0; i--)
     if (reduceLabels[i]!.target === flow) return reduceLabels[i]!.antecedents!;
-  return flow.antecedents!;
+  return flow.antecedents ?? (flow.antecedent !== undefined ? [flow.antecedent] : []);
 }
 
 // ---- Assignments and calls
@@ -1350,6 +1354,15 @@ function narrowTypeByAssertion(c: Checker, f: FlowState, t: Type, expr: Node): T
 
 /** The signature of a call whose effects (type predicates, `never` returns) apply to control flow. */
 export function getEffectsSignature(c: Checker, node: Node): Signature | undefined {
+  const links = c.existingNodeLinks(node);
+  if (links !== undefined) {
+    const signature = links.effectsSignature;
+    if (signature !== undefined) return signature === c.unknownSignature ? undefined : signature;
+  }
+  return getEffectsSignatureSlow(c, node);
+}
+
+function getEffectsSignatureSlow(c: Checker, node: Node): Signature | undefined {
   const links = c.nodeLinks(node);
   let signature = links.effectsSignature;
   if (signature === undefined) {
@@ -1518,7 +1531,9 @@ function getTypeAtFlowCondition(c: Checker, f: FlowState, flow: FlowNode): Type 
 }
 
 function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNode[]): Type {
-  // A branch often returns its declared type before accumulating any alternatives.
+  // A branch often returns its declared type before accumulating any alternatives, or sees only a
+  // single distinct type across all branches (avoiding allocating a 1-element `[flowType]` array).
+  let firstType: Type | undefined = undefined;
   let types: Type[] | undefined;
   let subtypeReduction = false;
   let seenIncomplete = false;
@@ -1536,8 +1551,12 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
     const flowType = getTypeAtFlowNode(c, f, antecedent);
     const incomplete = f.incomplete;
     if (flowType === f.declaredType && f.declaredType === f.initialType) return complete(f, flowType);
-    if (types === undefined) types = [flowType];
-    else if (!types.includes(flowType)) types.push(flowType);
+    if (types === undefined) {
+      if (firstType === undefined) firstType = flowType;
+      else if (firstType !== flowType) types = [firstType, flowType];
+    } else if (!types.includes(flowType)) {
+      types.push(flowType);
+    }
     if (!isTypeSubsetOf(c, flowType, f.initialType)) subtypeReduction = true;
     if (incomplete) seenIncomplete = true;
   }
@@ -1546,20 +1565,35 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
     const incomplete = f.incomplete;
     if (
       (flowType.flags & TypeFlags.Never) === 0 &&
-      (types === undefined || !types.includes(flowType)) &&
+      (types === undefined ? firstType !== flowType : !types.includes(flowType)) &&
       !isExhaustiveSwitchStatement(c, bypassFlow.switchStatement)
     ) {
       if (flowType === f.declaredType && f.declaredType === f.initialType) return complete(f, flowType);
-      if (types === undefined) types = [flowType];
-      else types.push(flowType);
+      if (types === undefined) {
+        if (firstType === undefined) firstType = flowType;
+        else types = [firstType, flowType];
+      } else {
+        types.push(flowType);
+      }
       if (!isTypeSubsetOf(c, flowType, f.initialType)) subtypeReduction = true;
       if (incomplete) seenIncomplete = true;
     }
   }
+  if (types === undefined) {
+    if (firstType === undefined) return newFlowType(c, f, c.neverType, seenIncomplete);
+    if ((firstType.objectFlags & ObjectFlags.EvolvingArray) === 0 && (firstType.flags & TypeFlags.Union) === 0)
+      return newFlowType(c, f, firstType, seenIncomplete);
+    return newFlowType(
+      c,
+      f,
+      getUnionOfFlowTypes(c, f, [firstType], subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
+      seenIncomplete,
+    );
+  }
   return newFlowType(
     c,
     f,
-    getUnionOfFlowTypes(c, f, types ?? [], subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
+    getUnionOfFlowTypes(c, f, types, subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
     seenIncomplete,
   );
 }
@@ -2937,43 +2971,57 @@ function getBaseConstraintOrType(c: Checker, t: Type): Type {
 // ---- References
 
 export function isMatchingReference(c: Checker, source: Node, target: Node): boolean {
-  if (source.kind === SyntaxKind.Identifier && target.kind === SyntaxKind.Identifier) {
-    const sText = (source as Identifier).text;
-    const tText = (target as Identifier).text;
-    if (sText !== 'this') {
-      if (source === target) return true;
-      if (sText !== tText) {
-        const sSym = c.resolvedSymbols.get(source.id);
-        if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
-        const tSym = c.resolvedSymbols.get(target.id);
-        if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
-      } else {
-        const sSym = c.resolvedSymbols.get(source.id);
-        if (sSym !== undefined) {
+  const sk = source.kind;
+  const tk = target.kind;
+  if (sk === SyntaxKind.Identifier) {
+    if (tk === SyntaxKind.Identifier) {
+      const sText = (source as Identifier).text;
+      if (sText !== 'this') {
+        if (source === target) return true;
+        const tText = (target as Identifier).text;
+        if (sText !== tText) {
+          const sSym = c.resolvedSymbols.get(source.id);
+          if (sSym !== undefined && sSym !== c.unknownSymbol) return false;
           const tSym = c.resolvedSymbols.get(target.id);
-          if (tSym !== undefined) return sSym === tSym;
+          if (tSym !== undefined && tSym !== c.unknownSymbol) return false;
+        } else {
+          const sSym = c.resolvedSymbols.get(source.id);
+          if (sSym !== undefined) {
+            const tSym = c.resolvedSymbols.get(target.id);
+            if (tSym !== undefined) return sSym === tSym;
+          }
         }
       }
+      return isMatchingReferenceSlow(c, source, target);
     }
-  }
-  // A declaration's symbol has the declaration's name, and an identifier's text is its name: an
-  // identifier never refers to the variable or binding element of a declaration of another name.
-  if (
-    source.kind === SyntaxKind.Identifier &&
-    (target.kind === SyntaxKind.VariableDeclaration || target.kind === SyntaxKind.BindingElement)
-  ) {
-    // A cast to one class: a union of the two would be boxed in native builds.
-    const name =
-      target.kind === SyntaxKind.VariableDeclaration
-        ? (target as VariableDeclaration).name
-        : (target as BindingElement).name;
+    if (tk === SyntaxKind.VariableDeclaration || tk === SyntaxKind.BindingElement) {
+      // A declaration's symbol has the declaration's name, and an identifier's text is its name: an
+      // identifier never refers to the variable or binding element of a declaration of another name.
+      // A cast to one class: a union of the two would be boxed in native builds.
+      const name =
+        tk === SyntaxKind.VariableDeclaration
+          ? (target as VariableDeclaration).name
+          : (target as BindingElement).name;
+      if (
+        name !== undefined &&
+        name.kind === SyntaxKind.Identifier &&
+        (name as Identifier).text !== (source as Identifier).text
+      )
+        return false;
+      return isMatchingReferenceSlow(c, source, target);
+    }
     if (
-      name !== undefined &&
-      name.kind === SyntaxKind.Identifier &&
-      (name as Identifier).text !== (source as Identifier).text
+      tk !== SyntaxKind.ParenthesizedExpression &&
+      tk !== SyntaxKind.NonNullExpression &&
+      tk !== SyntaxKind.BinaryExpression &&
+      tk !== SyntaxKind.ThisKeyword
     )
       return false;
   }
+  return isMatchingReferenceSlow(c, source, target);
+}
+
+function isMatchingReferenceSlow(c: Checker, source: Node, target: Node): boolean {
   switch (target.kind) {
     case SyntaxKind.ParenthesizedExpression:
     case SyntaxKind.NonNullExpression:
@@ -3346,8 +3394,14 @@ function isReachableFlowNodeWorker(c: Checker, start: FlowNode, noCacheCheckIn: 
       return false;
     } else if ((flags & FlowFlags.LoopLabel) !== 0) {
       const antecedents = flow.antecedents;
-      if (antecedents === undefined || antecedents.length === 0) return false;
-      flow = antecedents[0]!;
+      if (antecedents === undefined) {
+        const single = flow.antecedent;
+        if (single === undefined) return false;
+        flow = single;
+      } else {
+        if (antecedents.length === 0) return false;
+        flow = antecedents[0]!;
+      }
     } else if ((flags & FlowFlags.SwitchClause) !== 0) {
       const clause = flow as FlowSwitchClause;
       if (clause.isEmpty() && isExhaustiveSwitchStatement(c, clause.switchStatement)) return false;

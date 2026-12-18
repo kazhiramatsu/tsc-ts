@@ -925,7 +925,7 @@ export class TypeListTable {
   /** A borrowed list is scratch space the caller will clear, even when it is empty. */
   intern(hash: number, types: Type[], borrowed = false): Type[] {
     const len = types.length;
-    if (len === 0) return borrowed ? [] : types;
+    if (len === 0) return borrowed ? emptyTypes : types;
     if (len === 1) return this.intern1(types[0]!, types, borrowed);
     const h = hash | 0;
     const slots = this.slots;
@@ -2862,6 +2862,22 @@ export function appendTypeMapping(mapper: TypeMapper | undefined, source: Type, 
  * are fields of this class; the others are in a RareSymbolLinks object, created on the first write of
  * one of them, behind accessors.
  */
+const enum SymbolLinkFlags {
+  None = 0,
+  FunctionOrConstructorChecked = 1 << 0,
+  AliasReferenced = 1 << 1,
+  ExportsChecked = 1 << 2,
+  InterfaceChecked = 1 << 3,
+  IndexSignaturesChecked = 1 << 4,
+  TypeParametersChecked = 1 << 5,
+  EnumChecked = 1 << 6,
+  MergedExportsChecked = 1 << 7,
+  HasDefiniteAssignment = 1 << 8,
+  IsConstructorDeclaredProperty = 1 << 9,
+  ThisAssignmentKindShift = 10,
+  ThisAssignmentKindMask = 7 << 10,
+}
+
 export class SymbolLinks implements ProgramLifetime {
   /** Constituents of a deferred union/intersection property type. */
   deferralParent: Type | undefined;
@@ -2873,20 +2889,22 @@ export class SymbolLinks implements ProgramLifetime {
   declaredType: Type | undefined;
   /** The other links, created on first write. */
   private rareLinks: RareSymbolLinks | undefined;
-  functionOrConstructorChecked: boolean;
-  aliasReferenced: boolean;
+  /** Packed boolean flags + `thisAssignmentKind` (3 bits), avoiding `RareSymbolLinks` allocation. */
+  private flags: number;
+  /** Last assignment position (int32), packed into the 4B padding inside the 96B cell. */
+  lastAssignmentPos: number;
 
   constructor() {
     this.deferralParent = undefined;
     this.deferralConstituents = undefined;
-    this.functionOrConstructorChecked = false;
     this.immediateTarget = undefined;
     this.aliasTarget = undefined;
-    this.aliasReferenced = false;
     this.resolvedExports = undefined;
     this.resolvedMembers = undefined;
     this.declaredType = undefined;
     this.rareLinks = undefined;
+    this.flags = 0 | 0;
+    this.lastAssignmentPos = 0 | 0;
   }
 
   private rare(): RareSymbolLinks {
@@ -2896,6 +2914,24 @@ export class SymbolLinks implements ProgramLifetime {
       this.rareLinks = rare;
     }
     return rare;
+  }
+
+  get functionOrConstructorChecked(): boolean {
+    return (this.flags & SymbolLinkFlags.FunctionOrConstructorChecked) !== 0;
+  }
+
+  set functionOrConstructorChecked(value: boolean) {
+    if (value) this.flags |= SymbolLinkFlags.FunctionOrConstructorChecked;
+    else this.flags &= ~SymbolLinkFlags.FunctionOrConstructorChecked;
+  }
+
+  get aliasReferenced(): boolean {
+    return (this.flags & SymbolLinkFlags.AliasReferenced) !== 0;
+  }
+
+  set aliasReferenced(value: boolean) {
+    if (value) this.flags |= SymbolLinkFlags.AliasReferenced;
+    else this.flags &= ~SymbolLinkFlags.AliasReferenced;
   }
 
   get writeType(): Type | undefined {
@@ -2939,13 +2975,12 @@ export class SymbolLinks implements ProgramLifetime {
   }
 
   get exportsChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.exportsChecked;
+    return (this.flags & SymbolLinkFlags.ExportsChecked) !== 0;
   }
 
   set exportsChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().exportsChecked = value;
+    if (value) this.flags |= SymbolLinkFlags.ExportsChecked;
+    else this.flags &= ~SymbolLinkFlags.ExportsChecked;
   }
 
   get lateSymbol(): Symbol | undefined {
@@ -2989,53 +3024,48 @@ export class SymbolLinks implements ProgramLifetime {
   }
 
   get interfaceChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.interfaceChecked;
+    return (this.flags & SymbolLinkFlags.InterfaceChecked) !== 0;
   }
 
   set interfaceChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().interfaceChecked = value;
+    if (value) this.flags |= SymbolLinkFlags.InterfaceChecked;
+    else this.flags &= ~SymbolLinkFlags.InterfaceChecked;
   }
 
   get indexSignaturesChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.indexSignaturesChecked;
+    return (this.flags & SymbolLinkFlags.IndexSignaturesChecked) !== 0;
   }
 
   set indexSignaturesChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().indexSignaturesChecked = value;
+    if (value) this.flags |= SymbolLinkFlags.IndexSignaturesChecked;
+    else this.flags &= ~SymbolLinkFlags.IndexSignaturesChecked;
   }
 
   get typeParametersChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.typeParametersChecked;
+    return (this.flags & SymbolLinkFlags.TypeParametersChecked) !== 0;
   }
 
   set typeParametersChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().typeParametersChecked = value;
+    if (value) this.flags |= SymbolLinkFlags.TypeParametersChecked;
+    else this.flags &= ~SymbolLinkFlags.TypeParametersChecked;
   }
 
   get enumChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.enumChecked;
+    return (this.flags & SymbolLinkFlags.EnumChecked) !== 0;
   }
 
   set enumChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().enumChecked = value;
+    if (value) this.flags |= SymbolLinkFlags.EnumChecked;
+    else this.flags &= ~SymbolLinkFlags.EnumChecked;
   }
 
   get mergedExportsChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.mergedExportsChecked;
+    return (this.flags & SymbolLinkFlags.MergedExportsChecked) !== 0;
   }
 
   set mergedExportsChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().mergedExportsChecked = value;
+    if (value) this.flags |= SymbolLinkFlags.MergedExportsChecked;
+    else this.flags &= ~SymbolLinkFlags.MergedExportsChecked;
   }
 
   get variances(): VarianceFlags[] | undefined {
@@ -3048,44 +3078,31 @@ export class SymbolLinks implements ProgramLifetime {
     this.rare().variances = value;
   }
 
-  get lastAssignmentPos(): number {
-    const rare = this.rareLinks;
-    return rare === undefined ? 0 : rare.lastAssignmentPos;
-  }
-
-  set lastAssignmentPos(value: number) {
-    if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().lastAssignmentPos = value;
-  }
-
   get hasDefiniteAssignment(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.hasDefiniteAssignment;
+    return (this.flags & SymbolLinkFlags.HasDefiniteAssignment) !== 0;
   }
 
   set hasDefiniteAssignment(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().hasDefiniteAssignment = value;
+    if (value) this.flags |= SymbolLinkFlags.HasDefiniteAssignment;
+    else this.flags &= ~SymbolLinkFlags.HasDefiniteAssignment;
   }
 
   get isConstructorDeclaredProperty(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.isConstructorDeclaredProperty;
+    return (this.flags & SymbolLinkFlags.IsConstructorDeclaredProperty) !== 0;
   }
 
   set isConstructorDeclaredProperty(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().isConstructorDeclaredProperty = value;
+    if (value) this.flags |= SymbolLinkFlags.IsConstructorDeclaredProperty;
+    else this.flags &= ~SymbolLinkFlags.IsConstructorDeclaredProperty;
   }
 
   get thisAssignmentKind(): number {
-    const rare = this.rareLinks;
-    return rare === undefined ? 0 : rare.thisAssignmentKind;
+    return (this.flags >>> SymbolLinkFlags.ThisAssignmentKindShift) & 7;
   }
 
   set thisAssignmentKind(value: number) {
-    if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().thisAssignmentKind = value;
+    this.flags =
+      (this.flags & ~SymbolLinkFlags.ThisAssignmentKindMask) | ((value & 7) << SymbolLinkFlags.ThisAssignmentKindShift);
   }
 
   get thisAssignmentLocation(): Node | undefined {
@@ -3137,7 +3154,6 @@ export class RareSymbolLinks implements ProgramLifetime {
   typeOnlyDeclaration: Node | undefined;
   /** Exports reached only through `export type *`, by name. */
   typeOnlyExportStarMap: Map<string, Node> | undefined;
-  exportsChecked: boolean;
   lateSymbol: Symbol | undefined;
   /** Type parameters of a type alias. */
   typeParameters: Type[] | undefined;
@@ -3145,19 +3161,8 @@ export class RareSymbolLinks implements ProgramLifetime {
   localTypeParameters: Type[] | undefined;
   /** Instantiations of a generic type alias. */
   instantiations: Map<string, Type> | undefined;
-  interfaceChecked: boolean;
-  indexSignaturesChecked: boolean;
-  typeParametersChecked: boolean;
-  enumChecked: boolean;
-  mergedExportsChecked: boolean;
   variances: VarianceFlags[] | undefined;
-  // Assignment tracking
-  lastAssignmentPos: number;
-  hasDefiniteAssignment: boolean;
-  isConstructorDeclaredProperty: boolean;
   // JavaScript `this.x` assignment declarations
-  /** A `ThisAssignmentKind` plus one; zero until computed. */
-  thisAssignmentKind: number;
   thisAssignmentLocation: Node | undefined;
   // Reverse mapped properties
   reverseMappedPropertyType: Type | undefined;
@@ -3169,26 +3174,31 @@ export class RareSymbolLinks implements ProgramLifetime {
     this.deferralWriteConstituents = undefined;
     this.typeOnlyDeclaration = undefined;
     this.typeOnlyExportStarMap = undefined;
-    this.exportsChecked = false;
     this.lateSymbol = undefined;
     this.typeParameters = undefined;
     this.localTypeParameters = undefined;
     this.instantiations = undefined;
-    this.interfaceChecked = false;
-    this.indexSignaturesChecked = false;
-    this.typeParametersChecked = false;
-    this.enumChecked = false;
-    this.mergedExportsChecked = false;
     this.variances = undefined;
-    this.lastAssignmentPos = 0;
-    this.hasDefiniteAssignment = false;
-    this.isConstructorDeclaredProperty = false;
-    this.thisAssignmentKind = 0;
     this.thisAssignmentLocation = undefined;
     this.reverseMappedPropertyType = undefined;
     this.reverseMappedMappedType = undefined;
     this.reverseMappedConstraintType = undefined;
   }
+}
+
+const enum NodeLinkRareFlags {
+  None = 0,
+  HasReportedStatementInAmbientContext = 1 << 0,
+  TypeChecked = 1 << 1,
+  SwitchWitnessesValid = 1 << 2,
+  DeclRequiresScopeShift = 3,
+  DeclRequiresScopeMask = 3 << 3,
+  ExhaustiveStateShift = 5,
+  ExhaustiveStateMask = 3 << 5,
+  ContainsArgsShift = 7,
+  ContainsArgsMask = 3 << 7,
+  MentionsArgsShift = 9,
+  MentionsArgsMask = 3 << 9,
 }
 
 /**
@@ -3205,9 +3215,12 @@ export class NodeLinks implements ProgramLifetime {
   /** The other links, created on first write. */
   private rareLinks: RareNodeLinks | undefined;
   flags: NodeCheckFlags;
+  /** Packed rare booleans and 2-bit tristates (fits in the 4B padding of the 64B cell). */
+  private rareFlags: number;
 
   constructor() {
     this.flags = NodeCheckFlags.None;
+    this.rareFlags = 0 | 0;
     this.outerTypeParameters = undefined;
     this.effectsSignature = undefined;
     this.assertionExpressionType = undefined;
@@ -3260,7 +3273,7 @@ export class NodeLinks implements ProgramLifetime {
 
   set enumValueKind(value: number) {
     if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().enumValueKind = value;
+    this.rare().enumValueKind = value | 0;
   }
 
   get enumValueFlags(): number {
@@ -3270,37 +3283,35 @@ export class NodeLinks implements ProgramLifetime {
 
   set enumValueFlags(value: number) {
     if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().enumValueFlags = value;
+    this.rare().enumValueFlags = value | 0;
   }
 
   get hasReportedStatementInAmbientContext(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.hasReportedStatementInAmbientContext;
+    return (this.rareFlags & NodeLinkRareFlags.HasReportedStatementInAmbientContext) !== 0;
   }
 
   set hasReportedStatementInAmbientContext(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().hasReportedStatementInAmbientContext = value;
+    if (value) this.rareFlags |= NodeLinkRareFlags.HasReportedStatementInAmbientContext;
+    else this.rareFlags &= ~NodeLinkRareFlags.HasReportedStatementInAmbientContext;
   }
 
   get declarationRequiresScopeChange(): number {
-    const rare = this.rareLinks;
-    return rare === undefined ? 0 : rare.declarationRequiresScopeChange;
+    return (this.rareFlags >>> NodeLinkRareFlags.DeclRequiresScopeShift) & 3;
   }
 
   set declarationRequiresScopeChange(value: number) {
-    if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().declarationRequiresScopeChange = value;
+    this.rareFlags =
+      (this.rareFlags & ~NodeLinkRareFlags.DeclRequiresScopeMask) |
+      ((value & 3) << NodeLinkRareFlags.DeclRequiresScopeShift);
   }
 
   get typeChecked(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.typeChecked;
+    return (this.rareFlags & NodeLinkRareFlags.TypeChecked) !== 0;
   }
 
   set typeChecked(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().typeChecked = value;
+    if (value) this.rareFlags |= NodeLinkRareFlags.TypeChecked;
+    else this.rareFlags &= ~NodeLinkRareFlags.TypeChecked;
   }
 
   get deferredNodes(): Node[] | undefined {
@@ -3334,23 +3345,22 @@ export class NodeLinks implements ProgramLifetime {
   }
 
   get switchWitnessesValid(): boolean {
-    const rare = this.rareLinks;
-    return rare === undefined ? false : rare.switchWitnessesValid;
+    return (this.rareFlags & NodeLinkRareFlags.SwitchWitnessesValid) !== 0;
   }
 
   set switchWitnessesValid(value: boolean) {
-    if (value === false && this.rareLinks === undefined) return;
-    this.rare().switchWitnessesValid = value;
+    if (value) this.rareFlags |= NodeLinkRareFlags.SwitchWitnessesValid;
+    else this.rareFlags &= ~NodeLinkRareFlags.SwitchWitnessesValid;
   }
 
   get exhaustiveState(): number {
-    const rare = this.rareLinks;
-    return rare === undefined ? 0 : rare.exhaustiveState;
+    return (this.rareFlags >>> NodeLinkRareFlags.ExhaustiveStateShift) & 3;
   }
 
   set exhaustiveState(value: number) {
-    if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().exhaustiveState = value;
+    this.rareFlags =
+      (this.rareFlags & ~NodeLinkRareFlags.ExhaustiveStateMask) |
+      ((value & 3) << NodeLinkRareFlags.ExhaustiveStateShift);
   }
 
   get decoratorSignature(): Signature | undefined {
@@ -3364,23 +3374,21 @@ export class NodeLinks implements ProgramLifetime {
   }
 
   get containsArgumentsReference(): number {
-    const rare = this.rareLinks;
-    return rare === undefined ? 0 : rare.containsArgumentsReference;
+    return (this.rareFlags >>> NodeLinkRareFlags.ContainsArgsShift) & 3;
   }
 
   set containsArgumentsReference(value: number) {
-    if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().containsArgumentsReference = value;
+    this.rareFlags =
+      (this.rareFlags & ~NodeLinkRareFlags.ContainsArgsMask) | ((value & 3) << NodeLinkRareFlags.ContainsArgsShift);
   }
 
   get mentionsArguments(): number {
-    const rare = this.rareLinks;
-    return rare === undefined ? 0 : rare.mentionsArguments;
+    return (this.rareFlags >>> NodeLinkRareFlags.MentionsArgsShift) & 3;
   }
 
   set mentionsArguments(value: number) {
-    if (value === 0 && this.rareLinks === undefined) return;
-    this.rare().mentionsArguments = value;
+    this.rareFlags =
+      (this.rareFlags & ~NodeLinkRareFlags.MentionsArgsMask) | ((value & 3) << NodeLinkRareFlags.MentionsArgsShift);
   }
 }
 
@@ -3394,42 +3402,25 @@ export class RareNodeLinks implements ProgramLifetime {
   enumValueKind: number;
   /** EvaluatedFlags of the enum member value. */
   enumValueFlags: number;
-  hasReportedStatementInAmbientContext: boolean;
-  declarationRequiresScopeChange: number;
-  /** For source files: whether the file has been checked, and its nodes waiting for a deferred check. */
-  typeChecked: boolean;
+  /** For source files: nodes waiting for a deferred check. */
   deferredNodes: Node[] | undefined;
   /** Case clause types of a switch statement. */
   switchTypes: Type[] | undefined;
   /** `typeof` case texts of a switch statement; '' for default and duplicates. */
   switchWitnesses: string[] | undefined;
-  switchWitnessesValid: boolean;
-  /** 0 unknown, 1 computing, 2 not exhaustive, 3 exhaustive. */
-  exhaustiveState: number;
   /** The signature the runtime calls a decorator of this declaration with. */
   decoratorSignature: Signature | undefined;
-  /** Whether a function body references `arguments`: 0 until computed, 1 for no, 2 for yes. */
-  containsArgumentsReference: number;
-  /** For source files: whether the file has an identifier `arguments`: 0 until computed, 1 for no, 2 for yes. */
-  mentionsArguments: number;
 
   constructor() {
     this.contextFreeType = undefined;
     this.enumStringValue = '';
     this.enumNumberValue = 0;
-    this.enumValueKind = 0;
-    this.enumValueFlags = 0;
-    this.hasReportedStatementInAmbientContext = false;
-    this.declarationRequiresScopeChange = 0;
-    this.typeChecked = false;
+    this.enumValueKind = 0 | 0;
+    this.enumValueFlags = 0 | 0;
     this.deferredNodes = undefined;
     this.switchTypes = undefined;
     this.switchWitnesses = undefined;
-    this.switchWitnessesValid = false;
-    this.exhaustiveState = 0;
     this.decoratorSignature = undefined;
-    this.containsArgumentsReference = 0;
-    this.mentionsArguments = 0;
   }
 }
 

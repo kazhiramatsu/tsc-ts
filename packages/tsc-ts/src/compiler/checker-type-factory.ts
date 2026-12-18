@@ -2647,7 +2647,22 @@ function addCrossProductIntersections(
     return;
   }
   const t = types[index]!;
-  const candidates = (t.flags & TypeFlags.Union) !== 0 ? typesOf(t) : [t];
+  if ((t.flags & TypeFlags.Union) === 0) {
+    const candidateUnit = getIntersectionUnitType(c, t);
+    if (
+      candidateUnit !== undefined &&
+      unit !== undefined &&
+      candidateUnit !== unit &&
+      // An enum member and the plain literal with the same value intersect to the enum member.
+      getMatchingNonEnumLiteral(c, candidateUnit) !== unit &&
+      getMatchingNonEnumLiteral(c, unit) !== candidateUnit
+    )
+      return;
+    constituents[index] = t;
+    addCrossProductIntersections(c, types, flags, constituents, index + 1, unit ?? candidateUnit, intersections);
+    return;
+  }
+  const candidates = typesOf(t);
   for (const candidate of candidates) {
     const candidateUnit = getIntersectionUnitType(c, candidate);
     if (

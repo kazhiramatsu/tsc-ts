@@ -705,6 +705,49 @@ function getObjectTypeInstantiation(
 ): Type {
   const flags = type.objectFlags;
   if ((flags & ObjectFlags.WithoutOuterTypeParameters) !== 0) return type;
+  if ((flags & (ObjectFlags.Reference | ObjectFlags.InstantiationExpressionType)) === 0) {
+    const declaration = type.symbol!.declaration!;
+    const links = c.existingNodeLinks(declaration);
+    if (links !== undefined) {
+      const typeParameters = links.outerTypeParameters;
+      if (typeParameters !== undefined) {
+        const tpLen = typeParameters.length;
+        if (tpLen === 0) {
+          type.objectFlags = flags | ObjectFlags.WithoutOuterTypeParameters;
+          return type;
+        }
+        if (
+          tpLen === 1 &&
+          alias === undefined &&
+          type.alias === undefined &&
+          type.mapper === undefined &&
+          (flags & ObjectFlags.SingleSignatureType) === 0
+        ) {
+          const target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
+          if ((target.objectFlags & ObjectFlags.SideState) === 0) {
+            const extra = target.extra;
+            const instantiations = extra !== undefined ? extra.instantiations : undefined;
+            if (instantiations !== undefined) {
+              const singleArg = getMappedType(typeParameters[0]!, mapper);
+              const cached = instantiations.get1(singleArg);
+              if (cached !== undefined) return cached;
+              return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
+            }
+          }
+        }
+      }
+    }
+  }
+  return getObjectTypeInstantiationFallback(c, type, mapper, alias);
+}
+
+function getObjectTypeInstantiationFallback(
+  c: Checker,
+  type: ObjectType,
+  mapper: TypeMapper,
+  alias: TypeAlias | undefined,
+): Type {
+  const flags = type.objectFlags;
   let declaration: Node;
   let target: ObjectType;
   if ((flags & ObjectFlags.Reference) !== 0) {

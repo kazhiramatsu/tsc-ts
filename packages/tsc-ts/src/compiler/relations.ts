@@ -268,6 +268,11 @@ export class Relation {
   mask = 0;
   private count = 0;
   private growAt = 0;
+  private readonly initialCap: number;
+
+  constructor(initialCap = 8192) {
+    this.initialCap = initialCap;
+  }
 
   get(hi: number, lo: number): number {
     const kHi = hi | 0;
@@ -344,9 +349,10 @@ export class Relation {
   }
 
   private init(): void {
-    this.slots = new Int32Array(16384);
-    this.mask = 8191;
-    this.growAt = 5120;
+    const cap = this.initialCap | 0;
+    this.slots = new Int32Array(cap << 1);
+    this.mask = (cap - 1) | 0;
+    this.growAt = (cap * 5) >>> 3;
   }
 
   /** Removes `(hi, lo)`, moving later entries of its probe run back so lookups still find them. */

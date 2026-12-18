@@ -258,35 +258,42 @@ export class NameResolver {
           if (isModuleAttributes) break;
           const moduleSymbol = this.getSymbolOfDeclaration(current);
           if (moduleSymbol === undefined) break;
-          const moduleExports = moduleSymbol.exports ?? emptyTable;
+          const rawExports = moduleSymbol.exports;
+          if ((rawExports === undefined || rawExports.size === 0) && !interceptsMisses) break;
+          const moduleExports = rawExports ?? emptyTable;
+          let lookedUpExport = false;
+          let moduleExport: Symbol | undefined;
           if (
             current.kind === SyntaxKind.SourceFile ||
             ((current.flags & NodeFlags.Ambient) !== 0 && !isGlobalScopeAugmentationNode(current))
           ) {
-            // An external module: the local name of its default export is in scope.
-            result = moduleExports.get(InternalSymbolName.Default);
-            if (result !== undefined) {
-              const localSymbol = getLocalSymbolForExportDefault(result);
-              if (localSymbol !== undefined && (result.flags & meaning) !== 0 && localSymbol.name === name) break loop;
-              result = undefined;
+            if (moduleExports.size !== 0) {
+              // An external module: the local name of its default export is in scope.
+              result = moduleExports.get(InternalSymbolName.Default);
+              if (result !== undefined) {
+                const localSymbol = getLocalSymbolForExportDefault(result);
+                if (localSymbol !== undefined && (result.flags & meaning) !== 0 && localSymbol.name === name) break loop;
+                result = undefined;
+              }
+              // A name exported only by an export specifier isn't in scope. This checks the
+              // flags without resolving the alias, which could be circular.
+              moduleExport = moduleExports.get(name);
+              lookedUpExport = true;
+              if (
+                moduleExport !== undefined &&
+                moduleExport.flags === SymbolFlags.Alias &&
+                (getDeclarationOfKind(moduleExport, SyntaxKind.ExportSpecifier) !== undefined ||
+                  getDeclarationOfKind(moduleExport, SyntaxKind.NamespaceExport) !== undefined)
+              )
+                break;
             }
-            // A name exported only by an export specifier isn't in scope. This checks the
-            // flags without resolving the alias, which could be circular.
-            const moduleExport = moduleExports.get(name);
-            if (
-              moduleExport !== undefined &&
-              moduleExport.flags === SymbolFlags.Alias &&
-              (getDeclarationOfKind(moduleExport, SyntaxKind.ExportSpecifier) !== undefined ||
-                getDeclarationOfKind(moduleExport, SyntaxKind.NamespaceExport) !== undefined)
-            )
-              break;
           }
           if (name !== InternalSymbolName.Default) {
             const modMeaning = meaning & SymbolFlags.ModuleMember;
             if (interceptsMisses) {
               result = this.lookup(moduleExports, name, modMeaning);
-            } else if (moduleExports.size !== 0 && modMeaning !== SymbolFlags.None) {
-              const rawMod = moduleExports.get(name);
+            } else if (modMeaning !== SymbolFlags.None) {
+              const rawMod = lookedUpExport ? moduleExport : moduleExports.get(name);
               result = rawMod !== undefined ? this.lookupFound(rawMod, modMeaning) : undefined;
             }
             if (result !== undefined) {

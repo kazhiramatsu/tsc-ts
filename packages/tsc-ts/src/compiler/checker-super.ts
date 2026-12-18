@@ -220,7 +220,8 @@ function isPostSuperFlowNode(c: Checker, start: FlowNode, noCacheCheckIn: boolea
       return true;
     } else if ((flags & FlowFlags.LoopLabel) !== 0) {
       // A loop is post-super when the path into its top is.
-      flow = flow.antecedents![0]!;
+      const antecedents = flow.antecedents;
+      flow = antecedents !== undefined ? antecedents[0]! : flow.antecedent!;
     } else if ((flags & FlowFlags.ReduceLabel) !== 0) {
       c.flowReduceLabels.push(flow as FlowReduceLabel);
       const result = isPostSuperFlowNode(c, flow.antecedent!, false);

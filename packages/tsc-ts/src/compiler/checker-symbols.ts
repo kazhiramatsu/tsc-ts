@@ -828,13 +828,17 @@ function mergeFileGlobals(c: Checker, file: SourceFile): void {
     const locals = file.locals;
     if (locals !== undefined) {
       const fileGlobalThis = locals.get('globalThis');
-      if (fileGlobalThis !== undefined)
-        for (const d of getDeclarations(fileGlobalThis))
+      if (fileGlobalThis !== undefined) {
+        const gn = declarationCount(fileGlobalThis);
+        for (let gi = 0; gi < gn; gi++)
           c.addDiagnostic(
-            createDiagnosticForNode(d, Diagnostics.Declaration_name_conflicts_with_built_in_global_identifier_0, [
-              'globalThis',
-            ]),
+            createDiagnosticForNode(
+              declarationAt(fileGlobalThis, gi),
+              Diagnostics.Declaration_name_conflicts_with_built_in_global_identifier_0,
+              ['globalThis'],
+            ),
           );
+      }
       for (const symbol of locals.values()) {
         if ((symbol.flags & SymbolFlags.Module) !== 0 && isAmbientModuleSymbolName(symbol.name))
           c.ambientModuleSymbols.push(symbol);
@@ -1125,7 +1129,9 @@ export function initializeGlobals(c: Checker): void {
   // addUndefinedToGlobalsOrErrorOnRedeclaration
   const target = globals.get('undefined');
   if (target !== undefined) {
-    for (const declaration of getDeclarations(target))
+    const tn = declarationCount(target);
+    for (let ti = 0; ti < tn; ti++) {
+      const declaration = declarationAt(target, ti);
       if (!isTypeDeclaration(declaration))
         c.addDiagnostic(
           createDiagnosticForNode(
@@ -1134,6 +1140,7 @@ export function initializeGlobals(c: Checker): void {
             ['undefined'],
           ),
         );
+    }
   } else setGlobal(c, 'undefined', c.undefinedSymbol);
 }
 
@@ -1331,7 +1338,8 @@ export function mergeSymbol(c: Checker, target: Symbol, source: Symbol, unidirec
     if ((target.flags & SymbolFlags.ConstEnumOnlyModule) === 0) sourceFlags &= ~SymbolFlags.ConstEnumOnlyModule;
     target.flags |= sourceFlags;
     if (source.valueDeclaration !== undefined) setValueDeclaration(target, source.valueDeclaration);
-    for (const d of getDeclarations(source)) addDeclaration(target, d);
+    const sn = declarationCount(source);
+    for (let si = 0; si < sn; si++) addDeclaration(target, declarationAt(source, si));
     if (source.members !== undefined) {
       if (target.members === undefined) target.members = new Map<string, Symbol>();
       mergeSymbolTable(c, target.members, source.members, unidirectional, undefined);
@@ -1808,18 +1816,18 @@ function getResolvedMembersOrExports(c: Checker, symbol: Symbol, isStatic: boole
   else early = symbol.exports ?? emptySymbolTable;
   if (isStatic) links.resolvedExports = early;
   else links.resolvedMembers = early;
-  const declarations = getDeclarations(symbol);
+  const declCount = declarationCount(symbol);
   let deferredMembersList: (readonly Node[] | undefined)[] | undefined;
   if (!isStatic) {
     let deferredTable: SymbolTable | undefined;
-    for (let i = 0; i < declarations.length; i++) {
-      const decl = declarations[i]!;
+    for (let i = 0; i < declCount; i++) {
+      const decl = declarationAt(symbol, i);
       if ((decl.flags & NodeFlags.DeferredMembers) === 0) continue;
       const file = getSourceFileOfNode(decl);
       if (file === undefined) continue;
       const parsed = parseDeferredObjectTypeMembers(file, decl);
       if (deferredMembersList === undefined)
-        deferredMembersList = new Array<readonly Node[] | undefined>(declarations.length).fill(undefined);
+        deferredMembersList = new Array<readonly Node[] | undefined>(declCount).fill(undefined);
       deferredMembersList[i] = parsed;
       if (parsed.length !== 0) {
         if (deferredTable === undefined) deferredTable = new Map<string, Symbol>();
@@ -1847,8 +1855,8 @@ function getResolvedMembersOrExports(c: Checker, symbol: Symbol, isStatic: boole
     }
   }
   let late: SymbolTable | undefined;
-  for (let i = 0; i < declarations.length; i++) {
-    const decl = declarations[i]!;
+  for (let i = 0; i < declCount; i++) {
+    const decl = declarationAt(symbol, i);
     const members =
       deferredMembersList !== undefined && deferredMembersList[i] !== undefined
         ? deferredMembersList[i]
@@ -1867,12 +1875,16 @@ function getResolvedMembersOrExports(c: Checker, symbol: Symbol, isStatic: boole
   }
   // JavaScript `F[name] = …` assignments with late-bindable names.
   const assignments = isStatic ? symbol.exports?.get(InternalSymbolName.AssignmentDeclaration) : undefined;
-  if (assignments !== undefined)
-    for (const member of getDeclarations(assignments))
+  if (assignments !== undefined) {
+    const an = declarationCount(assignments);
+    for (let ai = 0; ai < an; ai++) {
+      const member = declarationAt(assignments, ai);
       if (hasLateBindableName(c, member)) {
         if (late === undefined) late = new Map<string, Symbol>();
         lateBindMember(c, symbol, early, late, member);
       }
+    }
+  }
   const result = late === undefined ? early : combineSymbolTables(c, early, late);
   if (isStatic) links.resolvedExports = result;
   else links.resolvedMembers = result;
@@ -1995,31 +2007,37 @@ function isDeclarationContainedBy(symbol: Symbol, container: Symbol): boolean {
 /** Value members other than signatures and index signatures, declared ones first, each part ordered by declaration. */
 export function getNamedMembers(c: Checker, members: SymbolTable | undefined, container: Symbol | undefined): Symbol[] {
   if (members === undefined || members.size === 0) return emptySymbols;
-  const isClassOrInterface =
-    container !== undefined && (container.flags & (SymbolFlags.Class | SymbolFlags.Interface)) !== 0;
+  if (container !== undefined && (container.flags & (SymbolFlags.Class | SymbolFlags.Interface)) !== 0)
+    return getNamedMembersClassOrInterface(c, members, container);
+  return getNamedMembersPlain(c, members);
+}
+
+function getNamedMembersPlain(c: Checker, members: SymbolTable): Symbol[] {
   let rest: Symbol[] | undefined;
-  if (!isClassOrInterface) {
-    for (const [id, symbol] of members) {
-      if (
-        isReservedMemberName(id) ||
-        ((symbol.flags & SymbolFlags.Value) === 0 && ((symbol.flags & SymbolFlags.Alias) === 0 || !symbolIsValue(c, symbol)))
-      )
-        continue;
-      if (rest === undefined) rest = [symbol];
-      else rest.push(symbol);
-    }
-    if (rest === undefined) return emptySymbols;
-    if (rest.length > 1) sortSymbols(c, rest);
-    return rest;
-  }
-  let contained: Symbol[] | undefined;
   for (const [id, symbol] of members) {
     if (
       isReservedMemberName(id) ||
       ((symbol.flags & SymbolFlags.Value) === 0 && ((symbol.flags & SymbolFlags.Alias) === 0 || !symbolIsValue(c, symbol)))
     )
       continue;
-    if (isDeclarationContainedBy(symbol, container!)) {
+    if (rest === undefined) rest = [symbol];
+    else rest.push(symbol);
+  }
+  if (rest === undefined) return emptySymbols;
+  if (rest.length > 1) sortSymbols(c, rest);
+  return rest;
+}
+
+function getNamedMembersClassOrInterface(c: Checker, members: SymbolTable, container: Symbol): Symbol[] {
+  let contained: Symbol[] | undefined;
+  let rest: Symbol[] | undefined;
+  for (const [id, symbol] of members) {
+    if (
+      isReservedMemberName(id) ||
+      ((symbol.flags & SymbolFlags.Value) === 0 && ((symbol.flags & SymbolFlags.Alias) === 0 || !symbolIsValue(c, symbol)))
+    )
+      continue;
+    if (isDeclarationContainedBy(symbol, container)) {
       if (contained === undefined) contained = [symbol];
       else contained.push(symbol);
     } else {

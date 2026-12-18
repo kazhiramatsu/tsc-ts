@@ -691,11 +691,11 @@ export class Checker implements TypeChecking {
   reliabilityFlags = 0;
 
   // Relations
-  readonly subtypeRelation = new Relation();
-  readonly strictSubtypeRelation = new Relation();
-  readonly assignableRelation = new Relation();
-  readonly comparableRelation = new Relation();
-  readonly identityRelation = new Relation();
+  readonly subtypeRelation = new Relation(8192);
+  readonly strictSubtypeRelation = new Relation(2048);
+  readonly assignableRelation = new Relation(16384);
+  readonly comparableRelation = new Relation(2048);
+  readonly identityRelation = new Relation(2048);
   readonly enumRelation = new Map<string, number>();
   /** A relater that is not in use, kept so that relation checks don't allocate one each. */
   spareRelater: Relater | undefined = undefined;
