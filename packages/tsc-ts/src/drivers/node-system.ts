@@ -68,6 +68,7 @@ interface HostFiles {
 
 const hostFiles: HostFiles | undefined = (globalThis as { __garnet_node?: HostFiles }).__garnet_node;
 const noSymlinks: ReadonlySet<string> = new Set<string>();
+const emptyNodeDirectoryEntries = new DirectoryEntries([], [], noSymlinks);
 
 const bundledPrefix = 'bundled:///libs/';
 
@@ -173,11 +174,7 @@ class NodeSystem extends System {
   }
 
   getAccessibleEntries(path: string): DirectoryEntries {
-    const files: string[] = [];
-    const directories: string[] = [];
-    const symlinks = new Set<string>();
-    let entries: Dirent[];
-    if (isNetworkPath(path)) return new DirectoryEntries(files, directories, symlinks);
+    if (isNetworkPath(path)) return emptyNodeDirectoryEntries;
     if (hostFiles !== undefined && hostFiles.readdirEntries !== undefined) {
       // The files and the directories by name, a link among what it leads to, and the links' names.
       let packed: [string[], string[], string[] | undefined] | null | undefined;
@@ -186,18 +183,22 @@ class NodeSystem extends System {
       } catch {
         packed = undefined;
       }
-      if (packed === undefined) return new DirectoryEntries(files, directories, symlinks);
+      if (packed === undefined) return emptyNodeDirectoryEntries;
       if (packed !== null) {
         const links = packed[2];
         return new DirectoryEntries(packed[0]!, packed[1]!, links !== undefined ? new Set<string>(links) : noSymlinks);
       }
       // A directory the host leaves to the entries below.
     }
+    let entries: Dirent[];
     try {
       entries = readdirSync(this.toOsPath(path), { withFileTypes: true });
     } catch {
-      return new DirectoryEntries(files, directories, symlinks);
+      return emptyNodeDirectoryEntries;
     }
+    const files: string[] = [];
+    const directories: string[] = [];
+    const symlinks = new Set<string>();
     // Each entry's name and kind, read once, then the entries by name.
     const names: string[] = [];
     const kinds: number[] = [];

@@ -462,6 +462,80 @@ class IdentifierTable {
   }
 
   /**
+   * Combined intern + record + name lookup for `Scanner.takeIdentifierName`: stays 100% frameless
+   * on the ~99% already-recorded slot-0 hit path.
+   */
+  internName(text: string, start: number, end: number, hash: number, identifierTexts: string[]): IdentifierName {
+    start = start | 0;
+    end = end | 0;
+    hash = hash | 0;
+    const length = (end - start) | 0;
+    const slots = this.slots;
+    const lengths = this.lengths;
+    const texts = this.texts;
+    const mask = this.mask | 0;
+    const slot0 = hash & mask;
+    const p0 = slot0 << 1;
+    const entry0 = slots[p0]! | 0;
+    if (entry0 !== 0) {
+      if ((slots[p0 + 1]! | 0) === hash) {
+        const idx = (entry0 - 1) | 0;
+        if ((lengths[idx]! | 0) === length && text.startsWith(texts[idx]!, start)) {
+          if ((this.recorded[idx]! | 0) !== 0) return this.names[idx]!;
+          return this.recordAndReturnName(idx, identifierTexts);
+        }
+      }
+      return this.internNameProbe(text, start, end, hash, length, (slot0 + 1) & mask, mask, identifierTexts);
+    }
+    return this.internNameInsert(text, start, end, hash, length, slot0, mask, identifierTexts);
+  }
+
+  private recordAndReturnName(idx: number, identifierTexts: string[]): IdentifierName {
+    idx = idx | 0;
+    this.recorded[idx] = 1;
+    const name = this.names[idx]!;
+    identifierTexts.push(name.text);
+    return name;
+  }
+
+  private internNameProbe(
+    text: string,
+    start: number,
+    end: number,
+    hash: number,
+    length: number,
+    slot: number,
+    mask: number,
+    identifierTexts: string[],
+  ): IdentifierName {
+    const idx = this.internProbe(text, start, end, hash, length, slot, mask);
+    if ((this.recorded[idx]! | 0) === 0) {
+      this.recorded[idx] = 1;
+      const name = this.names[idx]!;
+      identifierTexts.push(name.text);
+      return name;
+    }
+    return this.names[idx]!;
+  }
+
+  private internNameInsert(
+    text: string,
+    start: number,
+    end: number,
+    hash: number,
+    length: number,
+    slot: number,
+    mask: number,
+    identifierTexts: string[],
+  ): IdentifierName {
+    const idx = this.internInsert(text, start, end, hash, length, slot, mask);
+    this.recorded[idx] = 1;
+    const name = this.names[idx]!;
+    identifierTexts.push(name.text);
+    return name;
+  }
+
+  /**
    * The entry of `text.substring(start, end)`, added when the table has no equal range; `hash` is its
    * `rangeHash`. A candidate of the same hash and length is compared with `startsWith`, which natively
    * compares the bytes of both strings at once.
@@ -814,9 +888,9 @@ export class Scanner {
     this.valueStart = -1;
     this.tokenName = undefined;
     this.valueEnd = -1;
-    this.valueHash = 0;
-    this.hashStart = -1;
-    this.hashEnd = -1;
+    this.valueHash = 0 | 0;
+    this.hashStart = -1 | 0;
+    this.hashEnd = -1 | 0;
     this.commentDirectives = [];
     this.skipJSDocLeadingAsterisks = 0;
     this.cutUnits = new Uint16Array(4);
@@ -1039,14 +1113,8 @@ export class Scanner {
       const end = this.valueEnd;
       const hash =
         start === this.hashStart && end === this.hashEnd ? this.valueHash : rangeHash(this.chars, start, end);
-      const entry = this.identifiers.intern(this.text, start, end, hash);
-      this.lastEntry = entry;
-      const name = this.identifiers.name(entry);
-      this.tokenName = name;
-      this.tokenValue = name.text;
       this.valueStart = -1;
-      if (this.identifiers.markEntryRecorded(entry)) identifierTexts.push(name.text);
-      return name;
+      return this.identifiers.internName(this.text, start, end, hash, identifierTexts);
     }
     const text = this.tokenValue;
     if (this.identifiers.markRecorded(this.lastEntry, text)) identifierTexts.push(text);
@@ -1220,77 +1288,80 @@ export class Scanner {
     const rawEnd = this.end | 0;
     const charsLen = chars.length | 0;
     const end = rawEnd < charsLen ? rawEnd : charsLen;
-    let pos = this.pos | 0;
-    this.fullStartPos = pos;
+    let curPos = this.pos | 0;
+    this.fullStartPos = curPos;
     let flags = TokenFlags.None;
+    let ch = CharacterCodes.EOF;
     if (this.skipTrivia) {
-      for (; pos < end; pos = (pos + 1) | 0) {
-        const c = chars[pos] | 0;
+      for (; curPos < end; curPos = (curPos + 1) | 0) {
+        const c = chars[curPos] | 0;
         if (c === CharacterCodes.space || c === CharacterCodes.tab) {
         } else if (c === CharacterCodes.lineFeed || c === CharacterCodes.carriageReturn) {
           flags |= TokenFlags.PrecedingLineBreak;
         } else {
+          ch = c;
           break;
         }
       }
-      this.pos = pos;
+      this.pos = curPos;
+    } else if (curPos < end) {
+      ch = chars[curPos] | 0;
     }
     this.tokenFlags = flags;
+    this.tokenStart = curPos;
+    if ((((ch | 32) - 97) >>> 0) < 26) {
+      return this.scanAsciiIdentifier(ch, curPos, end);
+    }
     for (;;) {
-      const curPos = this.pos | 0;
-      const ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
-      this.tokenStart = curPos;
-      if ((((ch | 32) - 97) >>> 0) < 26) {
-        return this.scanAsciiIdentifier(ch, curPos, end);
-      }
       switch (ch) {
         case CharacterCodes.tab:
         case CharacterCodes.verticalTab:
         case CharacterCodes.formFeed:
         case CharacterCodes.space:
           if (this.skipTrivia) {
-            let pos = (this.pos + 1) | 0;
-            const end = this.end;
+            let pos = (curPos + 1) | 0;
             while (pos < end) {
               const c = chars[pos] | 0;
               if (c !== CharacterCodes.space && c !== CharacterCodes.tab) break;
               pos = (pos + 1) | 0;
             }
             this.pos = pos;
-            continue;
+            break;
           }
-          this.pos = (this.pos + 1) | 0;
-          while (this.pos < this.end && isWhiteSpaceSingleLine(chars[this.pos] | 0)) this.pos = (this.pos + 1) | 0;
+          curPos = (curPos + 1) | 0;
+          while (curPos < end && isWhiteSpaceSingleLine(chars[curPos] | 0)) curPos = (curPos + 1) | 0;
+          this.pos = curPos;
           return (this.token = SyntaxKind.WhitespaceTrivia);
         case CharacterCodes.lineFeed:
         case CharacterCodes.carriageReturn:
           this.tokenFlags |= TokenFlags.PrecedingLineBreak;
           if (this.skipTrivia) {
-            let pos = (this.pos + 1) | 0;
-            const end = this.end;
+            let pos = (curPos + 1) | 0;
             while (pos < end) {
               const c = chars[pos] | 0;
               if (c !== CharacterCodes.space && (c < CharacterCodes.tab || c > CharacterCodes.carriageReturn)) break;
               pos = (pos + 1) | 0;
             }
             this.pos = pos;
-            continue;
+            break;
           }
           this.pos =
-            (this.pos +
-              (ch === CharacterCodes.carriageReturn && (chars[this.pos + 1] | 0) === CharacterCodes.lineFeed ? 2 : 1)) |
+            (curPos +
+              (ch === CharacterCodes.carriageReturn && (chars[(curPos + 1) | 0] | 0) === CharacterCodes.lineFeed
+                ? 2
+                : 1)) |
             0;
           return (this.token = SyntaxKind.NewLineTrivia);
         case CharacterCodes.exclamation:
-          if ((chars[this.pos + 1] | 0) === CharacterCodes.equals) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.equals) {
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.ExclamationEqualsEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.ExclamationEqualsToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.ExclamationToken);
         case CharacterCodes.doubleQuote:
         case CharacterCodes.singleQuote:
@@ -1299,121 +1370,121 @@ export class Scanner {
         case CharacterCodes.backtick:
           return (this.token = this.scanTemplateAndSetTokenValue(false));
         case CharacterCodes.percent:
-          if ((chars[this.pos + 1] | 0) === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.equals) {
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.PercentEqualsToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.PercentToken);
         case CharacterCodes.ampersand: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (next === CharacterCodes.ampersand) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.AmpersandAmpersandEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.AmpersandAmpersandToken);
           }
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.AmpersandEqualsToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.AmpersandToken);
         }
         case CharacterCodes.openParen:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.OpenParenToken);
         case CharacterCodes.closeParen:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.CloseParenToken);
         case CharacterCodes.asterisk: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.AsteriskEqualsToken);
           }
           if (next === CharacterCodes.asterisk) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.AsteriskAsteriskEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.AsteriskAsteriskToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           if (
             this.skipJSDocLeadingAsterisks !== 0 &&
             (this.tokenFlags & TokenFlags.PrecedingJSDocLeadingAsterisks) === 0 &&
             (this.tokenFlags & TokenFlags.PrecedingLineBreak) !== 0
           ) {
             this.tokenFlags |= TokenFlags.PrecedingJSDocLeadingAsterisks;
-            continue;
+            break;
           }
           return (this.token = SyntaxKind.AsteriskToken);
         }
         case CharacterCodes.plus: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.PlusEqualsToken);
           }
           if (next === CharacterCodes.plus) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.PlusPlusToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.PlusToken);
         }
         case CharacterCodes.comma:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.CommaToken);
         case CharacterCodes.minus: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.MinusEqualsToken);
           }
           if (next === CharacterCodes.minus) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.MinusMinusToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.MinusToken);
         }
         case CharacterCodes.dot: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (isDigit(next)) return (this.token = this.scanNumber());
-          if (next === CharacterCodes.dot && (chars[this.pos + 2] | 0) === CharacterCodes.dot) {
-            this.pos = (this.pos + 3) | 0;
+          if (next === CharacterCodes.dot && (chars[(curPos + 2) | 0] | 0) === CharacterCodes.dot) {
+            this.pos = (curPos + 3) | 0;
             return (this.token = SyntaxKind.DotDotDotToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.DotToken);
         }
         case CharacterCodes.slash: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (next === CharacterCodes.slash) {
-            const pos = this.lineCommentEnd((this.pos + 2) | 0);
+            const pos = this.lineCommentEnd((curPos + 2) | 0);
             this.pos = pos;
-            this.processCommentDirective(this.tokenStart, pos, false);
-            if (this.skipTrivia) continue;
+            this.processCommentDirective(curPos, pos, false);
+            if (this.skipTrivia) break;
             return (this.token = SyntaxKind.SingleLineCommentTrivia);
           }
           if (next === CharacterCodes.asterisk) {
-            if (this.scanMultiLineComment()) continue;
+            if (this.scanMultiLineComment()) break;
             return (this.token = SyntaxKind.MultiLineCommentTrivia);
           }
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.SlashEqualsToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.SlashToken);
         }
         case CharacterCodes._0: {
-          const next = chars[this.pos + 1] | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
           if (next === CharacterCodes.X || next === CharacterCodes.x) return (this.token = this.scanHexNumber());
           if (next === CharacterCodes.B || next === CharacterCodes.b)
             return (this.token = this.scanBinaryOrOctalNumber(2));
@@ -1432,143 +1503,143 @@ export class Scanner {
         case CharacterCodes._9:
           return (this.token = this.scanNumber());
         case CharacterCodes.colon:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.ColonToken);
         case CharacterCodes.semicolon:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.SemicolonToken);
         case CharacterCodes.lessThan: {
-          const next = chars[this.pos + 1] | 0;
-          if (next === CharacterCodes.lessThan && isConflictMarkerTrivia(this.text, this.pos)) {
-            if (this.scanConflictMarker()) continue;
+          const next = chars[(curPos + 1) | 0] | 0;
+          if (next === CharacterCodes.lessThan && isConflictMarkerTrivia(this.text, curPos)) {
+            if (this.scanConflictMarker()) break;
             return (this.token = SyntaxKind.ConflictMarkerTrivia);
           }
           if (next === CharacterCodes.lessThan) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.LessThanLessThanEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.LessThanLessThanToken);
           }
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.LessThanEqualsToken);
           }
           if (
             this.languageVariant === LanguageVariant.JSX &&
             next === CharacterCodes.slash &&
-            (chars[this.pos + 2] | 0) !== CharacterCodes.asterisk
+            (chars[(curPos + 2) | 0] | 0) !== CharacterCodes.asterisk
           ) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.LessThanSlashToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.LessThanToken);
         }
         case CharacterCodes.equals: {
-          const next = chars[this.pos + 1] | 0;
-          if (next === CharacterCodes.equals && isConflictMarkerTrivia(this.text, this.pos)) {
-            if (this.scanConflictMarker()) continue;
+          const next = chars[(curPos + 1) | 0] | 0;
+          if (next === CharacterCodes.equals && isConflictMarkerTrivia(this.text, curPos)) {
+            if (this.scanConflictMarker()) break;
             return (this.token = SyntaxKind.ConflictMarkerTrivia);
           }
           if (next === CharacterCodes.equals) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.EqualsEqualsEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.EqualsEqualsToken);
           }
           if (next === CharacterCodes.greaterThan) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.EqualsGreaterThanToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.EqualsToken);
         }
         case CharacterCodes.greaterThan:
-          if ((chars[this.pos + 1] | 0) === CharacterCodes.greaterThan && isConflictMarkerTrivia(this.text, this.pos)) {
-            if (this.scanConflictMarker()) continue;
+          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.greaterThan && isConflictMarkerTrivia(this.text, curPos)) {
+            if (this.scanConflictMarker()) break;
             return (this.token = SyntaxKind.ConflictMarkerTrivia);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.GreaterThanToken);
         case CharacterCodes.question: {
-          const next = chars[this.pos + 1] | 0;
-          if (next === CharacterCodes.dot && !isDigit(chars[this.pos + 2] | 0)) {
-            this.pos = (this.pos + 2) | 0;
+          const next = chars[(curPos + 1) | 0] | 0;
+          if (next === CharacterCodes.dot && !isDigit(chars[(curPos + 2) | 0] | 0)) {
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.QuestionDotToken);
           }
           if (next === CharacterCodes.question) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.QuestionQuestionEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.QuestionQuestionToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.QuestionToken);
         }
         case CharacterCodes.openBracket:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.OpenBracketToken);
         case CharacterCodes.closeBracket:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.CloseBracketToken);
         case CharacterCodes.caret:
-          if ((chars[this.pos + 1] | 0) === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.equals) {
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.CaretEqualsToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.CaretToken);
         case CharacterCodes.openBrace:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.OpenBraceToken);
         case CharacterCodes.bar: {
-          const next = chars[this.pos + 1] | 0;
-          if (next === CharacterCodes.bar && isConflictMarkerTrivia(this.text, this.pos)) {
-            if (this.scanConflictMarker()) continue;
+          const next = chars[(curPos + 1) | 0] | 0;
+          if (next === CharacterCodes.bar && isConflictMarkerTrivia(this.text, curPos)) {
+            if (this.scanConflictMarker()) break;
             return (this.token = SyntaxKind.ConflictMarkerTrivia);
           }
           if (next === CharacterCodes.bar) {
-            if ((chars[this.pos + 2] | 0) === CharacterCodes.equals) {
-              this.pos = (this.pos + 3) | 0;
+            if ((chars[(curPos + 2) | 0] | 0) === CharacterCodes.equals) {
+              this.pos = (curPos + 3) | 0;
               return (this.token = SyntaxKind.BarBarEqualsToken);
             }
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.BarBarToken);
           }
           if (next === CharacterCodes.equals) {
-            this.pos = (this.pos + 2) | 0;
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.BarEqualsToken);
           }
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.BarToken);
         }
         case CharacterCodes.closeBrace:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.CloseBraceToken);
         case CharacterCodes.tilde:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.TildeToken);
         case CharacterCodes.at:
-          this.pos = (this.pos + 1) | 0;
+          this.pos = (curPos + 1) | 0;
           return (this.token = SyntaxKind.AtToken);
         case CharacterCodes.backslash:
           if (this.scanIdentifier(0, IdentifierVariant.Standard))
             return (this.token = getIdentifierToken(this.tokenValue));
           return this.scanInvalidCharacter();
         case CharacterCodes.hash:
-          if ((chars[this.pos + 1] | 0) === CharacterCodes.exclamation) {
-            if (this.pos === 0) {
+          if ((chars[(curPos + 1) | 0] | 0) === CharacterCodes.exclamation) {
+            if (curPos === 0) {
               this.pos = scanShebangTrivia(this.text, 0) | 0;
-              continue;
+              break;
             }
-            this.errorAt(Diagnostics.X_can_only_be_used_at_the_start_of_a_file, this.pos, 2, noArgs);
-            this.pos = (this.pos + 2) | 0;
+            this.errorAt(Diagnostics.X_can_only_be_used_at_the_start_of_a_file, curPos, 2, noArgs);
+            this.pos = (curPos + 2) | 0;
             return (this.token = SyntaxKind.Unknown);
           }
           if (!this.scanIdentifier(1, IdentifierVariant.Standard)) {
@@ -1578,7 +1649,7 @@ export class Scanner {
           return (this.token = SyntaxKind.PrivateIdentifier);
         default: {
           if (ch < 0) return (this.token = SyntaxKind.EndOfFile);
-          if ((((ch | 32) - 97) >>> 0) < 26 || ch === CharacterCodes._ || ch === CharacterCodes.$) {
+          if (ch === CharacterCodes._ || ch === CharacterCodes.$) {
             return this.scanAsciiIdentifier(ch, curPos, end);
           }
           if (this.scanIdentifier(0, IdentifierVariant.Standard)) return (this.token = this.identifierKind());
@@ -1589,39 +1660,49 @@ export class Scanner {
             return (this.token = SyntaxKind.NonTextFileMarkerTrivia);
           }
           if (isWhiteSpaceSingleLine(codePoint)) {
-            this.pos = (this.pos + 1) | 0;
-            if (codePoint === CharacterCodes.nextLine || this.skipTrivia) continue;
-            while (this.pos < this.end && isWhiteSpaceSingleLine(chars[this.pos] | 0)) this.pos = (this.pos + 1) | 0;
+            curPos = (curPos + 1) | 0;
+            this.pos = curPos;
+            if (codePoint === CharacterCodes.nextLine || this.skipTrivia) break;
+            while (curPos < end && isWhiteSpaceSingleLine(chars[curPos] | 0)) curPos = (curPos + 1) | 0;
+            this.pos = curPos;
             return (this.token = SyntaxKind.WhitespaceTrivia);
           }
           if (isLineBreak(codePoint)) {
             this.tokenFlags |= TokenFlags.PrecedingLineBreak;
-            this.pos = (this.pos + 1) | 0;
-            continue;
+            this.pos = (curPos + 1) | 0;
+            break;
           }
           return this.scanInvalidCharacter();
         }
+      }
+      curPos = this.pos | 0;
+      ch = curPos < end ? chars[curPos] | 0 : CharacterCodes.EOF;
+      this.tokenStart = curPos;
+      if ((((ch | 32) - 97) >>> 0) < 26) {
+        return this.scanAsciiIdentifier(ch, curPos, end);
       }
     }
   }
 
   /** Fast path for ASCII identifiers and keywords, outlined out of `scan` to avoid spilling in the 45-case switch. */
-  private scanAsciiIdentifier(ch: number, start: number, rawEnd: number): SyntaxKind {
+  private scanAsciiIdentifier(ch: number, start: number, _rawEnd: number): SyntaxKind {
     ch = ch | 0;
     start = start | 0;
-    rawEnd = rawEnd | 0;
     const chars = this.chars;
-    const charsLen = chars.length | 0;
-    const end = rawEnd < charsLen ? rawEnd : charsLen;
-    const identPart = asciiIdentPart;
     let p = (start + 1) | 0;
     let hash = Math.imul((0x811c9dc5 | 0) ^ ch, 0x01000193);
-    for (; p < end; p = (p + 1) | 0) {
+    let next = 0;
+    const identPart = asciiIdentPart;
+    // `chars` is zero-padded by 4 units at `this.end`, so `c === 0` terminates cleanly without `p < end`.
+    for (;;) {
       const c = chars[p]! | 0;
-      if (c >= 128 || (identPart[c]! | 0) === 0) break;
+      if (c >= 128 || identPart[c] === 0) {
+        next = c;
+        break;
+      }
       hash = Math.imul(hash ^ c, 0x01000193);
+      p = (p + 1) | 0;
     }
-    const next = p < end ? chars[p]! | 0 : CharacterCodes.EOF;
     if (next <= CharacterCodes.maxAsciiCharacter && next !== CharacterCodes.backslash) {
       this.pos = p | 0;
       this.valueStart = start | 0;
@@ -1639,8 +1720,8 @@ export class Scanner {
         const base = (kind * 12) | 0;
         const kwUnits = keywordUnits;
         let k = 0;
-        for (; k < length; k++) {
-          if ((chars[start + k]! | 0) !== (kwUnits[base + k]! | 0)) break;
+        for (; k < length; k = (k + 1) | 0) {
+          if ((chars[(start + k) | 0]! | 0) !== (kwUnits[(base + k) | 0]! | 0)) break;
         }
         if (k === length) return (this.token = kind);
       }

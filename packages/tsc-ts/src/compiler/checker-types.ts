@@ -585,37 +585,14 @@ export class TypeListCache<V> {
       const b = types[1]!;
       if (this.firstTwoA === a && this.firstTwoB === b) return this.firstTwoVal;
       const lists = this.lists;
-      return lists === undefined ? undefined : this.get2Hashed(hash | 0, a, b, lists);
+      if (lists === undefined) return undefined;
+      return this.get2Hashed(hash | 0, a, b, lists);
     }
     const lists = this.lists;
     if (lists === undefined) return undefined;
     const h = hash | 0;
     const slots = this.slots;
-    if (slots === undefined) {
-      if (lists.length === 0 || this.firstHash !== h) return undefined;
-      const tags = this.tags;
-      const aliases = this.aliases;
-      if (tags !== undefined && (tags[0]! | 0) !== wantTag) return undefined;
-      if (tags === undefined && wantTag !== 0) return undefined;
-      const existing = lists[0]!;
-      if (aliases === undefined && alias === undefined) {
-        if (
-          existing === types ||
-          (existing.length === len &&
-            (len === 0 ||
-              (len === 3
-                ? existing[0] === types[0] && existing[1] === types[1] && existing[2] === types[2]
-                : len === 2
-                  ? existing[0] === types[0] && existing[1] === types[1]
-                  : len === 1
-                    ? existing[0] === types[0]
-                    : false)))
-        )
-          return this.values![0];
-        if (existing.length !== len || len <= 3) return undefined;
-      }
-      return this.getSingleSlow(types, alias, existing, aliases);
-    }
+    if (slots === undefined) return this.getSingle(h, types, alias, wantTag, lists);
     const mask = this.mask;
     const i0 = (h ^ (h >>> 15)) & mask;
     const p0 = i0 << 1;
@@ -642,15 +619,24 @@ export class TypeListCache<V> {
           return this.values![entry];
       }
     }
-    return this.getProbe(h, types, alias, wantTag, i0, mask, lists, slots);
+    return this.getProbe(h, types, alias, wantTag, i0);
   }
 
-  private getSingleSlow(
+  private getSingle(
+    h: number,
     types: readonly Type[],
     alias: TypeAlias | undefined,
-    existing: readonly Type[],
-    aliases: (TypeAlias | undefined)[] | undefined,
+    wantTag: number,
+    lists: (readonly Type[])[],
   ): V | undefined {
+    h = h | 0;
+    wantTag = wantTag | 0;
+    if (lists.length === 0 || this.firstHash !== h) return undefined;
+    const tags = this.tags;
+    if (tags !== undefined && (tags[0]! | 0) !== wantTag) return undefined;
+    if (tags === undefined && wantTag !== 0) return undefined;
+    const aliases = this.aliases;
+    const existing = lists[0]!;
     if (
       (existing === types || sameTypeListParts(existing, types)) &&
       (aliases === undefined ? alias === undefined : sameAliasParts(aliases[0], alias))
@@ -665,14 +651,13 @@ export class TypeListCache<V> {
     alias: TypeAlias | undefined,
     wantTag: number,
     i: number,
-    mask: number,
-    lists: (readonly Type[])[],
-    slots: Int32Array,
   ): V | undefined {
     h = h | 0;
     wantTag = wantTag | 0;
     i = i | 0;
-    mask = mask | 0;
+    const mask = this.mask | 0;
+    const lists = this.lists!;
+    const slots = this.slots!;
     const len = types.length;
     const tags = this.tags;
     const aliases = this.aliases;
@@ -900,6 +885,19 @@ export class TypeListTable {
     const h = hash | 0;
     const slots = this.slots;
     const mask = this.mask;
+    const i = (h ^ (h >>> 15)) & mask;
+    const p = i << 1;
+    const e1 = slots[p + 1]! | 0;
+    if (e1 !== 0 && (slots[p]! | 0) === h) {
+      const existing = this.lists[(e1 - 1) | 0]!;
+      if (existing.length === 2 && existing[0] === t0 && existing[1] === t1) return existing;
+    }
+    return this.intern2Slow(h, t0, t1);
+  }
+
+  private intern2Slow(h: number, t0: Type, t1: Type): Type[] {
+    const slots = this.slots;
+    const mask = this.mask;
     const lists = this.lists;
     let i = (h ^ (h >>> 15)) & mask;
     for (;;) {
@@ -928,6 +926,29 @@ export class TypeListTable {
     if (len === 0) return borrowed ? emptyTypes : types;
     if (len === 1) return this.intern1(types[0]!, types, borrowed);
     const h = hash | 0;
+    const slots = this.slots;
+    const mask = this.mask;
+    const i = (h ^ (h >>> 15)) & mask;
+    const p = i << 1;
+    const e1 = slots[p + 1]! | 0;
+    if (e1 !== 0 && (slots[p]! | 0) === h) {
+      const existing = this.lists[(e1 - 1) | 0]!;
+      if (
+        existing === types ||
+        (len === 2 && existing.length === 2 && existing[0] === types[0] && existing[1] === types[1]) ||
+        (len === 3 &&
+          existing.length === 3 &&
+          existing[0] === types[0] &&
+          existing[1] === types[1] &&
+          existing[2] === types[2])
+      )
+        return existing;
+    }
+    return this.internSlow(h, types, borrowed);
+  }
+
+  private internSlow(h: number, types: Type[], borrowed: boolean): Type[] {
+    const len = types.length;
     const slots = this.slots;
     const mask = this.mask;
     const lists = this.lists;
@@ -1095,17 +1116,22 @@ export class ReferenceCache {
       const first = this.first;
       if (first === undefined || this.firstHash !== h) return undefined;
       const args = first.resolvedTypeArguments!;
-      if (
-        args === typeArguments ||
-        (len === 2
-          ? args.length === 2 && args[0] === typeArguments[0] && args[1] === typeArguments[1]
-          : sameTypeListParts(args, typeArguments))
-      )
-        return first;
-      return undefined;
+      if (args === typeArguments) return first;
+      if (len === 2) return args.length === 2 && args[0] === typeArguments[0] && args[1] === typeArguments[1] ? first : undefined;
+      return this.getFirstSlow(typeArguments, first);
     }
+    return this.getTable(h, typeArguments, slots);
+  }
+
+  private getFirstSlow(typeArguments: readonly Type[], first: TypeReference): TypeReference | undefined {
+    return sameTypeListParts(first.resolvedTypeArguments!, typeArguments) ? first : undefined;
+  }
+
+  private getTable(h: number, typeArguments: readonly Type[], slots: Int32Array): TypeReference | undefined {
+    h = h | 0;
     const refs = this.refs!;
     const mask = this.mask;
+    const len = typeArguments.length;
     const t0 = len === 2 ? typeArguments[0] : undefined;
     const t1 = len === 2 ? typeArguments[1] : undefined;
     let i = (h ^ (h >>> 15)) & mask;
@@ -2237,7 +2263,12 @@ export function getNonDistributedTypeParameter(t: Type): Type {
 
 /** What `mapper` maps `t` to, a distributed type parameter as the type parameter it was made from. */
 export function getMappedType(t: Type, mapper: TypeMapper): Type {
-  return mapper.map(getNonDistributedTypeParameter(t));
+  const k =
+    (t.flags & TypeFlags.TypeParameter) !== 0 && (t.objectFlags & ObjectFlags.IsDistributed) !== 0
+      ? (t as TypeParameter).constraint!
+      : t;
+  if (mapper instanceof SimpleTypeMapper) return k === mapper.source ? mapper.target : k;
+  return mapper.map(k);
 }
 
 /** `keyof T`. */
@@ -2700,6 +2731,14 @@ export class ArrayTypeMapper extends TypeMapper {
     const sources = this.sources;
     const len = sources.length;
     if (len === 2) return type === sources[0] ? this.targets[0]! : type === sources[1] ? this.targets[1]! : type;
+    if (len === 3)
+      return type === sources[0]
+        ? this.targets[0]!
+        : type === sources[1]
+          ? this.targets[1]!
+          : type === sources[2]
+            ? this.targets[2]!
+            : type;
     for (let i = 0; i < len; i++) if (type === sources[i]!) return this.targets[i]!;
     return type;
   }

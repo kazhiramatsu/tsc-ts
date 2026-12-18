@@ -10,7 +10,7 @@ import { bindSourceFile } from './binder.js';
 import { forgetRangeScannerFile } from './binder-utilities.js';
 import { checkGrammarSourceFileInParseThread } from './checker-grammar.js';
 import { useThreadTextCaches } from './diagnostics.js';
-import { CompilerHost, FileLoader } from './file-loader.js';
+import { CompilerHost, FileLoader, type ParseTask } from './file-loader.js';
 import { isFastMode } from './fast-mode.js';
 import { computeHash } from './incremental.js';
 import { type CompilerOptions, isIncremental } from './options.js';
@@ -179,12 +179,34 @@ export class ParseThread {
     const start = performance.now();
     const added = new LoadJobs();
     const files = this.host.prepared;
-    for (let i = 0; i < chunk.names.length; i++) {
-      const before = files.length;
-      const loaded = this.loader.loadAhead(chunk.kinds[i]!, chunk.names[i]!, chunk.depths[i]!, added);
-      // What the loader found loading the file it just prepared.
-      if (loaded !== undefined && files.length === before + 1 && files[before]!.file === loaded.file)
-        files[before]!.loaded = loaded;
+    const count = chunk.names.length;
+    if (count <= 1) {
+      for (let i = 0; i < count; i++) {
+        const before = files.length;
+        const loaded = this.loader.loadAhead(chunk.kinds[i]!, chunk.names[i]!, chunk.depths[i]!, added);
+        // What the loader found loading the file it just prepared.
+        if (loaded !== undefined && files.length === before + 1 && files[before]!.file === loaded.file)
+          files[before]!.loaded = loaded;
+      }
+    } else {
+      // Parse+bind all files in the chunk back-to-back before running module resolution for any of
+      // them, so transient module-resolution scratch stays in young gen instead of being promoted
+      // to old/published memory by the next file's arena.
+      const tasks: (ParseTask | undefined)[] = [];
+      const preparedIdx: number[] = [];
+      for (let i = 0; i < count; i++) {
+        const before = files.length;
+        const task = this.loader.loadAheadParse(chunk.kinds[i]!, chunk.names[i]!);
+        tasks.push(task);
+        preparedIdx.push(files.length === before + 1 ? before : -1);
+      }
+      for (let i = 0; i < count; i++) {
+        const task = tasks[i];
+        if (task === undefined) continue;
+        const loaded = this.loader.loadAheadResolve(task, chunk.depths[i]!, added);
+        const idx = preparedIdx[i]!;
+        if (loaded !== undefined && idx >= 0 && files[idx]!.file === loaded.file) files[idx]!.loaded = loaded;
+      }
     }
     this.host.prepared = [];
     // Deduplicate added jobs already reported by this thread at <= depth, then stat only unique files.

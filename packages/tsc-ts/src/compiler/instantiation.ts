@@ -1262,7 +1262,7 @@ export function instantiateTypeAlias(
   } else {
     const instantiated = instantiateTypes(c, src, mapper);
     typeArguments =
-      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated);
+      instantiated === src ? src : c.typeLists.intern(typeListHash(instantiated, undefined, 0), instantiated, false);
   }
   // The alias's type keeps its type arguments.
   return new TypeAlias(alias.symbol, typeArguments);
@@ -1474,10 +1474,9 @@ export function newInstantiatedSymbol(c: Checker, symbol: Symbol, mapper: TypeMa
       (CheckFlags.Readonly | CheckFlags.Late | CheckFlags.OptionalParameter | CheckFlags.RestParameter));
   result.copyDeclarationsFrom(symbol);
   result.parent = symbol.parent;
-  const id = getSymbolId(result);
   if (c.symbolNameTypes.size !== 0) {
     const nameType = c.symbolNameTypes.get(getSymbolId(symbol));
-    if (nameType !== undefined) c.symbolNameTypes.set(id, nameType);
+    if (nameType !== undefined) c.symbolNameTypes.set(getSymbolId(result), nameType);
   }
   return result;
 }

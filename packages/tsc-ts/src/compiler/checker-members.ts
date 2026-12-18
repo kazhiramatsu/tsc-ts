@@ -958,14 +958,26 @@ export class PropertyMembers extends PendingMembers {
     const names = this.names;
     if (names === undefined) {
       const len = properties.length;
-      for (let i = 0; i < len; i = (i + 1) | 0) {
-        const p = properties[i]!;
-        if (p.name === name) return p;
-      }
-      return undefined;
+      if (len === 0) return undefined;
+      const p0 = properties[0]!;
+      if (p0.name === name) return p0;
+      if (len === 1) return undefined;
+      const p1 = properties[1]!;
+      if (p1.name === name) return p1;
+      if (len === 2) return undefined;
+      return this.getLinearFrom2(properties, name, len);
     }
     const position = names.positions.get(name);
     return position !== undefined ? properties[position | 0] : undefined;
+  }
+
+  private getLinearFrom2(properties: Symbol[], name: string, len: number): Symbol | undefined {
+    len = len | 0;
+    for (let i = 2; i < len; i = (i + 1) | 0) {
+      const p = properties[i]!;
+      if (p.name === name) return p;
+    }
+    return undefined;
   }
 
   has(name: string): number {
@@ -2490,6 +2502,93 @@ export function getPropertyOfTypeEx(
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
 }
 
+function rememberPendingHit(pending: PendingInstantiatedMembers, hit: Symbol, pos: number): Symbol {
+  if (pending.firstInstantiated === undefined) {
+    pending.firstInstantiated = hit;
+    pending.firstPos = pos | 0;
+  } else if (pending.secondInstantiated === undefined) {
+    pending.secondInstantiated = hit;
+    pending.secondPos = pos | 0;
+  }
+  return hit;
+}
+
+function finishPendingHitOrMiss(
+  c: Checker,
+  t: StructuredType,
+  name: string,
+  hit: Symbol | undefined,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  if (hit !== undefined) {
+    if (includeTypeOnlyMembers) return hit;
+    const tSym = t.symbol;
+    if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (hit.flags & SymbolFlags.Value) !== 0)
+      return hit;
+  } else {
+    if (skipObjectFunctionPropertyAugment) return undefined;
+    const allAug = c.augmentMemberNames;
+    if (allAug !== undefined) {
+      const len = name.length;
+      if (
+        len !== 0 &&
+        ((c.augmentFirstMask & (1 << (name.charCodeAt(0) & 31))) === 0 ||
+          (c.augmentLastMask & (1 << (name.charCodeAt(len - 1) & 31))) === 0)
+      )
+        return undefined;
+      if (!allAug.has(name)) return undefined;
+    }
+  }
+  return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function finishPendingInherited(
+  c: Checker,
+  t: StructuredType,
+  pending: PendingInstantiatedMembers,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  const hit = pending.getInheritedOnly(name);
+  return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function finishPendingInstantiate(
+  c: Checker,
+  t: StructuredType,
+  pending: PendingInstantiatedMembers,
+  name: string,
+  pos: number,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  const hit = pending.ownMemberInstantiate(pos | 0, pending.sourceMembers[pos | 0]!);
+  return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
+function getPropertyOfSmallPropertyMembers(
+  c: Checker,
+  t: StructuredType,
+  pending: PropertyMembers,
+  name: string,
+  skipObjectFunctionPropertyAugment: boolean,
+  includeTypeOnlyMembers: boolean,
+): Symbol | undefined {
+  const properties = pending.materializedProperties!;
+  const len = properties.length;
+  let hit: Symbol | undefined;
+  for (let i = 1; i < len; i = (i + 1) | 0) {
+    const p = properties[i]!;
+    if (p.name === name) {
+      hit = p;
+      break;
+    }
+  }
+  return finishPendingHitOrMiss(c, t, name, hit, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
+}
+
 function getPropertyOfPendingMembers(
   c: Checker,
   t: StructuredType,
@@ -2508,7 +2607,7 @@ function getPropertyOfPendingMembers(
       const position = pending.positions.get(name);
       if (position === undefined) {
         if ((pending.baseAndFlags >>> 8) !== 0) {
-          hit = pending.getInheritedOnly(name);
+          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
         }
       } else {
         const pos = position | 0;
@@ -2516,19 +2615,29 @@ function getPropertyOfPendingMembers(
         const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
         if (st === MemberState.Kept) {
           hit = pending.sourceMembers[pos]!;
-          if (pending.firstInstantiated === undefined) {
-            pending.firstInstantiated = hit;
-            pending.firstPos = pos;
-          } else if (pending.secondInstantiated === undefined) {
-            pending.secondInstantiated = hit;
-            pending.secondPos = pos;
+          if (
+            includeTypeOnlyMembers ||
+            ((t.symbol === undefined || (t.symbol.flags & SymbolFlags.ValueModule) === 0) &&
+              (hit.flags & SymbolFlags.Value) !== 0)
+          ) {
+            if (pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) return hit;
+            return rememberPendingHit(pending, hit, pos);
           }
         } else if (st === MemberState.Instantiated) {
           const byPos = pending.instantiatedByPos;
           if (byPos !== undefined) hit = byPos[pos];
-          if (hit === undefined) hit = pending.ownMemberInstantiate(pos, pending.sourceMembers[pos]!);
+          if (hit === undefined)
+            return finishPendingInstantiate(
+              c,
+              t,
+              pending,
+              name,
+              pos,
+              skipObjectFunctionPropertyAugment,
+              includeTypeOnlyMembers,
+            );
         } else if ((pending.baseAndFlags >>> 8) !== 0) {
-          hit = pending.getInheritedOnly(name);
+          return finishPendingInherited(c, t, pending, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
         }
       }
     }
@@ -2575,6 +2684,31 @@ function getPropertyOfPendingMembers(
             return undefined;
           if (!allAug.has(name)) return undefined;
         }
+      }
+    } else {
+      const properties = pending.materializedProperties!;
+      const len = properties.length;
+      if (len > 0) {
+        const p0 = properties[0]!;
+        if (p0.name === name) {
+          if (includeTypeOnlyMembers) return p0;
+          const tSym = t.symbol;
+          if ((tSym === undefined || (tSym.flags & SymbolFlags.ValueModule) === 0) && (p0.flags & SymbolFlags.Value) !== 0)
+            return p0;
+        } else if (len > 1) {
+          return getPropertyOfSmallPropertyMembers(
+            c,
+            t,
+            pending,
+            name,
+            skipObjectFunctionPropertyAugment,
+            includeTypeOnlyMembers,
+          );
+        } else if (skipObjectFunctionPropertyAugment) {
+          return undefined;
+        }
+      } else if (skipObjectFunctionPropertyAugment) {
+        return undefined;
       }
     }
   } else {

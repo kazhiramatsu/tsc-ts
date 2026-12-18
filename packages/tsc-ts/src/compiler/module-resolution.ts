@@ -285,11 +285,16 @@ function unresolvedModule(diagnostics: readonly Diagnostic[]): ResolvedModule {
 const threadModuleCaches = new Map<Resolver, Map<string, ResolvedModule>>();
 const threadTypeReferenceCaches = new Map<Resolver, Map<string, ResolvedTypeReferenceDirective>>();
 
+const NO_STRINGS: readonly string[] = [];
+
 export class Resolver {
   readonly packageJsonInfoCache: PackageJsonInfoCache;
   private readonly moduleCache = new Map<string, ResolvedModule>();
   private readonly typeReferenceCache = new Map<string, ResolvedTypeReferenceDirective>();
   private pathPatterns: ParsedPatterns | undefined;
+  private readonly conditionsImport: readonly string[];
+  private readonly conditionsRequire: readonly string[];
+  private readonly conditionsNone: readonly string[];
   private shared = false;
 
   constructor(
@@ -302,6 +307,19 @@ export class Resolver {
   ) {
     this.packageJsonInfoCache =
       packageJsonInfoCache ?? new PackageJsonInfoCache(host.getCurrentDirectory(), host.useCaseSensitiveFileNames());
+    this.conditionsImport = getConditions(options, ModuleKind.ESNext);
+    this.conditionsRequire = getConditions(options, ModuleKind.CommonJS);
+    this.conditionsNone = getConditions(options, ModuleKind.None);
+  }
+
+  /** Cached conditions for the resolver's own options. */
+  getCachedConditions(options: CompilerOptions, mode: ResolutionMode): readonly string[] {
+    if (options === this.options) {
+      if (mode === ModuleKind.ESNext) return this.conditionsImport;
+      if (mode === ModuleKind.CommonJS) return this.conditionsRequire;
+      if (mode === ModuleKind.None) return this.conditionsNone;
+    }
+    return getConditions(options, mode);
   }
 
   /**
@@ -673,7 +691,7 @@ class ResolutionState {
   isConfigLookup = false;
   features: number = Features.None;
   esmMode = false;
-  conditions: readonly string[] = [];
+  conditions: readonly string[] = NO_STRINGS;
   extensions: number;
   resolvePackageDirectoryOnly = false;
   /**
@@ -682,7 +700,7 @@ class ResolutionState {
    */
   candidateEndingIsFromConfig = false;
   resolvedPackageDirectory = false;
-  diagnostics: Diagnostic[] = [];
+  diagnostics: Diagnostic[] | undefined = undefined;
   private pathPatterns: ParsedPatterns | undefined;
 
   constructor(
@@ -704,16 +722,16 @@ class ResolutionState {
       case ModuleResolutionKind.Node16:
         this.features = Features.Node16Default;
         this.esmMode = mode === ModuleKind.ESNext;
-        this.conditions = getConditions(options, mode);
+        this.conditions = resolver.getCachedConditions(options, mode);
         break;
       case ModuleResolutionKind.NodeNext:
         this.features = Features.NodeNextDefault;
         this.esmMode = mode === ModuleKind.ESNext;
-        this.conditions = getConditions(options, mode);
+        this.conditions = resolver.getCachedConditions(options, mode);
         break;
       case ModuleResolutionKind.Bundler:
         this.features = bundlerFeatures(options);
-        this.conditions = getConditions(options, mode);
+        this.conditions = resolver.getCachedConditions(options, mode);
         break;
     }
   }
@@ -860,13 +878,14 @@ class ResolutionState {
       }
       this.features &= ~Features.Exports;
       this.extensions &= Extensions.TypeScript | Extensions.Declaration;
-      const diagnosticsCount = this.diagnostics.length;
+      const diagnosticsCount = this.diagnostics !== undefined ? this.diagnostics.length : 0;
       const alternate = this.resolveNodeLikeWorker();
       if (alternate.resolvedFileName !== '' && alternate.isExternalLibraryImport) {
         result.alternateResult = alternate.resolvedFileName;
       }
       // Results share the array, so truncate a copy.
-      if (this.diagnostics.length !== diagnosticsCount) this.diagnostics = this.diagnostics.slice(0, diagnosticsCount);
+      if (this.diagnostics !== undefined && this.diagnostics.length !== diagnosticsCount)
+        this.diagnostics = diagnosticsCount === 0 ? undefined : this.diagnostics.slice(0, diagnosticsCount);
     }
     return result;
   }
@@ -1279,6 +1298,7 @@ class ResolutionState {
     } else if (configFilePath !== '') {
       rootDir = getDirectoryPath(configFilePath);
     } else {
+      if (this.diagnostics === undefined) this.diagnostics = [];
       this.diagnostics.push(
         createDiagnostic(
           undefined,
@@ -1523,7 +1543,7 @@ class ResolutionState {
   }
 
   createResolvedModule(resolved: Resolved | undefined, isExternalLibraryImport: boolean): ResolvedModule {
-    const diagnostics = this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics;
+    const diagnostics = this.diagnostics === undefined || this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics;
     if (resolved === undefined) return unresolvedModule(diagnostics);
     return {
       resolvedFileName: resolved.path,
@@ -1547,7 +1567,7 @@ class ResolutionState {
       false,
       undefined,
       false,
-      this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics,
+      this.diagnostics === undefined || this.diagnostics.length === 0 ? NO_DIAGNOSTICS : this.diagnostics,
     );
     if (resolved === undefined || resolved.path === '') return result;
     if (!extensionIsTs(resolved.extension)) throw new Error('expected a TypeScript file extension');

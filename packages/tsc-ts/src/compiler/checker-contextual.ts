@@ -255,8 +255,9 @@ export function getContextualTypeId(c: Checker, node: Node): number {
 export function isCheckedWithoutContextualType(c: Checker, node: Node): boolean {
   if (c.flowLoopStack.length !== 0) return false;
   if (c.flowReduceLabels.length !== 0) return false;
-  if (findContextualNode(c, node, true) >= 0) return false;
-  if (getInferenceContext(c, node) !== undefined) return false;
+  const caches = c.inferenceCaches;
+  if (caches.contextualDepth !== 0 && findContextualNode(c, node, true) >= 0) return false;
+  if (caches.activeInferenceCount !== 0 && getInferenceContext(c, node) !== undefined) return false;
   const parent = node.parent;
   if (parent === undefined) return true;
   switch (parent.kind) {
@@ -363,6 +364,7 @@ export function popInferenceContext(c: Checker): void {
 /** The inference context of the innermost call argument containing `node`. */
 export function getInferenceContext(c: Checker, node: Node): InferenceContext | undefined {
   const caches = c.inferenceCaches;
+  if (caches.activeInferenceCount === 0) return undefined;
   for (let i = caches.inferenceDepth - 1; i >= 0; i--)
     if (isNodeDescendantOf(node, caches.inferenceNodes[i]!)) return caches.inferenceContexts[i];
   return undefined;

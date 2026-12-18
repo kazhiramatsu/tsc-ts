@@ -420,23 +420,25 @@ export class JSDocParser {
     }
     let precedingLineBreak = p.scanner.hasPrecedingLineBreak();
     let seenLineBreak = false;
-    let indents: string[] = [];
+    let indentStart = -1;
+    let indentEnd = -1;
     while (
       (precedingLineBreak && p.token() === SyntaxKind.AsteriskToken) ||
       p.token() === SyntaxKind.WhitespaceTrivia ||
       p.token() === SyntaxKind.NewLineTrivia
     ) {
-      indents.push(p.scanner.getTokenText());
       if (p.token() === SyntaxKind.NewLineTrivia) {
         precedingLineBreak = true;
         seenLineBreak = true;
-        indents = [];
-      } else if (p.token() === SyntaxKind.AsteriskToken) {
-        precedingLineBreak = false;
+        indentStart = p.scanner.getTokenEnd();
+        indentEnd = indentStart;
+      } else {
+        if (seenLineBreak) indentEnd = p.scanner.getTokenEnd();
+        if (p.token() === SyntaxKind.AsteriskToken) precedingLineBreak = false;
       }
       p.nextTokenJSDoc();
     }
-    return seenLineBreak ? indents.join('') : '';
+    return seenLineBreak && indentEnd > indentStart ? p.scanner.text.substring(indentStart, indentEnd) : '';
   }
 
   parseTag(tags: readonly Node[], margin: number): Node {

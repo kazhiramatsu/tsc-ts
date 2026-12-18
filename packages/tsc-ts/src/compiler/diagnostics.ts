@@ -465,6 +465,15 @@ export function compareCodePoints(a: string, b: string): number {
   // rounds the trip count with a libm ceil call on every call.
   const aLength = a.length | 0;
   const bLength = b.length | 0;
+  if (aLength === 0) return -1;
+  if (bLength === 0) return 1;
+  const x0 = a.charCodeAt(0) | 0;
+  const y0 = b.charCodeAt(0) | 0;
+  if (x0 !== y0 && x0 < 0xd800 && y0 < 0xd800) return x0 < y0 ? -1 : 1;
+  return compareCodePointsLoop(a, b, aLength, bLength);
+}
+
+function compareCodePointsLoop(a: string, b: string, aLength: number, bLength: number): number {
   const length = aLength < bLength ? aLength : bLength;
   for (let i = 0; i < length; i++) {
     let x = a.charCodeAt(i) | 0;

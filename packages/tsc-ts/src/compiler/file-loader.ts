@@ -261,7 +261,7 @@ const noProcessingDiagnostics: readonly ProcessingDiagnostic[] = [];
  * A file to load. Its lists are created on first use: most tasks never get sub-tasks, traces or processing
  * diagnostics, and large programs create hundreds of thousands of tasks.
  */
-class ParseTask {
+export class ParseTask {
   path = '';
   file: SourceFile | undefined = undefined;
   redirectedParseTask: ParseTask | undefined = undefined;
@@ -865,6 +865,16 @@ export class FileLoader {
    * (libraries by name). `depth` is the file's `maxNodeModuleJsDepth` depth.
    */
   loadAhead(kind: LoadKind, name: string, depth: number, out: LoadJobs): LoadedFile | undefined {
+    const task = this.loadAheadParse(kind, name);
+    return task === undefined ? undefined : this.loadAheadResolve(task, depth, out);
+  }
+
+  /**
+   * Phase 1 of batched chunk loading on a parse thread: parses, binds, and grammar-checks the file
+   * (inside the host's arena scope) without running module resolution yet, so a whole chunk's arenas
+   * execute back-to-back before module-resolution scratch is allocated.
+   */
+  loadAheadParse(kind: LoadKind, name: string): ParseTask | undefined {
     let task: ParseTask;
     if (kind === LoadKind.Library) {
       const libFile = this.pathForLibFile(name);
@@ -906,7 +916,13 @@ export class FileLoader {
       task = new ParseTask(fileName, undefined, undefined, false, false, false, undefined);
     }
     task.path = this.toPath(task.normalizedFilePath);
-    this.loadTask(task);
+    this.loadTaskParse(task);
+    return task;
+  }
+
+  /** Phase 2 of batched chunk loading: runs triple-slash/module resolution and builds `LoadedFile`. */
+  loadAheadResolve(task: ParseTask, depth: number, out: LoadJobs): LoadedFile | undefined {
+    this.loadTaskResolve(task);
     const redirected = task.redirectedParseTask;
     if (redirected !== undefined) {
       // A source file of a referenced project: queue its output declaration file, which the program
@@ -1299,6 +1315,96 @@ export class FileLoader {
       if (!other.loaded && !other.isForAutomaticTypeDirective && !isPrepared(other.normalizedFilePath))
         return other.normalizedFilePath;
     return undefined;
+  }
+
+  private loadTaskParse(task: ParseTask): void {
+    task.loaded = true;
+    if (task.isForAutomaticTypeDirective || task.failedLookup) return;
+    const redirect = this.mapper.getParseFileRedirect(task.path);
+    if (redirect !== '') {
+      const redirected = new ParseTask(
+        normalizePath(redirect),
+        task.libFile,
+        task.includeReason,
+        false,
+        false,
+        false,
+        undefined,
+      );
+      task.redirectedParseTask = redirected;
+      task.subTasks = [redirected];
+      return;
+    }
+
+    const fs = this.host.fs;
+    if (hasExtension(task.normalizedFilePath) && this.options.allowNonTsExtensions !== true) {
+      const canonicalFileName = getCanonicalFileName(task.normalizedFilePath, fs.useCaseSensitiveFileNames);
+      if (!this.isSupportedExtension(canonicalFileName)) {
+        task.addProcessingDiagnostic(
+          hasJSFileExtension(canonicalFileName)
+            ? ProcessingDiagnostic.explainingFileInclude(
+                '',
+                task.includeReason,
+                Diagnostics.File_0_is_a_JavaScript_file_Did_you_mean_to_enable_the_allowJs_option,
+                [task.normalizedFilePath],
+              )
+            : ProcessingDiagnostic.explainingFileInclude(
+                '',
+                task.includeReason,
+                Diagnostics.File_0_has_an_unsupported_extension_The_only_supported_extensions_are_1,
+                [task.normalizedFilePath, this.supportedExtensionsList()],
+              ),
+        );
+        return;
+      }
+    }
+
+    // Default libraries are scripts: skip looking up their package.json.
+    task.metadata =
+      task.libFile !== undefined ? libFileMetadata : this.loadSourceFileMetadata(task.normalizedFilePath);
+    const options = this.mapper.getCompilerOptionsForFile(task.path, task.normalizedFilePath);
+    // For the host that walks the grammar of the file as it parses it (parse-thread.ts).
+    this.host.loadingSourceFileMetadata = task.metadata;
+    const externalOptions = getExternalModuleIndicatorOptions(task.normalizedFilePath, options, task.metadata);
+    const lazyDom =
+      this.lazyDefaultLibraries &&
+      task.libFile !== undefined &&
+      task.libFile.name === 'lib.dom.d.ts' &&
+      !task.libFile.replaced &&
+      this.lazyDomTask === undefined;
+    const file = lazyDom
+      ? this.takeLazyDefaultLibrary(task, externalOptions)
+      : this.host.getSourceFile(task.normalizedFilePath, task.path, externalOptions);
+    if (file === undefined) return;
+    task.file = file;
+    if (task.libFile === undefined) this.nonLibraryFiles.push(file);
+    else if (!lazyDom) this.parsedLibraries.push(file);
+  }
+
+  private loadTaskResolve(task: ParseTask): void {
+    if (task.isForAutomaticTypeDirective) {
+      this.loadAutomaticTypeDirectives(task);
+      return;
+    }
+    const file = task.file;
+    if (file === undefined || task.redirectedParseTask !== undefined) return;
+    if (this.options.noResolve !== true) {
+      for (let i = 0; i < file.referencedFiles.length; i++) this.resolveTripleSlashPathReference(task, file, i);
+      this.resolveTypeReferenceDirectives(task, file);
+    }
+    if (this.options.noLib !== true) {
+      for (let i = 0; i < file.libReferenceDirectives.length; i++) {
+        const reason = FileIncludeReason.reference(FileIncludeKind.LibReferenceDirective, task.path, i, undefined);
+        const name = getLibFileName(file.libReferenceDirectives[i].fileName);
+        if (name === '') {
+          task.addProcessingDiagnostic(ProcessingDiagnostic.unknownReference(reason));
+          continue;
+        }
+        const libFile = this.pathForLibFile(name);
+        task.addSubTask(libFile.path, libFile, reason, false, false, undefined);
+      }
+    }
+    this.resolveImportsAndModuleAugmentations(task, file);
   }
 
   private loadTask(task: ParseTask): void {

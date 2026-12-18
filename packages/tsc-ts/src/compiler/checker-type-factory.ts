@@ -2841,7 +2841,7 @@ export function createTypeReferenceEx(c: Checker, target: Type, typeArguments: T
     target.symbol,
   ) as TypeReference;
   type.target = target;
-  type.resolvedTypeArguments = c.typeLists.intern(hash, typeArguments);
+  type.resolvedTypeArguments = c.typeLists.intern(hash, typeArguments, false);
   references.add(hash, type);
   return type;
 }
