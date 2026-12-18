@@ -1039,7 +1039,8 @@ function getTypeAtFlowCondition(c: Checker, f: FlowState, flow: FlowNode): Type 
 }
 
 function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNode[]): Type {
-  const types: Type[] = [];
+  // A branch often returns its declared type before accumulating any alternatives.
+  let types: Type[] | undefined;
   let subtypeReduction = false;
   let seenIncomplete = false;
   let bypassFlow: FlowSwitchClause | undefined = undefined;
@@ -1056,7 +1057,8 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
     const flowType = getTypeAtFlowNode(c, f, antecedent);
     const incomplete = f.incomplete;
     if (flowType === f.declaredType && f.declaredType === f.initialType) return complete(f, flowType);
-    if (!types.includes(flowType)) types.push(flowType);
+    if (types === undefined) types = [flowType];
+    else if (!types.includes(flowType)) types.push(flowType);
     if (!isTypeSubsetOf(c, flowType, f.initialType)) subtypeReduction = true;
     if (incomplete) seenIncomplete = true;
   }
@@ -1065,11 +1067,12 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
     const incomplete = f.incomplete;
     if (
       (flowType.flags & TypeFlags.Never) === 0 &&
-      !types.includes(flowType) &&
+      (types === undefined || !types.includes(flowType)) &&
       !isExhaustiveSwitchStatement(c, bypassFlow.switchStatement)
     ) {
       if (flowType === f.declaredType && f.declaredType === f.initialType) return complete(f, flowType);
-      types.push(flowType);
+      if (types === undefined) types = [flowType];
+      else types.push(flowType);
       if (!isTypeSubsetOf(c, flowType, f.initialType)) subtypeReduction = true;
       if (incomplete) seenIncomplete = true;
     }
@@ -1077,7 +1080,7 @@ function getTypeAtFlowBranchLabel(c: Checker, f: FlowState, antecedents: FlowNod
   return newFlowType(
     c,
     f,
-    getUnionOfFlowTypes(c, f, types, subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
+    getUnionOfFlowTypes(c, f, types ?? [], subtypeReduction ? UnionReduction.Subtype : UnionReduction.Literal),
     seenIncomplete,
   );
 }
