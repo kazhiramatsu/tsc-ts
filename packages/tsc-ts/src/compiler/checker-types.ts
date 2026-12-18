@@ -1300,6 +1300,8 @@ export class ActiveMapperCache {
  * counting on every read of a counted value.
  */
 export class TypeExtra implements ProgramLifetime {
+  // Type
+  resolvedBaseConstraint: Type | undefined;
   // StructuredType
   objectTypeWithoutAbstractConstructSignatures: Type | undefined;
   constructSignatures: Signature[] | undefined;
@@ -1320,6 +1322,7 @@ export class TypeExtra implements ProgramLifetime {
   uniqueLiteralFilledInstantiation: Type | undefined;
 
   constructor() {
+    this.resolvedBaseConstraint = undefined;
     this.objectTypeWithoutAbstractConstructSignatures = undefined;
     this.constructSignatures = undefined;
     this.indexInfos = undefined;
@@ -1386,8 +1389,6 @@ export class Type implements ProgramLifetime {
   extraFlags: number;
   symbol: Symbol | undefined;
   alias: TypeAlias | undefined;
-  /** For types with a computed base constraint (type variables, structured types, …). */
-  resolvedBaseConstraint: Type | undefined;
   /** Rarely set fields; undefined while all of them have their defaults. */
   extra: TypeExtra | undefined;
 
@@ -1398,8 +1399,17 @@ export class Type implements ProgramLifetime {
     this.extraFlags = 0;
     this.symbol = symbol;
     this.alias = undefined;
-    this.resolvedBaseConstraint = undefined;
     this.extra = undefined;
+  }
+
+  /** For types with a computed base constraint (type variables, structured types, …). */
+  get resolvedBaseConstraint(): Type | undefined {
+    const extra = this.extra;
+    return extra !== undefined ? extra.resolvedBaseConstraint : undefined;
+  }
+
+  set resolvedBaseConstraint(t: Type | undefined) {
+    if (t !== undefined || this.extra !== undefined) typeExtra(this).resolvedBaseConstraint = t;
   }
 
   // TypeScript 7's API (tsc-ts/api): the parts of a type, undefined or empty where its kind has none.

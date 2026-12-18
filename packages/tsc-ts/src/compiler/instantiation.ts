@@ -703,17 +703,199 @@ function getObjectTypeInstantiation(
   mapper: TypeMapper,
   alias: TypeAlias | undefined,
 ): Type {
-  if ((type.objectFlags & ObjectFlags.WithoutOuterTypeParameters) !== 0) return type;
+  const flags = type.objectFlags;
+  if ((flags & ObjectFlags.WithoutOuterTypeParameters) !== 0) return type;
   let declaration: Node;
-  if ((type.objectFlags & ObjectFlags.Reference) !== 0) declaration = (type as TypeReference).node!;
-  else if ((type.objectFlags & ObjectFlags.InstantiationExpressionType) !== 0)
-    declaration = (type as InstantiationExpressionType).node!;
-  else declaration = type.symbol!.declaration!;
-  const links = c.nodeLinks(declaration);
   let target: ObjectType;
-  if ((type.objectFlags & ObjectFlags.Reference) !== 0) target = c.resolvedTypes.get(declaration.id) as ObjectType;
-  else if ((type.objectFlags & ObjectFlags.Instantiated) !== 0) target = type.target as ObjectType;
-  else target = type;
+  if ((flags & ObjectFlags.Reference) !== 0) {
+    const ex = type.extra;
+    declaration = ex !== undefined ? ex.node! : undefined!;
+    target = c.resolvedTypes.get(declaration.id) as ObjectType;
+  } else if ((flags & ObjectFlags.InstantiationExpressionType) !== 0) {
+    declaration = (type as InstantiationExpressionType).node!;
+    target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
+  } else {
+    declaration = type.symbol!.declaration!;
+    target = (flags & ObjectFlags.Instantiated) !== 0 ? (type.target as ObjectType) : type;
+  }
+  const links = c.existingNodeLinks(declaration);
+  if (links !== undefined) {
+    const typeParameters = links.outerTypeParameters;
+    if (typeParameters !== undefined) {
+      const tpLen = typeParameters.length;
+      if (tpLen === 0) {
+        if ((flags & ObjectFlags.Reference) === 0) type.objectFlags = flags | ObjectFlags.WithoutOuterTypeParameters;
+        return type;
+      }
+      if (
+        alias === undefined &&
+        type.alias === undefined &&
+        (flags & ObjectFlags.SingleSignatureType) === 0 &&
+        (target.objectFlags & ObjectFlags.SideState) === 0
+      ) {
+        const extra = target.extra;
+        const instantiations = extra !== undefined ? extra.instantiations : undefined;
+        if (instantiations !== undefined) {
+          const typeMapper = type.mapper;
+          if (tpLen === 1) {
+            const tp = typeParameters[0]!;
+            let singleArg: Type;
+            if (typeMapper === undefined) {
+              singleArg = getMappedType(tp, mapper);
+            } else {
+              const t1 = getMappedType(tp, typeMapper);
+              singleArg = t1 !== tp ? instantiateType(c, t1, mapper) : getMappedType(tp, mapper);
+            }
+            const cached = instantiations.get1(singleArg);
+            if (cached !== undefined) return cached;
+            return getObjectTypeInstantiationMiss1(c, type, target, typeParameters, instantiations, mapper, singleArg);
+          }
+          if (tpLen === 2) {
+            const tp0 = typeParameters[0]!;
+            const tp1 = typeParameters[1]!;
+            let a0: Type;
+            let a1: Type;
+            if (typeMapper === undefined) {
+              a0 = getMappedType(tp0, mapper);
+              a1 = getMappedType(tp1, mapper);
+            } else {
+              const t0 = getMappedType(tp0, typeMapper);
+              a0 = t0 !== tp0 ? instantiateType(c, t0, mapper) : getMappedType(tp0, mapper);
+              const t1 = getMappedType(tp1, typeMapper);
+              a1 = t1 !== tp1 ? instantiateType(c, t1, mapper) : getMappedType(tp1, mapper);
+            }
+            const cached = instantiations.get2(a0, a1);
+            if (cached !== undefined) return cached;
+            return getObjectTypeInstantiationMiss2(c, type, target, typeParameters, instantiations, mapper, a0, a1);
+          }
+        }
+      }
+    }
+  }
+  return getObjectTypeInstantiationSlow(c, type, declaration, target, mapper, alias);
+}
+
+function finishObjectTypeInstantiation(
+  c: Checker,
+  type: ObjectType,
+  target: ObjectType,
+  typeParameters: Type[],
+  instantiations: TypeListCache<Type>,
+  mapper: TypeMapper,
+  newAlias: TypeAlias | undefined,
+  tag: number,
+  hash: number,
+  typeArguments: Type[],
+  singleArg: Type | undefined,
+  twoArg0: Type | undefined,
+  twoArg1: Type | undefined,
+): Type {
+  let result: Type;
+  let newMapper: TypeMapper =
+    singleArg !== undefined ? c.getSimpleTypeMapper(typeParameters[0]!, singleArg) : newTypeMapper(typeParameters, typeArguments);
+  if ((target.objectFlags & ObjectFlags.SingleSignatureType) !== 0)
+    newMapper = combineTypeMappers(c, newMapper, mapper);
+  if ((target.objectFlags & ObjectFlags.Reference) !== 0)
+    result = createDeferredTypeReference(
+      c,
+      (type as TypeReference).target!,
+      (type as TypeReference).node!,
+      newMapper,
+      newAlias,
+    );
+  else if ((target.objectFlags & ObjectFlags.Mapped) !== 0)
+    result = instantiateMappedType(c, target as MappedType, typeParameters, newMapper, newAlias);
+  else result = instantiateAnonymousType(c, target, newMapper, newAlias);
+  if (singleArg !== undefined) instantiations.set1(singleArg, result);
+  else if (twoArg0 !== undefined) instantiations.set2(twoArg0, twoArg1!, hash, typeArguments, result);
+  else instantiations.set(hash, typeArguments, newAlias, tag, result);
+  if (
+    (result.flags & TypeFlags.ObjectFlagsType) !== 0 &&
+    (lazyObjectFlags(c, result) & ObjectFlags.CouldContainTypeVariablesComputed) === 0
+  ) {
+    // Type variable containment follows from the type arguments.
+    let couldContain = false;
+    if (singleArg !== undefined) {
+      couldContain = couldContainTypeVariables(c, singleArg);
+    } else {
+      for (const t of typeArguments)
+        if (couldContainTypeVariables(c, t)) {
+          couldContain = true;
+          break;
+        }
+    }
+    if ((result.objectFlags & (ObjectFlags.Mapped | ObjectFlags.Anonymous | ObjectFlags.Reference)) !== 0)
+      sideOf(c, result).objectFlags |=
+        ObjectFlags.CouldContainTypeVariablesComputed | (couldContain ? ObjectFlags.CouldContainTypeVariables : 0);
+    else if (!couldContain) sideOf(c, result).objectFlags |= ObjectFlags.CouldContainTypeVariablesComputed;
+  }
+  return result;
+}
+
+function getObjectTypeInstantiationMiss1(
+  c: Checker,
+  type: ObjectType,
+  target: ObjectType,
+  typeParameters: Type[],
+  instantiations: TypeListCache<Type>,
+  mapper: TypeMapper,
+  singleArg: Type,
+): Type {
+  return finishObjectTypeInstantiation(
+    c,
+    type,
+    target,
+    typeParameters,
+    instantiations,
+    mapper,
+    undefined,
+    0,
+    0,
+    emptyTypes,
+    singleArg,
+    undefined,
+    undefined,
+  );
+}
+
+function getObjectTypeInstantiationMiss2(
+  c: Checker,
+  type: ObjectType,
+  target: ObjectType,
+  typeParameters: Type[],
+  instantiations: TypeListCache<Type>,
+  mapper: TypeMapper,
+  twoArg0: Type,
+  twoArg1: Type,
+): Type {
+  const hash = typeListHash2(twoArg0.id | 0, twoArg1.id | 0);
+  const typeArguments = c.typeLists.intern2(hash, twoArg0, twoArg1);
+  return finishObjectTypeInstantiation(
+    c,
+    type,
+    target,
+    typeParameters,
+    instantiations,
+    mapper,
+    undefined,
+    0,
+    hash,
+    typeArguments,
+    undefined,
+    twoArg0,
+    twoArg1,
+  );
+}
+
+function getObjectTypeInstantiationSlow(
+  c: Checker,
+  type: ObjectType,
+  declaration: Node,
+  target: ObjectType,
+  mapper: TypeMapper,
+  alias: TypeAlias | undefined,
+): Type {
+  const links = c.nodeLinks(declaration);
   let typeParameters = links.outerTypeParameters;
   if (typeParameters === undefined) {
     // On first instantiation, record the type parameters in scope, reduced to those possibly referenced.
@@ -816,46 +998,21 @@ function getObjectTypeInstantiation(
     mapped.length = 0;
     c.freeTypeLists.push(mapped);
   }
-  let result: Type;
-  let newMapper: TypeMapper =
-    singleArg !== undefined ? c.getSimpleTypeMapper(typeParameters[0]!, singleArg) : newTypeMapper(typeParameters, typeArguments);
-  if ((target.objectFlags & ObjectFlags.SingleSignatureType) !== 0)
-    newMapper = combineTypeMappers(c, newMapper, mapper);
-  if ((target.objectFlags & ObjectFlags.Reference) !== 0)
-    result = createDeferredTypeReference(
-      c,
-      (type as TypeReference).target!,
-      (type as TypeReference).node!,
-      newMapper,
-      newAlias,
-    );
-  else if ((target.objectFlags & ObjectFlags.Mapped) !== 0)
-    result = instantiateMappedType(c, target as MappedType, typeParameters, newMapper, newAlias);
-  else result = instantiateAnonymousType(c, target, newMapper, newAlias);
-  if (singleArg !== undefined) instantiations.set1(singleArg, result);
-  else if (twoArg0 !== undefined) instantiations.set2(twoArg0, twoArg1!, hash, typeArguments, result);
-  else instantiations.set(hash, typeArguments, newAlias, tag, result);
-  if (
-    (result.flags & TypeFlags.ObjectFlagsType) !== 0 &&
-    (lazyObjectFlags(c, result) & ObjectFlags.CouldContainTypeVariablesComputed) === 0
-  ) {
-    // Type variable containment follows from the type arguments.
-    let couldContain = false;
-    if (singleArg !== undefined) {
-      couldContain = couldContainTypeVariables(c, singleArg);
-    } else {
-      for (const t of typeArguments)
-        if (couldContainTypeVariables(c, t)) {
-          couldContain = true;
-          break;
-        }
-    }
-    if ((result.objectFlags & (ObjectFlags.Mapped | ObjectFlags.Anonymous | ObjectFlags.Reference)) !== 0)
-      sideOf(c, result).objectFlags |=
-        ObjectFlags.CouldContainTypeVariablesComputed | (couldContain ? ObjectFlags.CouldContainTypeVariables : 0);
-    else if (!couldContain) sideOf(c, result).objectFlags |= ObjectFlags.CouldContainTypeVariablesComputed;
-  }
-  return result;
+  return finishObjectTypeInstantiation(
+    c,
+    type,
+    target,
+    typeParameters,
+    instantiations,
+    mapper,
+    newAlias,
+    tag,
+    hash,
+    typeArguments,
+    singleArg,
+    twoArg0,
+    twoArg1,
+  );
 }
 
 class ReferenceFinder extends NodeVisitor {

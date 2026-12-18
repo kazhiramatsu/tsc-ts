@@ -308,6 +308,21 @@ export class Relation {
     const mask = this.mask;
     const h = Math.imul(kHi ^ Math.imul(kLo >>> 6, 0x9e3779b1 | 0), 0x85ebca6b | 0);
     let i = (h ^ (h >>> 15)) & mask;
+    const p0 = i << 1;
+    const sHi0 = slots[p0]! | 0;
+    if (sHi0 === 0) {
+      slots[p0] = kHi;
+      slots[p0 + 1] = kLo | r;
+      const count = (this.count + 1) | 0;
+      this.count = count;
+      if (count > this.growAt) this.grow();
+      return true;
+    }
+    if (sHi0 === kHi && ((slots[p0 + 1]! | 0) & ~63) === kLo) {
+      slots[p0 + 1] = kLo | r;
+      return false;
+    }
+    i = (i + 1) & mask;
     for (;;) {
       const p = i << 1;
       const sHi = slots[p]! | 0;
@@ -641,6 +656,7 @@ export function isTypeRelatedTo(c: Checker, source: Type, target: Type, relation
     const t = getNormalizedType(c, target, true);
     if (s === t) return true;
     if (s.flags !== t.flags) return false;
+    if ((s.flags & TypeFlags.Singleton) !== 0) return true;
   }
   if ((source.flags & TypeFlags.Object) !== 0 && (target.flags & TypeFlags.Object) !== 0) {
     const keyInfo = getRelationKey(c, source, target, IntersectionState.None, relation === c.identityRelation, false);
@@ -691,6 +707,19 @@ function literalRelatedToPrimitiveUnion(c: Checker, source: Type, target: UnionT
   );
 }
 
+const simpleStructuredFlags =
+  TypeFlags.Object |
+  TypeFlags.Union |
+  TypeFlags.Intersection |
+  TypeFlags.TypeParameter |
+  TypeFlags.Index |
+  TypeFlags.IndexedAccess |
+  TypeFlags.Conditional |
+  TypeFlags.Substitution;
+
+const simpleNumberEnumMemberFlags = TypeFlags.NumberLiteral | TypeFlags.EnumLiteral;
+const simpleStringEnumMemberFlags = TypeFlags.StringLiteral | TypeFlags.EnumLiteral;
+
 export function isSimpleTypeRelatedTo(
   c: Checker,
   source: Type,
@@ -698,33 +727,26 @@ export function isSimpleTypeRelatedTo(
   relation: Relation,
   reporter: Relater | undefined,
 ): boolean {
-  // Every rule below that can succeed needs one of these target flags, one of these source flags, or
-  // the wildcard source. Most pairs (objects, type parameters, intersections) have none of them; the
-  // test is small enough to inline into callers.
-  const tFlags = target.flags;
-  if (
-    (tFlags &
-      (TypeFlags.Any |
-        TypeFlags.Unknown |
-        TypeFlags.String |
-        TypeFlags.StringLiteral |
-        TypeFlags.Number |
-        TypeFlags.NumberLiteral |
-        TypeFlags.BigInt |
-        TypeFlags.Boolean |
-        TypeFlags.ESSymbol |
-        TypeFlags.Enum |
-        TypeFlags.EnumLiteral |
-        TypeFlags.NonPrimitive)) ===
-      0 &&
-    ((tFlags & TypeFlags.Union) === 0 ||
-      !c.strictNullChecks ||
-      (target as UnionType).types.length < 3 ||
-      ((target as UnionType).types[0]!.flags & TypeFlags.Undefined) === 0) &&
-    (source.flags & (TypeFlags.Any | TypeFlags.Never | TypeFlags.Undefined | TypeFlags.Null)) === 0 &&
-    source !== c.wildcardType
-  )
-    return false;
+  const s = source.flags;
+  const t = target.flags;
+  // Pure structured/instantiable sources (no Any/Never/primitives/Null/Undefined/EnumLiteral)
+  // can only be simple-related to Any, Unknown, NonPrimitive (for Object), or an unknown-like Union.
+  if ((s & ~simpleStructuredFlags) === 0) {
+    if ((t & (TypeFlags.Any | TypeFlags.Unknown | TypeFlags.NonPrimitive | TypeFlags.Union)) === 0) return false;
+    if ((t & (TypeFlags.Any | TypeFlags.Unknown)) !== 0) return true;
+    if ((t & TypeFlags.Union) !== 0) {
+      if ((relation !== c.assignableRelation && relation !== c.comparableRelation) || !c.strictNullChecks) return false;
+      return isUnknownLikeUnionType(c, target);
+    }
+  } else if (s === t) {
+    if (s === simpleNumberEnumMemberFlags) {
+      const sn = (source as LiteralType).numberValue;
+      const tn = (target as LiteralType).numberValue;
+      if (sn !== tn && (sn === sn || tn === tn)) return false;
+    } else if (s === simpleStringEnumMemberFlags) {
+      if ((source as LiteralType).stringValue !== (target as LiteralType).stringValue) return false;
+    }
+  }
   return isSimpleTypeRelatedToWorker(c, source, target, relation, reporter);
 }
 

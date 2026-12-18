@@ -423,8 +423,8 @@ export class PendingInstantiatedMembers extends PendingMembers {
   /** Lookups of one or two members need not create a table. Symbol names are immutable. */
   firstInstantiated: Symbol | undefined = undefined;
   secondInstantiated: Symbol | undefined = undefined;
-  private firstPos: number;
-  private secondPos: number;
+  firstPos: number;
+  secondPos: number;
   instantiatedByPos: (Symbol | undefined)[] | undefined;
   /** References: the holder of the declared members of the class or interface. */
   owner: InterfaceType | undefined;
@@ -2433,6 +2433,17 @@ export function getPropertyOfTypeEx(
       name,
       skipObjectFunctionPropertyAugment,
     );
+  } else if (
+    flags === TypeFlags.Intersection &&
+    (t.objectFlags & (ObjectFlags.SideState | ObjectFlags.IsNeverIntersectionComputed | ObjectFlags.IsNeverIntersection)) ===
+      ObjectFlags.IsNeverIntersectionComputed &&
+    (t as IntersectionType).resolvedApparentType === t
+  ) {
+    const prop = getPropertyOfUnionOrIntersectionType(c, t as IntersectionType, name, true);
+    if (prop !== undefined) return prop;
+    if (!skipObjectFunctionPropertyAugment)
+      return getPropertyOfUnionOrIntersectionType(c, t as IntersectionType, name, false);
+    return undefined;
   }
   return getPropertyOfTypeExSlow(c, t, name, skipObjectFunctionPropertyAugment, includeTypeOnlyMembers);
 }
@@ -2463,8 +2474,15 @@ function getPropertyOfPendingMembers(
         const pos = position | 0;
         const word = (pos < 16 ? pending.state0 : pending.states[pos >> 4]!) | 0;
         const st = ((word >>> ((pos & 15) * 2)) & 3) as MemberState;
-        if (st === MemberState.Kept && pending.firstInstantiated !== undefined && pending.secondInstantiated !== undefined) {
+        if (st === MemberState.Kept) {
           hit = pending.sourceMembers[pos]!;
+          if (pending.firstInstantiated === undefined) {
+            pending.firstInstantiated = hit;
+            pending.firstPos = pos;
+          } else if (pending.secondInstantiated === undefined) {
+            pending.secondInstantiated = hit;
+            pending.secondPos = pos;
+          }
         } else if (st === MemberState.Instantiated) {
           const byPos = pending.instantiatedByPos;
           if (byPos !== undefined) hit = byPos[pos];
@@ -2933,8 +2951,13 @@ export function createUnionOrIntersectionProperty(
   let syntheticFlag = CheckFlags.SyntheticMethod;
   let mergedInstantiations = false;
   for (const current of containingType.types) {
-    const t = getApparentType(c, current);
-    if (isErrorType(c, t) || (t.flags & TypeFlags.Never) !== 0) continue;
+    let t: Type;
+    if (current.flags === TypeFlags.Object && (current.objectFlags & ObjectFlags.Mapped) === 0) {
+      t = current;
+    } else {
+      t = getApparentType(c, current);
+      if (isErrorType(c, t) || (t.flags & TypeFlags.Never) !== 0) continue;
+    }
     const prop = getPropertyOfTypeEx(c, t, name, skipObjectFunctionPropertyAugment, false);
     if (prop !== undefined) {
       const modifiers = getDeclarationModifierFlagsFromSymbol(c, prop, false);
