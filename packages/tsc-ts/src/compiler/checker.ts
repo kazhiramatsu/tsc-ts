@@ -29,6 +29,7 @@
 // | checker-elaboration.ts          | reporting relation errors at the failing subexpression  |
 // | checker-grammar.ts              | grammar checks                                          |
 // | checker-flow.ts                 | control flow narrowing                                  |
+import type { SharedStatements } from './shared-statements.js';
 import type { ModuleSpecifierResult } from './node-builder-names.js';
 import type { EmitHelperFileLinks } from './checker-emit-helpers.js';
 import { sideOf } from './side-state.js';
@@ -692,6 +693,11 @@ export class Checker implements TypeChecking {
    * first one (`checkFromQueue`); undefined elsewhere, and once it was called.
    */
   onInstantiationLimit: (() => void) | undefined = undefined;
+  /**
+   * The boards of the program's huge containers, where the checkers of a round share their statements
+   * (shared-statements.ts); undefined for a checker that checks every container whole.
+   */
+  sharedStatements: SharedStatements | undefined = undefined;
   /** Instantiations over the checker's lifetime (statistics). */
   totalInstantiations = 0;
   /** Ids of the mappers of the instantiations in progress: the first `activeMapperDepth` entries are live. */

@@ -2,6 +2,7 @@
 // executable (main.ts) creates the workers, on itself, and hands each one's `workerData` to `runThread`; the
 // command line supplies what depends on it (`ThreadDrivers`).
 import type { Worker } from 'node:worker_threads';
+import type { SharedStatementsData } from './shared-statements.js';
 import { parentPort } from 'node:worker_threads';
 import { publish, sharesPublishedGraphs } from '@scriptc/threads';
 import { reserveNodeIds, shareNodeIds } from './ast.js';
@@ -67,6 +68,8 @@ export interface CheckerThreadData {
   readonly reportFormat: DiagnosticFormatOptions | undefined;
   /** TSC_TS_SHARE: what the thread shares results with the other checker threads through. */
   readonly sharing: ThreadSharingData | undefined;
+  /** The boards of the program's huge containers, whose statements the checker threads share. */
+  readonly statements: SharedStatementsData | undefined;
 }
 
 export interface EmitThreadData {
@@ -126,6 +129,7 @@ export function startThreads(
     units,
     globalsInFileDiagnostics,
     sharing,
+    statements,
   ) =>
     spawn(
       {
@@ -145,6 +149,7 @@ export function startThreads(
         globalsInFileDiagnostics,
         reportFormat: formattedReports.format,
         sharing,
+        statements,
       },
       unstarted,
     );
@@ -272,6 +277,7 @@ function runCheckerThread(job: CheckerThreadData, drivers: ThreadDrivers): void 
           job.checking,
           job.units,
           job.sharing,
+          job.statements,
         );
   // Packed results are copied: nothing this thread allocated stays reachable after it ends.
   if (packsResults) parentPort!.postMessage(packResult(result, program!));

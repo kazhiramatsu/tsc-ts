@@ -38,6 +38,14 @@
  * thread revives the diagnostics it receives against its own files.
  */
 import { lazyLibrariesAllowed } from './lazy-libraries.js';
+import {
+  boardWords,
+  helpWithStatements,
+  SharedStatements,
+  sharedStatementBoards,
+  type SharedStatementsData,
+  statementsLeft,
+} from './shared-statements.js';
 import { mark, markAt, timeline } from './timeline.js';
 import type { Worker } from 'node:worker_threads';
 import { publish, sharesPublishedGraphs } from '@scriptc/threads';
@@ -184,6 +192,7 @@ export type CheckerSpawn = (
   units: number[],
   globalsInFileDiagnostics: boolean,
   sharing: ThreadSharingData | undefined,
+  statements: SharedStatementsData | undefined,
 ) => Worker;
 
 export class ParallelCheck {
@@ -256,6 +265,12 @@ export class CheckerResult {
      * A hit primes the checker's caches, so a round with any hit is checked again on the fixed ranges.
      */
     readonly limitHits: number = 0,
+    /**
+     * The boards of huge containers it took statements of as a helper (shared-statements.ts), and those in
+     * whose file its checker then had diagnostics.
+     */
+    readonly helped: number[] = [],
+    readonly helpedReporting: number[] = [],
   ) {}
 }
 
@@ -302,6 +317,8 @@ export type PackedResult = {
   readonly reportingUnits: Int32Array;
   readonly counts: number[];
   readonly limitHits: number;
+  readonly helped: number[];
+  readonly helpedReporting: number[];
 };
 
 class ResultPacker {
@@ -407,6 +424,8 @@ export function packResult(result: CheckerResult, program: Program): PackedResul
     reportingUnits: Int32Array.from(result.reportingUnits),
     counts: result.counts,
     limitHits: result.limitHits,
+    helped: result.helped,
+    helpedReporting: result.helpedReporting,
   };
 }
 
@@ -538,6 +557,8 @@ export function unpackResult(
     Array.from(packed.reportingUnits),
     packed.counts,
     packed.limitHits,
+    packed.helped,
+    packed.helpedReporting,
   );
 }
 
@@ -1263,6 +1284,20 @@ function takeHelpedPosition(schedule: Int32Array, index: number, plan: ScheduleP
  * checker has taken another's files yet, and says whether the round is still the fixed ranges' own (false
  * once one has: that round is checked again).
  */
+/**
+ * Before a checker on the fixed ranges with help takes what is another checker's other than through
+ * `takeHelpedPosition` (the statements of a huge container): false when the ranges are kept fixed.
+ */
+function takesOthersFiles(schedule: Int32Array): boolean {
+  while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
+    // Another checker is taking a file.
+  }
+  const state = Atomics.load(schedule, 0);
+  if (state !== 2) Atomics.store(schedule, 0, 1);
+  Atomics.store(schedule, 1, 0);
+  return state !== 2;
+}
+
 function keepRangesFixed(schedule: Int32Array): boolean {
   while (Atomics.compareExchange(schedule, 1, 0, 1) !== 0) {
     // Another checker is taking a file.
@@ -2313,6 +2348,7 @@ export function checkFromQueue(
   checking: boolean = true,
   units: readonly number[] = [],
   sharing: ThreadSharingData | undefined = undefined,
+  statements: SharedStatementsData | undefined = undefined,
 ): CheckerResult {
   const start = performance.now();
   // TSC_TS_SHARE: each file's taker, which other checkers then take the results of its declarations from.
@@ -2372,6 +2408,20 @@ export function checkFromQueue(
       };
     }
   }
+  // The statements of the program's huge containers are shared between the checkers of the fixed ranges with
+  // help (shared-statements.ts), where this thread only checks: every statement's side effects are not then
+  // in one checker, which emit, declaration diagnostics and a checker continued at its file limit need.
+  const sharedStatements =
+    statements !== undefined &&
+    helped &&
+    !onMainThread &&
+    checking &&
+    limit === 0 &&
+    writer === undefined &&
+    emitter === undefined
+      ? new SharedStatements(statements, files)
+      : undefined;
+  if (sharedStatements !== undefined) checked.checker.sharedStatements = sharedStatements;
   let memoryReadAt = 0;
   let more = false;
   let left: number[] = [];
@@ -2502,6 +2552,19 @@ export function checkFromQueue(
       break;
     }
   }
+  // No file left to take: this checker takes statements of a huge container another checker is in, unless
+  // the ranges are kept fixed. That is taking another's files (`helpedSchedule`).
+  if (sharedStatements !== undefined && !more) {
+    let taking = false;
+    while (statementsLeft(sharedStatements)) {
+      if (!taking) {
+        if (!takesOthersFiles(counter)) break;
+        taking = true;
+        mark('helping with statements');
+      }
+      if (!helpWithStatements(checked.checker, sharedStatements, Atomics.load(counter, 3))) break;
+    }
+  }
   mark(`checked ${done.length} files, ${unitsDone.length} ranges`);
   // On the main thread, those from before checking are the program's own (`ownGlobalDiagnostics`), and
   // CheckedProgram.getGlobalDiagnostics deduplicates them with these.
@@ -2546,6 +2609,8 @@ export function checkFromQueue(
     reportingUnits,
     onMainThread ? [] : [checked.checker.typeCount, checked.checker.totalInstantiations, checked.checker.symbolCount],
     checked.checker.instantiationLimitHits,
+    sharedStatements === undefined ? [] : sharedStatements.helped,
+    sharedStatements === undefined ? [] : sharedStatements.reporting,
   );
 }
 
@@ -2992,6 +3057,9 @@ export function startParallelCheck(
   // This thread's checker checked files in an earlier round of this run, which cached what it resolved there:
   // a fixed-range round checks on the threads, whose checkers start from freshly merged globals.
   const mainChecks = !fixedRanges && mainThreadChecks(shared);
+  /** By board: 1 once a helper took statements of it, and once one then had diagnostics in its file. */
+  const boardHelped: number[] = [];
+  const boardReporting: number[] = [];
   const firstThread = mainChecks ? 1 : 0;
   let remaining = count - firstThread;
   let ownDone = false;
@@ -3013,6 +3081,12 @@ export function startParallelCheck(
     }
     if (checking) {
       joinRanges(checked, units, perUnit, perFile);
+      if (statementBoards !== undefined) {
+        const hitsBefore = checked.limitHitsOnNewCheckers;
+        joinSharedStatements(checked, statementBoards, boardHelped, boardReporting, perFile, threadFailed);
+        // A file checked again whole had a checker of its own, whose hits are the round's as any checker's.
+        if (checked.limitHitsOnNewCheckers > hitsBefore) limitHit = true;
+      }
       // A thread that failed may have taken files it never checked, and with TSC_TS_SHARE every checker left may
       // have taken results for declarations of a file handed on: check them here.
       let left = 0;
@@ -3106,6 +3180,8 @@ export function startParallelCheck(
     for (const u of result.units) perUnit[u] = 1;
     for (const u of result.reportingUnits) perUnit[u] = 2;
     for (const d of result.globals) checked.parallelGlobalDiagnostics.push(d);
+    for (const b of result.helped) boardHelped[b] = 1;
+    for (const b of result.helpedReporting) boardReporting[b] = 1;
     if (trace) {
       const st = result.stats;
       const rel = (t: number | undefined): string => (t === undefined ? '?' : String(t - epoch));
@@ -3229,6 +3305,32 @@ export function startParallelCheck(
         );
     }, at);
   }
+  // The boards of the program's huge containers (shared-statements.ts), on the fixed ranges with help and
+  // where the threads only check: unused identifiers, the helpers a file imports, emit and declaration
+  // diagnostics need every statement's side effects in one checker. Not where a global diagnostic found
+  // while a file is checked is reported as the file's (`globalsInFileDiagnostics`: a build, a watch, an
+  // incremental program): a helper's is not the file's checker's. And not where the checkers share
+  // results or resolve the library roots first: a checker that took another's results for a file's
+  // declarations does not check that file (`forbidden`), which taking its statements would get around.
+  const statementBoards =
+    helpedRound &&
+    shared &&
+    !mainChecks &&
+    sharing === undefined &&
+    !checked.globalsInFileDiagnostics &&
+    recycleFiles === 0 &&
+    emitsTo === undefined &&
+    declarationsTo === undefined &&
+    !checkersEmit(checked, emits) &&
+    !checkersReportDeclarations(checked) &&
+    program.options.noUnusedLocals !== true &&
+    program.options.noUnusedParameters !== true &&
+    program.options.importHelpers !== true
+      ? sharedStatementBoards(files, order, program.options)
+      : undefined;
+  if (statementBoards !== undefined && shared) publish(statementBoards.keys);
+  if (trace && statementBoards !== undefined)
+    process.stderr.write(`checkers: ${statementBoards.keys.length / 3} containers' statements are shared\n`);
   const sharingStarted: boolean[] = [];
   for (let i = 0; i < count; i++) sharingStarted.push(false);
   const startSharingOf = (i: number): ThreadSharingData => {
@@ -3253,6 +3355,7 @@ export function startParallelCheck(
       checked.globalsInFileDiagnostics,
       // A thread that continues another's index doesn't share.
       reserved.length === 0 && sharing !== undefined && !sharingStarted[i] ? startSharingOf(i) : undefined,
+      statementBoards,
     );
 // oxfmt-ignore
     worker.on('message', (message: unknown) => { // scriptc-allow SC6107 the value crosses the worker boundary untyped
@@ -3337,6 +3440,52 @@ export function startParallelCheck(
  * checkers where every range was checked and found no diagnostics in it (`perUnit`, by range:
  * `checkSourceFileRange`); otherwise a new checker on this thread checks it whole.
  */
+/**
+ * Sets the diagnostics in `perFile` of each file with a board (shared-statements.ts) of which a checker
+ * other than the file's took statements: the file's checker's own where neither it nor a helper has a
+ * diagnostic in the file, which is then what checking it whole finds; otherwise a new checker on this
+ * thread checks it whole (a diagnostic's text and place can depend on the order one checker resolved the
+ * file's declarations in). A file whose checker checked every statement keeps its diagnostics.
+ * With `threadFailed`, a checker of the round ended without its result: what it took of a board it may not
+ * have checked, and what it found it did not say (`helped` and `reporting` come with a result), so every
+ * file with a board is checked whole. A file without diagnostics of its own (its checker is the one that
+ * failed) is left to the caller, which checks the files nobody reported.
+ */
+function joinSharedStatements(
+  checked: CheckedProgram,
+  boards: SharedStatementsData,
+  helped: readonly number[],
+  reporting: readonly number[],
+  perFile: (Diagnostic[] | undefined)[],
+  threadFailed: boolean,
+): void {
+  const files = checked.program.getSourceFiles();
+  const words = new Int32Array(boards.words);
+  const keys = boards.keys;
+  const trace = process.env.TSC_TS_CHECKERS_TRACE !== undefined;
+  // A file's boards are consecutive.
+  for (let b = 0; b < keys.length / 3;) {
+    const i = keys[3 * b]!;
+    let taken = threadFailed;
+    let clean = !threadFailed;
+    for (; b < keys.length / 3 && keys[3 * b] === i; b++) {
+      if (helped[b] === 1 || Atomics.load(words, boardWords * b + 1) > 0) taken = true;
+      // The board's own word too: a checker sets it when it finds a diagnostic in the file.
+      if (reporting[b] === 1 || Atomics.load(words, boardWords * b + 2) !== 0) clean = false;
+    }
+    if (!taken) continue;
+    const own = perFile[i];
+    if (own === undefined) continue;
+    if (clean && own.length === checked.unfilteredDiagnosticsOfCleanRanges(files[i]!).length) {
+      if (trace) process.stderr.write(`checkers: ${files[i]!.fileName}: statements shared, no diagnostics\n`);
+      continue;
+    }
+    if (trace)
+      process.stderr.write(`checkers: checking ${files[i]!.fileName} whole: its shared statements have diagnostics\n`);
+    perFile[i] = checked.unfilteredDiagnosticsOfFileOnNewChecker(files[i]!);
+  }
+}
+
 function joinRanges(
   checked: CheckedProgram,
   units: readonly number[],
@@ -3423,6 +3572,8 @@ class Revival {
       copy.reportingUnits,
       copy.counts,
       copy.limitHits,
+      copy.helped,
+      copy.helpedReporting,
     );
   }
 

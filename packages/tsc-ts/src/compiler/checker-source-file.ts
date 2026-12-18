@@ -126,6 +126,7 @@ import { Diagnostics } from './diagnostic-messages.js';
 import { getTypeOfSymbol, reportImplicitAny } from './checker-symbol-types.js';
 import { getSymbolOfDeclaration } from './checker-symbols.js';
 import { checkUnusedIdentifiers } from './checker-unused.js';
+import { checkOwnStatements } from './shared-statements.js';
 import { checkContextualDeprecations, checkDeprecatedTypeReference } from './checker-deprecation.js';
 
 /**
@@ -154,14 +155,17 @@ export function checkSourceFile(c: Checker, file: SourceFile, checkUnused = fals
 
 function checkSourceFileWorker(c: Checker, file: SourceFile): void {
   c.fileBeingChecked = file;
-  for (
-    let childIndex = 0, childList = getStatements(file)!, childEnd = childList.length | 0;
-    childIndex < childEnd;
-    childIndex++
-  ) {
-    const statement = childList.slots[childList.start + childIndex]!;
-    checkSourceElement(c, statement);
-  }
+  // A huge file's statements are taken from a board other checkers take them from too (shared-statements.ts).
+  const shared = c.sharedStatements;
+  if (shared === undefined || !checkOwnStatements(c, shared, file, getStatements(file)!))
+    for (
+      let childIndex = 0, childList = getStatements(file)!, childEnd = childList.length | 0;
+      childIndex < childEnd;
+      childIndex++
+    ) {
+      const statement = childList.slots[childList.start + childIndex]!;
+      checkSourceElement(c, statement);
+    }
   checkDeferredNodes(c, file);
   if (isExternalOrCommonJSModule(file)) checkExternalModuleExports(c, file);
   if (!file.isDeclarationFile) checkUnusedRenamedBindingElements(c);
@@ -791,7 +795,7 @@ export function checkNodeDeferred(c: Checker, node: Node): void {
   nodes.push(node);
 }
 
-function checkDeferredNodes(c: Checker, file: SourceFile): void {
+export function checkDeferredNodes(c: Checker, file: SourceFile): void {
   const nodes = c.nodeLinks(file).deferredNodes;
   if (nodes === undefined) return;
   // Deferred checks may defer more nodes.

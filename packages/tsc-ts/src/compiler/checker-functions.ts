@@ -1,4 +1,5 @@
 // Functions: function expressions and arrows, bodies, inferred return types, generators, `await`.
+import { checkOwnStatements } from './shared-statements.js';
 import { checkCollisionsForDeclarationName } from './checker-generated-code.js';
 import { ScriptTarget } from './options.js';
 import { ExternalEmitHelpers, checkExternalEmitHelpers } from './checker-emit-helpers.js';
@@ -440,14 +441,17 @@ export function checkFunctionLikeBody(c: Checker, node: Node): void {
   )
     getReturnTypeOfSignature(c, getSignatureFromDeclaration(c, node));
   if (body.kind === SyntaxKind.Block) {
-    for (
-      let childIndex = 0, childList = getStatements(body)!, childEnd = childList.length | 0;
-      childIndex < childEnd;
-      childIndex++
-    ) {
-      const s = childList.slots[childList.start + childIndex]!;
-      checkSourceElement(c, s);
-    }
+    // A huge body's statements are taken from a board other checkers take them from too (shared-statements.ts).
+    const shared = c.sharedStatements;
+    if (shared === undefined || !checkOwnStatements(c, shared, body, getStatements(body)!))
+      for (
+        let childIndex = 0, childList = getStatements(body)!, childEnd = childList.length | 0;
+        childIndex < childEnd;
+        childIndex++
+      ) {
+        const s = childList.slots[childList.start + childIndex]!;
+        checkSourceElement(c, s);
+      }
     if (node.kind !== SyntaxKind.Constructor && node.kind !== SyntaxKind.SetAccessor)
       checkAllCodePathsInNonVoidFunctionReturnOrThrow(c, node, returnType);
   } else {

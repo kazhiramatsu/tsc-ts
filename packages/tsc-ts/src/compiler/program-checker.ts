@@ -315,6 +315,11 @@ export class CheckedProgram {
    */
   globalsInFileDiagnostics = false;
   /**
+   * The instantiation-limit hits, reported or suppressed, of the checkers `unfilteredDiagnosticsOfFileOnNewChecker`
+   * made: a round of checker threads that checks a file again this way has made those hits (parallel-check.ts).
+   */
+  limitHitsOnNewCheckers = 0;
+  /**
    * The declaration diagnostics checker threads computed under `noEmit` (PlainProgram,
    * IncrementalProgram), by file index; `undefined` for files they did not. Set once every file is
    * checked.
@@ -394,6 +399,7 @@ export class CheckedProgram {
   unfilteredDiagnosticsOfFileOnNewChecker(file: SourceFile): Diagnostic[] {
     const checker = this.createChecker();
     const result = this.getBindAndCheckDiagnostics(file, checker.getDiagnostics(file));
+    this.limitHitsOnNewCheckers += checker.instantiationLimitHits;
     disposeChecker(checker);
     for (const d of this.getIncludeProcessorDiagnostics(file)) result.push(d);
     return result;
