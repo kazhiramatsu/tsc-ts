@@ -397,13 +397,18 @@ export class TypeAlias {
 }
 
 function sameTypeListParts(a: readonly Type[], b: readonly Type[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i]! !== b[i]!) return false;
+  if (a === b) return true;
+  const len = a.length;
+  if (len !== b.length) return false;
+  if (len === 1) return a[0]! === b[0]!;
+  if (len === 2) return a[0]! === b[0]! && a[1]! === b[1]!;
+  for (let i = 0; i < len; i++) if (a[i]! !== b[i]!) return false;
   return true;
 }
 
 function sameAliasParts(a: TypeAlias | undefined, b: TypeAlias | undefined): boolean {
-  if (a === undefined || b === undefined) return a === b;
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
   return a.symbol === b.symbol && sameTypeListParts(a.typeArguments, b.typeArguments);
 }
 
@@ -436,14 +441,29 @@ export class TypeListCache<V> {
   }
 
   get(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): V | undefined {
-    const entry = this.find(hash, types, alias, tag);
-    return entry >= 0 ? this.values[entry] : undefined;
+    const head = this.heads.get(hash);
+    if (head === undefined) return undefined;
+    const entry = head | 0;
+    const wantTag = tag | 0;
+    const tags = this.tags;
+    const aliases = this.aliases;
+    if (
+      (tags === undefined ? wantTag === 0 : (tags[entry]! | 0) === wantTag) &&
+      sameTypeListParts(this.lists[entry]!, types) &&
+      (aliases === undefined ? alias === undefined : sameAliasParts(aliases[entry], alias))
+    )
+      return this.values[entry];
+    const nexts = this.nexts;
+    if (nexts === undefined) return undefined;
+    const found = this.findFrom(nexts[entry]! | 0, types, alias, wantTag);
+    return found >= 0 ? this.values[found] : undefined;
   }
 
   set(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number, value: V): void {
     const head = this.heads.get(hash);
+    const wantTag = tag | 0;
     if (head !== undefined) {
-      const entry = this.findFrom(head, types, alias, tag);
+      const entry = this.findFrom(head | 0, types, alias, wantTag);
       if (entry >= 0) {
         this.values[entry] = value;
         return;
@@ -461,11 +481,11 @@ export class TypeListCache<V> {
       this.aliases = created;
     }
     const tags = this.tags;
-    if (tags !== undefined) tags.push(tag);
-    else if (tag !== 0) {
+    if (tags !== undefined) tags.push(wantTag);
+    else if (wantTag !== 0) {
       const created: number[] = [];
       for (let i = 0; i < entry; i++) created.push(0);
-      created.push(tag);
+      created.push(wantTag);
       this.tags = created;
     }
     let nexts = this.nexts;
@@ -480,8 +500,9 @@ export class TypeListCache<V> {
       for (let i = 0; i <= entry; i++) nexts.push(-1);
       this.nexts = nexts;
     }
-    nexts[entry] = nexts[head]!;
-    nexts[head] = entry;
+    const h = head | 0;
+    nexts[entry] = nexts[h]! | 0;
+    nexts[h] = entry;
   }
 
   clear(): void {
@@ -493,23 +514,22 @@ export class TypeListCache<V> {
     this.nexts = undefined;
   }
 
-  /** The number of the entry with these parts, or -1. */
-  private find(hash: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
-    const head = this.heads.get(hash);
-    return head !== undefined ? this.findFrom(head, types, alias, tag) : -1;
-  }
-
   private findFrom(head: number, types: readonly Type[], alias: TypeAlias | undefined, tag: number): number {
     const tags = this.tags;
     const aliases = this.aliases;
     const nexts = this.nexts;
-    for (let entry = head; entry >= 0; entry = nexts !== undefined ? nexts[entry]! : -1)
+    const lists = this.lists;
+    const wantTag = tag | 0;
+    let entry = head | 0;
+    while (entry >= 0) {
       if (
-        (tags !== undefined ? tags[entry]! : 0) === tag &&
-        sameTypeListParts(this.lists[entry]!, types) &&
-        sameAliasParts(aliases !== undefined ? aliases[entry] : undefined, alias)
+        (tags === undefined ? wantTag === 0 : (tags[entry]! | 0) === wantTag) &&
+        sameTypeListParts(lists[entry]!, types) &&
+        (aliases === undefined ? alias === undefined : sameAliasParts(aliases[entry], alias))
       )
         return entry;
+      entry = nexts !== undefined ? nexts[entry]! | 0 : -1;
+    }
     return -1;
   }
 }
@@ -526,7 +546,8 @@ export class TypeListTable {
 
   /** A borrowed list is scratch space the caller will clear, even when it is empty. */
   intern(hash: number, types: Type[], borrowed = false): Type[] {
-    if (types.length === 0) return borrowed ? [] : types;
+    const len = types.length;
+    if (len === 0) return borrowed ? [] : types;
     const first = this.lists.get(hash);
     if (first !== undefined) {
       if (sameTypeListParts(first, types)) return first;
@@ -539,11 +560,23 @@ export class TypeListTable {
       } else {
         for (const list of others) if (sameTypeListParts(list, types)) return list;
       }
-      const owned = borrowed ? types.slice() : types;
+      const owned = !borrowed
+        ? types
+        : len === 1
+          ? [types[0]!]
+          : len === 2
+            ? [types[0]!, types[1]!]
+            : types.slice();
       others.push(owned);
       return owned;
     }
-    const owned = borrowed ? types.slice() : types;
+    const owned = !borrowed
+      ? types
+      : len === 1
+        ? [types[0]!]
+        : len === 2
+          ? [types[0]!, types[1]!]
+          : types.slice();
     this.lists.set(hash, owned);
     return owned;
   }
