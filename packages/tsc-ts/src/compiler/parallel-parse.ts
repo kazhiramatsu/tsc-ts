@@ -269,6 +269,8 @@ export class ParseQueue {
   private largeHead = 0;
   private head = 0;
   private readonly seen = new Set<string>();
+  /** The size in bytes of the chunk `next` returned last when it is one large file (`largeFile`), else 0. */
+  lastLargeBytes = 0;
   /** Files not to load ahead: the program has them already (`ParseSession`'s `skip`). */
   skip: ((kind: LoadKind, name: string) => boolean) | undefined = undefined;
 
@@ -312,6 +314,7 @@ export class ParseQueue {
    * queued until there are as many.
    */
   next(threads: number, full = false): LoadMessage | undefined {
+    this.lastLargeBytes = 0;
     const libraries = this.libraries;
     if (this.libraryHead < libraries.names.length) {
       const k = this.libraryHead++;
@@ -325,6 +328,7 @@ export class ParseQueue {
     const large = this.large;
     if (this.largeHead < large.names.length) {
       const k = this.largeHead++;
+      this.lastLargeBytes = large.sizes[k]!;
       return {
         stop: false,
         kinds: [large.kinds[k]!],
@@ -366,6 +370,13 @@ const maxQueuedWhileMatching = 12;
 const maxQueuedAhead = 48;
 
 /**
+ * A file from this size (bytes) on keeps a parse thread busy for as long as the main thread matches a
+ * config's patterns, where its text is code: 15 to 20 ms a megabyte (TypeScript's `checker.ts`, 3 MB:
+ * 45 ms). Nothing is queued behind the largest one while the patterns are matched (`queueOnThreads`).
+ */
+const hugeFile = 1024 * 1024;
+
+/**
  * Text of the root files, in bytes, from which parse threads start: below this, a program parses and
  * binds on the main thread, which costs less for a small program and lets its libraries be loaded
  * lazily. A file count is a poor proxy: four files of a few kilobytes parse in well under the time a
@@ -392,6 +403,8 @@ export class ParseSession {
   private readonly outstanding: number[] = [];
   /** Whether a thread has a large library to load (`largeLibraries`). */
   private readonly blocked: boolean[] = [];
+  /** The size of the largest large file a thread has out (`ParseQueue.lastLargeBytes`), 0 when it has none. */
+  private readonly large: number[] = [];
   private readonly alive: boolean[] = [];
   /** Parse threads with no chunk; `busy` counts the chunks out on threads. */
   private readonly idle: number[] = [];
@@ -500,6 +513,7 @@ export class ParseSession {
       this.alive.push(true);
       this.outstanding.push(0);
       this.blocked.push(false);
+      this.large.push(0);
       this.idle.push(i);
 // oxfmt-ignore
       worker.on('message', (message: unknown) => // scriptc-allow SC6107 the value crosses the worker boundary untyped
@@ -521,7 +535,7 @@ export class ParseSession {
       });
       // The first threads to start get the first chunks: the libraries, largest first.
       const chunk = queue.next(count, true);
-      if (chunk !== undefined) this.post(this.idle.pop()!, chunk);
+      if (chunk !== undefined) this.post(this.idle.pop()!, chunk, queue.lastLargeBytes);
     }
     // Started one after another, the threads keep this thread half a millisecond each before it goes on
     // matching the config's root files.
@@ -577,6 +591,7 @@ export class ParseSession {
     this.outstanding[i] = outstanding;
     if (outstanding === 0) {
       this.blocked[i] = false;
+      this.large[i] = 0;
       this.idle.push(i);
     }
     this.dispatch();
@@ -584,12 +599,13 @@ export class ParseSession {
   }
 
   // oxfmt-ignore
-  private post(i: number, chunk: LoadMessage): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
+  private post(i: number, chunk: LoadMessage, largeBytes: number): void { // scriptc-allow SC6107 the callback comes from the Node worker runtime
 
     // Published, the chunk reaches the thread by pointer: copying its names into the message took the
     // main thread 25-45 us per chunk, which during config read delays the matching of root files.
     this.workers[i]!.postMessage(publish(chunk));
     this.outstanding[i] = this.outstanding[i]! + 1;
+    if (largeBytes > this.large[i]!) this.large[i] = largeBytes;
     if (chunk.kinds[0] === LoadKind.Library && largeLibraries.has(chunk.names[0]!)) this.blocked[i] = true;
     this.busy++;
     this.chunks++;
@@ -603,12 +619,12 @@ export class ParseSession {
     while (this.idle.length > 0) {
       const chunk = queue.next(this.count, full);
       if (chunk === undefined) break;
-      this.post(this.idle.pop()!, chunk);
+      this.post(this.takeIdle(), chunk, queue.lastLargeBytes);
     }
     if (this.matching) {
-      // Queue more on threads, except behind a large library: none of them returns a chunk before the
-      // config is read.
-      this.queueOnThreads(maxQueuedWhileMatching);
+      // Queue more on threads, except behind a large library and behind the largest huge file: none of
+      // them returns a chunk before the config is read.
+      this.queueOnThreads(maxQueuedWhileMatching, true);
       return;
     }
     // Every thread is idle (or failed) and nothing is left to hand out: what is not prepared now is
@@ -617,21 +633,61 @@ export class ParseSession {
   }
 
   /**
+   * The idle thread that was started first (the threads start one after another, a quarter of a
+   * millisecond apart: the last of nine is running 2 ms after the first). The first chunks out after the
+   * libraries are the large root files, which the program waits for: the largest goes to a thread that is
+   * already running, not to the one still being started.
+   */
+  private takeIdle(): number {
+    const idle = this.idle;
+    let at = 0;
+    for (let k = 1; k < idle.length; k++) if (idle[k]! < idle[at]!) at = k;
+    const i = idle[at]!;
+    idle[at] = idle[idle.length - 1]!;
+    idle.pop();
+    return i;
+  }
+
+  /**
    * Queues the full chunks left on the threads, up to `max` chunks each, the least loaded first. A thread
    * with chunks queued doesn't wait for the main thread to hand it the next one.
+   *
+   * With `aroundHugeFile` (while the config's patterns are matched), the thread with the largest huge file
+   * out is left out as one with a large library is: three small files queued behind TypeScript's
+   * `checker.ts`, which takes its thread 45 ms, were the last the program waited for, 3 ms after it, when
+   * every other thread had been idle for 25 ms. One thread only, and only where four or more can take
+   * chunks (alive, not behind a large library): the others take what it would have taken, a third more
+   * each at most. Leaving out every thread with a
+   * large file, or queueing by a thread's text in bytes, left one thread taking every chunk where the
+   * others had such files: of nine threads with eight root files of 300 K, 36 of 44 files, and the parse
+   * took 2.5 times as long. Bytes do not say how long a file takes (a megabyte is 1.5 ms of one string
+   * literal and 20 ms of statements), so they decide no more here than which one thread is left out.
+   * Not before a build info is read: the main thread may be away for longer than any file takes.
    */
-  private queueOnThreads(max: number): void {
+  private queueOnThreads(max: number, aroundHugeFile: boolean): void {
     if (!this.startedThreads) return;
+    const count = this.count;
+    let leftOut = -1;
+    if (aroundHugeFile) {
+      let takers = 0;
+      for (let i = 0; i < count; i++) {
+        if (!this.alive[i]! || this.blocked[i]!) continue;
+        takers++;
+        if (this.large[i]! < hugeFile) continue;
+        if (leftOut < 0 || this.large[i]! > this.large[leftOut]!) leftOut = i;
+      }
+      if (takers < 4) leftOut = -1;
+    }
     for (;;) {
       let target = -1;
-      for (let i = 0; i < this.count; i++) {
-        if (!this.alive[i]! || this.blocked[i]! || this.outstanding[i]! >= max) continue;
+      for (let i = 0; i < count; i++) {
+        if (!this.alive[i]! || this.blocked[i]! || i === leftOut || this.outstanding[i]! >= max) continue;
         if (target < 0 || this.outstanding[i]! < this.outstanding[target]!) target = i;
       }
       if (target < 0) break;
-      const chunk = this.queue.next(this.count, true);
+      const chunk = this.queue.next(count, true);
       if (chunk === undefined) break;
-      this.post(target, chunk);
+      this.post(target, chunk, this.queue.lastLargeBytes);
     }
   }
 
@@ -640,7 +696,7 @@ export class ParseSession {
    * it hands out no chunks while it reads, and the threads would wait once they finish the one each has.
    */
   queueAhead(): void {
-    if (!this.finished) this.queueOnThreads(maxQueuedAhead);
+    if (!this.finished) this.queueOnThreads(maxQueuedAhead, false);
   }
 
   // oxfmt-ignore
