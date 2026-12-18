@@ -55,6 +55,26 @@ export interface JsonObject {
 
 export type JsonValue = JsonNull | JsonBoolean | JsonNumber | JsonString | JsonArray | JsonObject;
 
+class JsonStringObj implements JsonString {
+  readonly type = 'string' as const;
+  constructor(readonly value: string) {}
+}
+class JsonNumberObj implements JsonNumber {
+  readonly type = 'number' as const;
+  constructor(readonly value: number) {}
+}
+class JsonArrayObj implements JsonArray {
+  readonly type = 'array' as const;
+  constructor(readonly items: readonly JsonValue[]) {}
+}
+class JsonObjectObj implements JsonObject {
+  readonly type = 'object' as const;
+  constructor(
+    readonly entries: ReadonlyMap<string, JsonValue>,
+    readonly kind: JsonObjectKind,
+  ) {}
+}
+
 const JSON_NULL: JsonNull = { type: 'null' };
 const JSON_TRUE: JsonBoolean = { type: 'boolean', value: true };
 const JSON_FALSE: JsonBoolean = { type: 'boolean', value: false };
@@ -75,23 +95,6 @@ export function isFalsyJson(value: JsonValue | undefined): boolean {
     default:
       return false;
   }
-}
-
-function objectKind(entries: ReadonlyMap<string, JsonValue>): JsonObjectKind {
-  let seenDot = false;
-  let seenHash = false;
-  let seenOther = false;
-  for (const key of entries.keys()) {
-    if (key.length === 0) continue;
-    const c = key.charCodeAt(0);
-    if (c === 0x2e) seenDot = true;
-    else if (c === 0x23) seenHash = true;
-    else seenOther = true;
-  }
-  if (seenOther && (seenDot || seenHash)) return JsonObjectKind.Invalid;
-  if (seenDot) return JsonObjectKind.Subpaths;
-  if (seenHash) return JsonObjectKind.Imports;
-  return JsonObjectKind.Conditions;
 }
 
 /** Strict RFC 8259 parser. Any error makes the whole document unparseable. */
@@ -130,13 +133,13 @@ export class JsonParser {
     if (c === 0x5b) return this.array();
     if (c === 0x22) {
       const s = this.string();
-      return s === undefined ? undefined : { type: 'string', value: s };
+      return s === undefined ? undefined : new JsonStringObj(s);
     }
     if (c === 0x74) return this.literal('true', JSON_TRUE);
     if (c === 0x66) return this.literal('false', JSON_FALSE);
     if (c === 0x6e) return this.literal('null', JSON_NULL);
     const n = this.number();
-    return n === undefined ? undefined : { type: 'number', value: n };
+    return n === undefined ? undefined : new JsonNumberObj(n);
   }
 
   literal(text: string, value: JsonValue): JsonValue | undefined {
@@ -150,18 +153,35 @@ export class JsonParser {
     this.skipWhitespace();
     if (this.peek() === 0x7d) {
       this.pos++;
-      return { type: 'object', entries, kind: JsonObjectKind.Conditions };
+      return new JsonObjectObj(entries, JsonObjectKind.Conditions);
     }
+    let seenDot = false;
+    let seenHash = false;
+    let seenOther = false;
     for (;;) {
       const key = this.key();
       if (key === undefined) return undefined;
       const value = this.value();
       if (value === undefined) return undefined;
+      if (key.length !== 0) {
+        const c0 = key.charCodeAt(0);
+        if (c0 === 0x2e) seenDot = true;
+        else if (c0 === 0x23) seenHash = true;
+        else seenOther = true;
+      }
       entries.set(key, value);
       if (!this.endOfMember(0x7d)) return undefined;
       if (this.peek() === 0x7d) {
         this.pos++;
-        return { type: 'object', entries, kind: objectKind(entries) };
+        const kind =
+          seenOther && (seenDot || seenHash)
+            ? JsonObjectKind.Invalid
+            : seenDot
+              ? JsonObjectKind.Subpaths
+              : seenHash
+                ? JsonObjectKind.Imports
+                : JsonObjectKind.Conditions;
+        return new JsonObjectObj(entries, kind);
       }
     }
   }
@@ -172,7 +192,7 @@ export class JsonParser {
     this.skipWhitespace();
     if (this.peek() === 0x5d) {
       this.pos++;
-      return { type: 'array', items };
+      return new JsonArrayObj(items);
     }
     for (;;) {
       const item = this.value();
@@ -181,7 +201,7 @@ export class JsonParser {
       if (!this.endOfMember(0x5d)) return undefined;
       if (this.peek() === 0x5d) {
         this.pos++;
-        return { type: 'array', items };
+        return new JsonArrayObj(items);
       }
     }
   }
@@ -198,6 +218,17 @@ export class JsonParser {
     return key;
   }
 
+  /** Validates `"key":` without allocating the key string, leaving `pos` after the colon. */
+  skipKey(): boolean {
+    this.skipWhitespace();
+    if (this.peek() !== 0x22) return false;
+    if (!this.skipString()) return false;
+    this.skipWhitespace();
+    if (this.peek() !== 0x3a) return false;
+    this.pos++;
+    return true;
+  }
+
   /** After a member: consumes `,` (requiring another member) or stops before `close`. */
   endOfMember(close: number): boolean {
     this.skipWhitespace();
@@ -209,10 +240,87 @@ export class JsonParser {
     return this.peek() !== close;
   }
 
-  /** Validates a value without building it. */
+  /** Validates a string at `pos` (opening `"`) without allocating it. */
+  skipString(): boolean {
+    const text = this.text;
+    const len = text.length;
+    let pos = this.pos + 1;
+    for (;;) {
+      if (pos >= len) return false;
+      const c = text.charCodeAt(pos);
+      if (c === 0x22) {
+        this.pos = pos + 1;
+        return true;
+      }
+      if (c < 0x20) return false;
+      if (c !== 0x5c) {
+        pos++;
+        continue;
+      }
+      const e = pos + 1 < len ? text.charCodeAt(pos + 1) : -1;
+      pos += 2;
+      switch (e) {
+        case 0x22:
+        case 0x5c:
+        case 0x2f:
+        case 0x62:
+        case 0x66:
+        case 0x6e:
+        case 0x72:
+        case 0x74:
+          break;
+        case 0x75: {
+          const unit = hex4(text, pos);
+          if (unit < 0) return false;
+          pos += 4;
+          if (unit >= 0xd800 && unit <= 0xdbff) {
+            const low = text.startsWith('\\u', pos) ? hex4(text, pos + 2) : -1;
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            pos += 6;
+          } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+            return false;
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+  }
+
+  /** Validates a JSON number at `pos` without allocating a slice or converting it. */
+  skipNumber(): boolean {
+    const text = this.text;
+    const len = text.length;
+    let pos = this.pos;
+    if (pos < len && text.charCodeAt(pos) === 0x2d) pos++;
+    const first = pos < len ? text.charCodeAt(pos) : -1;
+    if (first === 0x30) pos++;
+    else if (first >= 0x31 && first <= 0x39) pos = digits(text, pos);
+    else return false;
+    if (pos < len && text.charCodeAt(pos) === 0x2e) {
+      const end = digits(text, pos + 1);
+      if (end === pos + 1) return false;
+      pos = end;
+    }
+    const e = pos < len ? text.charCodeAt(pos) : -1;
+    if (e === 0x65 || e === 0x45) {
+      pos++;
+      const sign = pos < len ? text.charCodeAt(pos) : -1;
+      if (sign === 0x2b || sign === 0x2d) pos++;
+      const end = digits(text, pos);
+      if (end === pos) return false;
+      pos = end;
+    }
+    this.pos = pos;
+    return true;
+  }
+
+  /** Validates a value without building or allocating it. */
   skip(): boolean {
     this.skipWhitespace();
     const c = this.peek();
+    if (c === 0x22) return this.skipString();
     if (c === 0x7b) {
       this.pos++;
       this.skipWhitespace();
@@ -221,7 +329,7 @@ export class JsonParser {
         return true;
       }
       for (;;) {
-        if (this.key() === undefined || !this.skip() || !this.endOfMember(0x7d)) return false;
+        if (!this.skipKey() || !this.skip() || !this.endOfMember(0x7d)) return false;
         if (this.peek() === 0x7d) {
           this.pos++;
           return true;
@@ -243,7 +351,10 @@ export class JsonParser {
         }
       }
     }
-    return this.value() !== undefined;
+    if (c === 0x74) return this.eat('true');
+    if (c === 0x66) return this.eat('false');
+    if (c === 0x6e) return this.eat('null');
+    return this.skipNumber();
   }
 
   string(): string | undefined {
@@ -256,7 +367,7 @@ export class JsonParser {
       const c = text.charCodeAt(pos);
       if (c === 0x22) {
         this.pos = pos + 1;
-        return result + text.slice(start, pos);
+        return result === '' ? text.slice(start, pos) : result + text.slice(start, pos);
       }
       if (c < 0x20) return undefined;
       if (c !== 0x5c) {
@@ -395,8 +506,20 @@ export interface Expected<T> {
   readonly isNull: boolean;
 }
 
-const ABSENT_STRING: Expected<string> = { actualType: undefined, value: undefined, isNull: false };
-const ABSENT_MAP: Expected<ReadonlyMap<string, string>> = { actualType: undefined, value: undefined, isNull: false };
+class ExpectedObj<T> implements Expected<T> {
+  constructor(
+    readonly actualType: JsonType | undefined,
+    readonly value: T | undefined,
+    readonly isNull: boolean,
+  ) {}
+}
+
+const ABSENT_STRING: Expected<string> = new ExpectedObj<string>(undefined, undefined, false);
+const ABSENT_MAP: Expected<ReadonlyMap<string, string>> = new ExpectedObj<ReadonlyMap<string, string>>(
+  undefined,
+  undefined,
+  false,
+);
 
 /** `typesVersions` paths for the entry matching the compiler version. */
 export interface VersionPaths {
@@ -515,24 +638,87 @@ function versionPathsFromJson(value: JsonObject): Map<string, string[] | undefin
 
 /** A repeated key re-reads into the previous value, as Go's JSON decoding does. */
 function readStringField(previous: Expected<string>, value: JsonValue): Expected<string> {
-  if (value.type === 'null') return { actualType: 'null', value: undefined, isNull: true };
-  if (value.type === 'string') return { actualType: 'string', value: value.value, isNull: previous.isNull };
-  return { actualType: value.type, value: previous.value, isNull: previous.isNull };
+  if (value.type === 'null') return new ExpectedObj<string>('null', undefined, true);
+  if (value.type === 'string') return new ExpectedObj<string>('string', value.value, previous.isNull);
+  return new ExpectedObj<string>(value.type, previous.value, previous.isNull);
+}
+
+/** Parses a string field directly without allocating an intermediate `JsonString` wrapper. */
+function readDirectStringField(parser: JsonParser, previous: Expected<string>): Expected<string> | undefined {
+  parser.skipWhitespace();
+  const c = parser.peek();
+  if (c === 0x22) {
+    const s = parser.string();
+    return s === undefined ? undefined : new ExpectedObj<string>('string', s, previous.isNull);
+  }
+  if (c === 0x6e) {
+    return parser.eat('null') ? new ExpectedObj<string>('null', undefined, true) : undefined;
+  }
+  const value = parser.value();
+  return value === undefined ? undefined : readStringField(previous, value);
 }
 
 function readStringMapField(
   previous: Expected<ReadonlyMap<string, string>>,
   value: JsonValue,
 ): Expected<ReadonlyMap<string, string>> {
-  if (value.type === 'null') return { actualType: 'null', value: undefined, isNull: true };
-  if (value.type !== 'object') return { actualType: value.type, value: previous.value, isNull: previous.isNull };
+  if (value.type === 'null') return new ExpectedObj<ReadonlyMap<string, string>>('null', undefined, true);
+  if (value.type !== 'object')
+    return new ExpectedObj<ReadonlyMap<string, string>>(value.type, previous.value, previous.isNull);
   const map = previous.value === undefined ? new Map<string, string>() : new Map(previous.value);
   for (const [key, entry] of value.entries) {
     if (entry.type === 'string') map.set(key, entry.value);
     else if (entry.type === 'null') map.set(key, '');
-    else return { actualType: 'object', value: previous.value, isNull: previous.isNull };
+    else return new ExpectedObj<ReadonlyMap<string, string>>('object', previous.value, previous.isNull);
   }
-  return { actualType: 'object', value: map, isNull: previous.isNull };
+  return new ExpectedObj<ReadonlyMap<string, string>>('object', map, previous.isNull);
+}
+
+/** Parses a `{ [k]: string }` field directly without intermediate `JsonObject` / `JsonString` wrappers. */
+function readDirectStringMapField(
+  parser: JsonParser,
+  previous: Expected<ReadonlyMap<string, string>>,
+): Expected<ReadonlyMap<string, string>> | undefined {
+  parser.skipWhitespace();
+  const c = parser.peek();
+  if (c === 0x6e) {
+    return parser.eat('null') ? new ExpectedObj<ReadonlyMap<string, string>>('null', undefined, true) : undefined;
+  }
+  if (c !== 0x7b) {
+    const value = parser.value();
+    return value === undefined ? undefined : readStringMapField(previous, value);
+  }
+  const objStart = parser.pos;
+  parser.pos++;
+  const map = previous.value === undefined ? new Map<string, string>() : new Map(previous.value);
+  parser.skipWhitespace();
+  if (parser.peek() === 0x7d) {
+    parser.pos++;
+    return new ExpectedObj<ReadonlyMap<string, string>>('object', map, previous.isNull);
+  }
+  for (;;) {
+    const key = parser.key();
+    if (key === undefined) return undefined;
+    parser.skipWhitespace();
+    const vc = parser.peek();
+    if (vc === 0x22) {
+      const s = parser.string();
+      if (s === undefined) return undefined;
+      map.set(key, s);
+    } else if (vc === 0x6e) {
+      if (!parser.eat('null')) return undefined;
+      map.set(key, '');
+    } else {
+      parser.pos = objStart;
+      const value = parser.value();
+      return value === undefined ? undefined : readStringMapField(previous, value);
+    }
+    if (!parser.endOfMember(0x7d)) return undefined;
+    if (parser.peek() === 0x7d) {
+      parser.pos++;
+      return new ExpectedObj<ReadonlyMap<string, string>>('object', map, previous.isNull);
+    }
+  }
 }
 
 function unparseable(): PackageJson {
@@ -573,67 +759,87 @@ export function parsePackageJson(text: string): PackageJson {
 
 function readField(parser: JsonParser, result: PackageJson, key: string): boolean {
   switch (key) {
-    case 'name':
-    case 'version':
-    case 'type':
-    case 'tsconfig':
-    case 'main':
-    case 'types':
-    case 'typings':
-    case 'typesVersions':
-    case 'imports':
-    case 'exports':
-    case 'dependencies':
-    case 'peerDependencies':
-    case 'optionalDependencies':
-      break;
+    case 'name': {
+      const v = readDirectStringField(parser, result.name);
+      if (v === undefined) return false;
+      result.name = v;
+      return true;
+    }
+    case 'version': {
+      const v = readDirectStringField(parser, result.version);
+      if (v === undefined) return false;
+      result.version = v;
+      return true;
+    }
+    case 'type': {
+      const v = readDirectStringField(parser, result.type);
+      if (v === undefined) return false;
+      result.type = v;
+      return true;
+    }
+    case 'tsconfig': {
+      const v = readDirectStringField(parser, result.tsconfig);
+      if (v === undefined) return false;
+      result.tsconfig = v;
+      return true;
+    }
+    case 'main': {
+      const v = readDirectStringField(parser, result.main);
+      if (v === undefined) return false;
+      result.main = v;
+      return true;
+    }
+    case 'types': {
+      const v = readDirectStringField(parser, result.types);
+      if (v === undefined) return false;
+      result.types = v;
+      return true;
+    }
+    case 'typings': {
+      const v = readDirectStringField(parser, result.typings);
+      if (v === undefined) return false;
+      result.typings = v;
+      return true;
+    }
+    case 'typesVersions': {
+      const v = parser.value();
+      if (v === undefined) return false;
+      result.typesVersions = v;
+      return true;
+    }
+    case 'imports': {
+      const v = parser.value();
+      if (v === undefined) return false;
+      result.imports = v;
+      return true;
+    }
+    case 'exports': {
+      const v = parser.value();
+      if (v === undefined) return false;
+      result.exports = v;
+      return true;
+    }
+    case 'dependencies': {
+      const v = readDirectStringMapField(parser, result.dependencies);
+      if (v === undefined) return false;
+      result.dependencies = v;
+      return true;
+    }
+    case 'peerDependencies': {
+      const v = readDirectStringMapField(parser, result.peerDependencies);
+      if (v === undefined) return false;
+      result.peerDependencies = v;
+      return true;
+    }
+    case 'optionalDependencies': {
+      const v = readDirectStringMapField(parser, result.optionalDependencies);
+      if (v === undefined) return false;
+      result.optionalDependencies = v;
+      return true;
+    }
     default:
       return parser.skip();
   }
-  const value = parser.value();
-  if (value === undefined) return false;
-  switch (key) {
-    case 'name':
-      result.name = readStringField(result.name, value);
-      break;
-    case 'version':
-      result.version = readStringField(result.version, value);
-      break;
-    case 'type':
-      result.type = readStringField(result.type, value);
-      break;
-    case 'tsconfig':
-      result.tsconfig = readStringField(result.tsconfig, value);
-      break;
-    case 'main':
-      result.main = readStringField(result.main, value);
-      break;
-    case 'types':
-      result.types = readStringField(result.types, value);
-      break;
-    case 'typings':
-      result.typings = readStringField(result.typings, value);
-      break;
-    case 'typesVersions':
-      result.typesVersions = value;
-      break;
-    case 'imports':
-      result.imports = value;
-      break;
-    case 'exports':
-      result.exports = value;
-      break;
-    case 'dependencies':
-      result.dependencies = readStringMapField(result.dependencies, value);
-      break;
-    case 'peerDependencies':
-      result.peerDependencies = readStringMapField(result.peerDependencies, value);
-      break;
-    case 'optionalDependencies':
-      result.optionalDependencies = readStringMapField(result.optionalDependencies, value);
-      break;
-  }
-  return true;
 }
 
 //// package.json lookup cache

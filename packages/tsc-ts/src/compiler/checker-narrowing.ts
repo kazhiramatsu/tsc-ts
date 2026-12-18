@@ -34,6 +34,7 @@ import {
   NodeList,
 } from './ast.js';
 import { FlowFlags, type FlowNode, FlowReduceLabel, FlowSwitchClause } from './flow.js';
+import type { IdentifierName } from './identifier-name.js';
 import { SyntaxKind } from './syntax-kind.js';
 import type { Checker } from './checker.js';
 import {
@@ -56,7 +57,7 @@ import {
   TypePredicate,
   TypePredicateKind,
 } from './checker-types.js';
-import { getSymbolId, CheckFlags, InstantiatedSymbol, InternalSymbolName, SymbolFlags, type Symbol } from './symbol.js';
+import { getSymbolId, CheckFlags, InstantiatedSymbol, InternalSymbolName, Symbol, SymbolFlags } from './symbol.js';
 import { getNodeId } from './ast.js';
 import {
   TypeFacts,
@@ -245,8 +246,10 @@ export class FlowState {
   anchor: FlowNode | undefined = undefined;
   /** Whether the result depends on where the reference is, not only on its key. */
   positional = false;
-  /** The symbol of an identifier whose frames the exact flow memo keeps (`FlowMemoEntry`), and its hash mix. */
+  /** The symbol of an identifier (or `thisMemoSymbol`) and up to two interned property names for the exact flow memo. */
   memoSymbol: Symbol | undefined = undefined;
+  memoProp1: IdentifierName | undefined = undefined;
+  memoProp2: IdentifierName | undefined = undefined;
   memoHash = 0;
   /** Lowest shared-flow cache index hit during the current frame (0x7fffffff if none). */
   minSharedHit = 0x7fffffff;
@@ -285,6 +288,8 @@ export class FlowState {
     this.anchor = undefined;
     this.positional = false;
     this.memoSymbol = undefined;
+    this.memoProp1 = undefined;
+    this.memoProp2 = undefined;
     this.memoHash = 0;
     this.minSharedHit = 0x7fffffff;
     this.memoBlocked = false;
@@ -302,6 +307,14 @@ const flowMemoSize = 1024;
 const flowMemoShift = 22;
 const flowMemoSharedSlabLimit = 65536;
 const flowMemoCacheSlabLimit = 32768;
+/** Sentinel symbol representing a `ThisKeyword` root in `FlowMemoEntry` (never equals any real symbol). */
+const thisMemoSymbol = new Symbol(SymbolFlags.None, 'this');
+
+function flowMemoPropHash(s: string): number {
+  const len = s.length | 0;
+  if (len === 0) return 0;
+  return (Math.imul(len, 0x9e3779b1) ^ Math.imul(s.charCodeAt(0) | 0, 0x85ebca6b) ^ (s.charCodeAt(len - 1) | 0)) | 0;
+}
 
 /**
  * Exact per-checker flow memo entry: caches the result of a pure flow frame together with its step
@@ -312,6 +325,8 @@ const flowMemoCacheSlabLimit = 32768;
 export class FlowMemoEntry {
   flow: FlowNode | undefined = undefined;
   symbol: Symbol | undefined = undefined;
+  prop1: IdentifierName | undefined = undefined;
+  prop2: IdentifierName | undefined = undefined;
   declaredType: Type | undefined = undefined;
   initialType: Type | undefined = undefined;
   flowContainer: Node | undefined = undefined;
@@ -513,6 +528,8 @@ function storeFlowMemoEntry(
   const e = c.flowMemo[(Math.imul(start.memoHash, 0x9e3779b1) + f.memoHash) >>> flowMemoShift]!;
   e.flow = start;
   e.symbol = f.memoSymbol;
+  e.prop1 = f.memoProp1;
+  e.prop2 = f.memoProp2;
   e.declaredType = f.declaredType;
   e.initialType = f.initialType;
   e.flowContainer = f.flowContainer;
@@ -712,13 +729,70 @@ export function getFlowTypeOfReferenceAt(
     c.flowReduceLabels.length === 0 &&
     c.inlineLevel === 0 &&
     isDottedReference(reference);
-  if (flowMemoOn && reference.kind === SyntaxKind.Identifier) {
-    const symbol = c.resolvedSymbols.get(reference.id);
-    if (symbol !== undefined && symbol !== c.unknownSymbol && !isThisInTypeQuery(reference)) {
+  if (flowMemoOn) {
+    const rk = reference.kind;
+    if (rk === SyntaxKind.Identifier) {
+      const symbol = c.resolvedSymbols.get(reference.id);
+      if (symbol !== undefined && symbol !== c.unknownSymbol && !isThisInTypeQuery(reference)) {
+        const memo = c.flowMemo;
+        if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
+        f.memoSymbol = symbol;
+        f.memoHash = (Math.imul(symbol.id, 0x85ebca6b) + declaredType.id) | 0;
+      }
+    } else if (rk === SyntaxKind.ThisKeyword) {
       const memo = c.flowMemo;
       if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
-      f.memoSymbol = symbol;
-      f.memoHash = (Math.imul(symbol.id, 0x85ebca6b) + declaredType.id) | 0;
+      f.memoSymbol = thisMemoSymbol;
+      f.memoHash = (0x517cc1b7 + declaredType.id) | 0;
+    } else if (rk === SyntaxKind.PropertyAccessExpression && (reference.flags & NodeFlags.OptionalChain) === 0) {
+      const pa = reference as PropertyAccessExpression;
+      const pname = pa.name;
+      if (pname.kind === SyntaxKind.Identifier) {
+        const expr = pa.expression;
+        const ek = expr.kind;
+        let sym: Symbol | undefined;
+        let p1: IdentifierName | undefined;
+        let p2: IdentifierName | undefined;
+        if (ek === SyntaxKind.Identifier) {
+          const s = c.resolvedSymbols.get(expr.id);
+          if (s !== undefined && s !== c.unknownSymbol && !isThisInTypeQuery(expr)) {
+            sym = s;
+            p1 = (pname as Identifier).identifierName;
+          }
+        } else if (ek === SyntaxKind.ThisKeyword) {
+          sym = thisMemoSymbol;
+          p1 = (pname as Identifier).identifierName;
+        } else if (ek === SyntaxKind.PropertyAccessExpression && (expr.flags & NodeFlags.OptionalChain) === 0) {
+          const pa0 = expr as PropertyAccessExpression;
+          const pname0 = pa0.name;
+          if (pname0.kind === SyntaxKind.Identifier) {
+            const root = pa0.expression;
+            if (root.kind === SyntaxKind.Identifier) {
+              const s = c.resolvedSymbols.get(root.id);
+              if (s !== undefined && s !== c.unknownSymbol && !isThisInTypeQuery(root)) {
+                sym = s;
+                p1 = (pname0 as Identifier).identifierName;
+                p2 = (pname as Identifier).identifierName;
+              }
+            } else if (root.kind === SyntaxKind.ThisKeyword) {
+              sym = thisMemoSymbol;
+              p1 = (pname0 as Identifier).identifierName;
+              p2 = (pname as Identifier).identifierName;
+            }
+          }
+        }
+        if (sym !== undefined) {
+          const memo = c.flowMemo;
+          if (memo.length === 0) for (let i = 0; i < flowMemoSize; i++) memo.push(new FlowMemoEntry());
+          f.memoSymbol = sym;
+          f.memoProp1 = p1;
+          f.memoProp2 = p2;
+          let h = ((sym === thisMemoSymbol ? 0x517cc1b7 : Math.imul(sym.id, 0x85ebca6b)) + declaredType.id) | 0;
+          h = Math.imul(h ^ flowMemoPropHash(p1!.text), 0x9e3779b1) | 0;
+          if (p2 !== undefined) h = Math.imul(h ^ flowMemoPropHash(p2.text), 0x85ebca6b) | 0;
+          f.memoHash = h;
+        }
+      }
     }
   }
   const cycles = c.resolutionCycleCount;
@@ -845,7 +919,9 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
   const flowMemo = c.flowMemo;
   const fMemoHash = f.memoHash | 0;
   const memoSym = f.memoSymbol;
-  const refIdentName = memoSym !== undefined ? (f.reference as Identifier).identifierName : undefined;
+  const memoProp1 = f.memoProp1;
+  const memoProp2 = f.memoProp2;
+  const refIdentName = f.reference.kind === SyntaxKind.Identifier ? (f.reference as Identifier).identifierName : undefined;
   const refIdentText = refIdentName !== undefined ? refIdentName.text : '';
   const fastAssignReject = refIdentName !== undefined && refIdentText !== 'this';
   for (;;) {
@@ -915,6 +991,8 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
         if (
           e.flow === flow &&
           e.symbol === memoSym &&
+          e.prop1 === memoProp1 &&
+          e.prop2 === memoProp2 &&
           e.declaredType === f.declaredType &&
           e.initialType === f.initialType &&
           e.flowContainer === f.flowContainer

@@ -546,8 +546,8 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
             if (parsedChars < 40_000 || estChecked < 4) return false;
             // Live parse workers will be recycled into `warmCheckers` on `finish()`,
             // so only prewarm the remaining delta needed for checking. Respect the `--fast`
-            // small-project cap (`ceil(checked / 32)`, min 4) so small projects don't warm
-            // unused worker isolates.
+            // small-project cap (`floor(checked / 40)`, min 4) matching `parallel-check.ts`
+            // so small projects don't warm unused worker isolates.
             let targetThreads = prewarmThreads;
             if (
               isFastMode() &&
@@ -556,7 +556,7 @@ function executeCompile(sys: System, commandLine: ParsedCommandLine): CommandLin
               process.env.TSC_TS_CHECKERS === undefined &&
               maxCheckedChars < 200_000
             ) {
-              const cap = Math.max(4, Math.ceil(Math.max(estChecked, config.fileNames.length) / 32));
+              const cap = Math.max(4, Math.floor(Math.max(estChecked, config.fileNames.length) / 40));
               if (cap < targetThreads) targetThreads = cap;
             }
             const liveParse = parallelParse.recycle !== undefined ? session.aliveCount() : 0;
@@ -840,7 +840,7 @@ export function readThreadProject(
   args: readonly string[],
   configFileName: string,
 ): ThreadProject | undefined {
-  const fs = new CachedFileSystem(new SystemFileSystem(sys));
+  const fs = new CachedFileSystem(new SystemFileSystem(sys), true);
   // The main thread hands out the root files: matching the config's `include` patterns again (tens
   // of milliseconds on large trees) would only delay the thread's first files.
   let config: ProjectConfig | undefined;

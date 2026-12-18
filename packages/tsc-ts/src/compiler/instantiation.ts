@@ -240,29 +240,55 @@ export function instantiateTypeWithAlias(
   }
   if (c.instantiationDepth === 100 || c.instantiationCount >= 5000000)
     return instantiateTypeWithAliasLimit(c);
-  // In `--fast` mode, trivial leaf TypeParameter lookups on Simple/Array/ThisArgument mappers skip
+  // In `--fast` mode, leaf TypeParameter lookups on any pure mapper (`((mk - 1) >>> 0) < 7`,
+  // including Prepend miss, Merged, Array, ThisArgument, IndexedArray, ArrayToSingle) skip
   // the active mapper cache and instantiation stack completely (cannot recurse, never affect diagnostics).
   if (isTypeParam && c.fastMode) {
     const mk = mapper.mapperKind | 0;
-    const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-    if (mk === TypeMapperKind.Simple) {
-      const sm = mapper as SimpleTypeMapper;
-      return tp === sm.source ? sm.target : tp;
-    }
-    if (mk === TypeMapperKind.Prepend) {
-      const pm = mapper as PrependTypeMapper;
-      if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
-    } else if (mk === TypeMapperKind.Array) {
-      const am = mapper as ArrayTypeMapper;
-      const sources = am.sources;
-      const targets = am.targets;
-      const slen = sources.length;
-      if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
-      if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
-    } else if (mk === TypeMapperKind.ThisArgument) {
-      const tm = mapper as ThisArgumentTypeMapper;
-      const sources = tm.sources;
-      if (sources.length === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+    if (((mk - 1) >>> 0) < 7) {
+      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
+      if (mk === TypeMapperKind.Simple) {
+        const sm = mapper as SimpleTypeMapper;
+        return tp === sm.source ? sm.target : tp;
+      }
+      if (mk === TypeMapperKind.Prepend) {
+        const pm = mapper as PrependTypeMapper;
+        if (tp === pm.source && (pm.target.flags & TypeFlags.TypeParameter) === 0) return pm.target;
+        return getMappedTypeSlow(tp, mapper, mk);
+      }
+      if (mk === TypeMapperKind.Array) {
+        const am = mapper as ArrayTypeMapper;
+        const sources = am.sources;
+        const targets = am.targets;
+        const slen = sources.length;
+        if (slen === 2) return tp === sources[0] ? targets[0]! : tp === sources[1] ? targets[1]! : tp;
+        if (slen === 3)
+          return tp === sources[0]
+            ? targets[0]!
+            : tp === sources[1]
+              ? targets[1]!
+              : tp === sources[2]
+                ? targets[2]!
+                : tp;
+        if (slen === 1) return tp === sources[0] ? targets[0]! : tp;
+        return getMappedTypeSlow(tp, mapper, mk);
+      }
+      if (mk === TypeMapperKind.ThisArgument) {
+        const tm = mapper as ThisArgumentTypeMapper;
+        const sources = tm.sources;
+        const slen = sources.length;
+        if (slen === 2) return tp === sources[0] ? tm.targets[0]! : tp === sources[1] ? tm.thisTarget : tp;
+        if (slen === 3)
+          return tp === sources[0]
+            ? tm.targets[0]!
+            : tp === sources[1]
+              ? tm.targets[1]!
+              : tp === sources[2]
+                ? tm.thisTarget
+                : tp;
+        return getMappedTypeSlow(tp, mapper, mk);
+      }
+      return getMappedTypeSlow(tp, mapper, mk);
     }
   }
   const index = mapper.activeSlot | 0;
@@ -332,18 +358,6 @@ function instantiateTypeWithAliasMiss(
   checkProbe: boolean,
 ): Type {
   index = index | 0;
-  if (isTypeParam && c.fastMode) {
-    const mk = mapper.mapperKind | 0;
-    if (
-      mk === TypeMapperKind.Array ||
-      mk === TypeMapperKind.ThisArgument ||
-      mk === TypeMapperKind.IndexedArray ||
-      mk === TypeMapperKind.ArrayToSingle
-    ) {
-      const tp = (type.objectFlags & ObjectFlags.IsDistributed) !== 0 ? (type as TypeParameter).constraint! : type;
-      return getMappedTypeSlow(tp, mapper, mk);
-    }
-  }
   let depth = 0;
   let aliasCacheKey: string | undefined = undefined;
   if (index !== -1) {

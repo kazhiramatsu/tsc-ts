@@ -33,6 +33,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
   scope: (<T>(work: () => T) => T) | undefined = undefined,
   prewarm: boolean = false,
+  endShared: ((youngMb?: number) => void) | undefined = undefined,
 ): void {
 
   // Lib files come from TSC_TS_LIB_DIR, or the executable's directory as in tsc.
@@ -49,7 +50,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
   };
 
   if (!isMainThread) {
-    startThreads(spawnThread, drivers, args, together, scope, prewarm);
+    startThreads(spawnThread, drivers, args, together, scope, prewarm, endShared);
     runThread(workerData as ThreadData, drivers);
     return;
   }
@@ -77,7 +78,7 @@ export function runEntry( // scriptc-allow SC6107 the callback comes from the No
       process.env.TSC_TS_FAST = '1';
     }
   }
-  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope, prewarm);
+  if (!doctor && !serves) startThreads(spawnThread, drivers, args, together, scope, prewarm, endShared);
   const status = doctor
     ? runDoctor(args.slice(1))
     : serves

@@ -99,8 +99,13 @@ export const enum IntersectionFlags {
 // ---- Keys
 
 export function typeListKey(types: readonly Type[]): string {
-  let key = '';
-  for (let i = 0; i < types.length; i++) key += (i === 0 ? '' : ',') + types[i]!.id;
+  const len = types.length;
+  if (len === 0) return '';
+  if (len === 1) return '' + types[0]!.id;
+  if (len === 2) return types[0]!.id + ',' + types[1]!.id;
+  if (len === 3) return types[0]!.id + ',' + types[1]!.id + ',' + types[2]!.id;
+  let key = types[0]!.id + ',' + types[1]!.id + ',' + types[2]!.id + ',' + types[3]!.id;
+  for (let i = 4; i < len; i++) key += ',' + types[i]!.id;
   return key;
 }
 

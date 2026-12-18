@@ -115,6 +115,7 @@ export function startThreads(
   together: ((workers: readonly Worker[]) => void) | undefined = undefined,
   scope: (<T>(work: () => T) => T) | undefined = undefined,
   prewarm: boolean = false,
+  endShared: ((youngMb?: number) => void) | undefined = undefined,
 ): void {
   parallelCheck.writer = drivers.outputWriter();
   // Where the threads of one kind can be started together (`together`), the parse threads and the
@@ -122,6 +123,7 @@ export function startThreads(
   parallelCheck.together = together;
   parallelParse.together = together;
   if (process.env.TSC_TS_ARENA !== '0') parallelParse.scope = scope;
+  parallelParse.endShared = endShared;
   const unstarted = together !== undefined;
   const warmCheckers: Worker[] = [];
   if (prewarm && sharesPublishedGraphs) {
@@ -415,6 +417,7 @@ function runParseThread(job: ParseThreadData, drivers: ThreadDrivers): void { //
       thread = undefined;
       shareNodeIds(undefined);
       shareSymbolIds(undefined);
+      if (parallelParse.endShared !== undefined) parallelParse.endShared();
       standby = true;
     } else if (chunk.stop) {
       port.close();
