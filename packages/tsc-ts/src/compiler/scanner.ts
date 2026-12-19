@@ -390,10 +390,18 @@ function finishHash(hash: number): number {
 // Thread-local 1-slot buffer pools for Scanner's UTF-16 code units and IdentifierTable typed arrays.
 // Reusing these scratch TypedArrays across sequential files in a parse thread avoids thousands of
 // transient TypedArray allocations inside `arena()` scopes (which would otherwise stay pinned in RSS).
+// The pool of code units keeps the largest buffer it is given, of any size: a thread that collects
+// nothing (a parse thread's arena, a checker inside its young budget) would otherwise keep a copy of
+// every large text it scanned, natively 6 MB for `checker.ts`, each time a scanner is made for it.
 const emptyCodeUnits = new Uint16Array(4);
-const maxPooledCodeUnits = 262144;
+// A buffer that has to grow is made twice as large up to this many units, so ever larger small
+// texts make few buffers; past it, as large as the text.
+const doublingCodeUnits = 262144;
 let pooledChars: Uint16Array | undefined = undefined;
 let pooledCharsBuf: Buffer | undefined = undefined;
+// The buffer of a scanner that copies code units on demand, all zero: `loadUnits` copies into it,
+// and the scanner reads the zeros where it has copied nothing as the end of the text.
+let pooledDemandChars: Uint16Array | undefined = undefined;
 
 const maxPooledIdentSlots = 4096;
 let pooledIdentSlots: Int32Array | undefined = undefined;
@@ -690,15 +698,6 @@ const enum TextKind {
   Separators = 3,
 }
 
-/** The UTF-16 code units of `text`, followed by zeros so the scanner can peek past the end. */
-function toCodeUnits(text: string): Uint16Array {
-  const len = text.length;
-  if (len === 0) return emptyCodeUnits;
-  const chars = new Uint16Array(len + 4);
-  Buffer.from(chars.buffer).write(text, 'utf16le');
-  return chars;
-}
-
 // The two loops below scan long runs. They index `chars` from `pos` on an int32 counter, which
 // native builds compile to an integer loop without allocating a view.
 
@@ -863,42 +862,11 @@ export class Scanner {
    */
   constructor(text = '', unitsOnDemand = false) {
     this.text = text;
-    if (unitsOnDemand) {
-      this.chars = new Uint16Array(text.length + 4);
-      this.charsBuf = undefined;
-      this.loadedBlocks = new Uint8Array(((text.length + unitBlockSize - 1) / unitBlockSize) | 0);
-    } else {
-      const len = text.length;
-      if (len === 0) {
-        this.chars = emptyCodeUnits;
-        this.charsBuf = undefined;
-      } else {
-        const needed = len + 4;
-        let chars: Uint16Array;
-        let buf: Buffer;
-        if (pooledChars !== undefined && pooledChars.length >= needed) {
-          chars = pooledChars;
-          buf = pooledCharsBuf!;
-          pooledChars = undefined;
-          pooledCharsBuf = undefined;
-        } else {
-          const cap =
-            pooledChars !== undefined && needed <= maxPooledCodeUnits ? Math.max(needed, pooledChars.length * 2) : needed;
-          pooledChars = undefined;
-          pooledCharsBuf = undefined;
-          chars = new Uint16Array(cap);
-          buf = Buffer.from(chars.buffer);
-        }
-        buf.write(text, 'utf16le');
-        chars[len] = 0;
-        chars[len + 1] = 0;
-        chars[len + 2] = 0;
-        chars[len + 3] = 0;
-        this.chars = chars;
-        this.charsBuf = buf;
-      }
-      this.loadedBlocks = undefined;
-    }
+    this.chars = emptyCodeUnits;
+    this.charsBuf = undefined;
+    this.loadedBlocks = undefined;
+    if (unitsOnDemand) this.takeDemandUnits(text);
+    else this.takeUnits(text);
     this.end = text.length | 0;
     this.languageVariant = LanguageVariant.Standard;
     this.scriptTarget = ScriptTarget.None;
@@ -936,40 +904,104 @@ export class Scanner {
 
   /** Releases pooled scratch buffers back to the thread-local pool once scanning finishes. */
   release(): void {
-    const buf = this.charsBuf;
-    if (buf !== undefined) {
-      const chars = this.chars;
-      if (chars.length <= maxPooledCodeUnits && (pooledChars === undefined || chars.length > pooledChars.length)) {
-        pooledChars = chars;
-        pooledCharsBuf = buf;
-      }
-      this.charsBuf = undefined;
-    }
-    this.chars = emptyCodeUnits;
+    this.releaseUnits();
     this.text = '';
     this.end = 0;
     this.identifiers.release();
     this.onError = undefined;
   }
 
-  /** Sets the text to scan and resets the token state. */
-  setText(text: string): void {
-    this.text = text;
+  /** Copies the code units of `text` into the pool's buffer, or into a new one where the pool's is too small. */
+  private takeUnits(text: string): void {
     const len = text.length;
     if (len === 0) {
       this.chars = emptyCodeUnits;
       this.charsBuf = undefined;
-    } else if (this.charsBuf !== undefined && this.chars.length >= len + 4) {
-      this.charsBuf.write(text, 'utf16le');
+      return;
+    }
+    const needed = len + 4;
+    let chars: Uint16Array;
+    let buf: Buffer;
+    const pooled = pooledChars;
+    if (pooled !== undefined && pooled.length >= needed) {
+      chars = pooled;
+      buf = pooledCharsBuf!;
+      pooledChars = undefined;
+      pooledCharsBuf = undefined;
+    } else {
+      // The pool's smaller buffer stays there: the larger of the two is pooled when this one is released.
+      const cap = pooled !== undefined && needed <= doublingCodeUnits ? Math.max(needed, pooled.length * 2) : needed;
+      chars = new Uint16Array(cap);
+      buf = Buffer.from(chars.buffer);
+    }
+    buf.write(text, 'utf16le');
+    chars[len] = 0;
+    chars[len + 1] = 0;
+    chars[len + 2] = 0;
+    chars[len + 3] = 0;
+    this.chars = chars;
+    this.charsBuf = buf;
+  }
+
+  /** A zero buffer for the code units of `text` that `loadUnits` copies, the pool's where it is large enough. */
+  private takeDemandUnits(text: string): void {
+    const needed = text.length + 4;
+    const pooled = pooledDemandChars;
+    if (pooled !== undefined && pooled.length >= needed) {
+      this.chars = pooled;
+      pooledDemandChars = undefined;
+    } else {
+      this.chars = new Uint16Array(needed);
+    }
+    this.charsBuf = undefined;
+    this.loadedBlocks = new Uint8Array(((text.length + unitBlockSize - 1) / unitBlockSize) | 0);
+  }
+
+  /** Gives the buffer of code units back to its pool (the larger buffer stays pooled) and holds none. */
+  private releaseUnits(): void {
+    const chars = this.chars;
+    const buf = this.charsBuf;
+    if (buf !== undefined) {
+      if (pooledChars === undefined || chars.length > pooledChars.length) {
+        pooledChars = chars;
+        pooledCharsBuf = buf;
+      }
+    } else {
+      const blocks = this.loadedBlocks;
+      if (blocks !== undefined) {
+        // Zero what `loadUnits` copied: the blocks it marked, with the unit before and after each run that
+        // a surrogate pair may have added. The units `setTextEnd` cut lie inside what was copied.
+        const n = blocks.length;
+        for (let block = 0; block < n; block++) {
+          if (blocks[block] === 0) continue;
+          let runEnd = block;
+          while (runEnd + 1 < n && blocks[runEnd + 1] !== 0) runEnd++;
+          chars.fill(0, Math.max(0, block * unitBlockSize - 1), Math.min(chars.length, (runEnd + 1) * unitBlockSize + 1));
+          block = runEnd;
+        }
+        if (pooledDemandChars === undefined || chars.length > pooledDemandChars.length) pooledDemandChars = chars;
+        this.loadedBlocks = undefined;
+      }
+    }
+    this.chars = emptyCodeUnits;
+    this.charsBuf = undefined;
+  }
+
+  /** Sets the text to scan and resets the token state. */
+  setText(text: string): void {
+    this.text = text;
+    const len = text.length;
+    const buf = this.charsBuf;
+    if (buf !== undefined && len !== 0 && this.chars.length >= len + 4) {
+      buf.write(text, 'utf16le');
       this.chars[len] = 0;
       this.chars[len + 1] = 0;
       this.chars[len + 2] = 0;
       this.chars[len + 3] = 0;
     } else {
-      this.chars = toCodeUnits(text);
-      this.charsBuf = undefined;
+      this.releaseUnits();
+      this.takeUnits(text);
     }
-    this.loadedBlocks = undefined;
     this.identifiers.clear();
     this.lastEntry = -1;
     this.textKind = TextKind.Unknown;

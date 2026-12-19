@@ -170,11 +170,13 @@ export function checkGrammarSourceFile(c: Checker, file: SourceFile): void {
     if (residualNodes.length === 0) return;
     const g = new GrammarChecker(c, file, undefined, undefined, file.grammarAmbientReports);
     for (const node of residualNodes) g.visitNode(node);
+    g.releaseScanner();
     return;
   }
   const g = new GrammarChecker(c, file);
   if ((file.flags & NodeFlags.Ambient) !== 0) checkGrammarTopLevelElementsForRequiredDeclareModifier(g, file);
   file.forEachChild(g);
+  g.releaseScanner();
 }
 
 /**
@@ -190,6 +192,7 @@ export function checkGrammarSourceFileInParseThread(
   const g = new GrammarChecker(undefined, file, options, metadata);
   if ((file.flags & NodeFlags.Ambient) !== 0) checkGrammarTopLevelElementsForRequiredDeclareModifier(g, file);
   file.forEachChild(g);
+  g.releaseScanner();
   file.grammarDiagnostics = g.diagnostics!;
   file.grammarResidualNodes = g.residualNodes!;
   file.grammarAmbientReports = [...g.reportedAmbientStatements];
@@ -200,6 +203,7 @@ function grammarCheckerOf(c: Checker, node: Node): GrammarChecker {
   const file = getSourceFileOfNode(node);
   const cached = c.grammarChecker;
   if (cached !== undefined && cached.file === file) return cached;
+  if (cached !== undefined) cached.releaseScanner();
   const g = new GrammarChecker(c, file);
   c.grammarChecker = g;
   return g;
@@ -359,6 +363,17 @@ export class GrammarChecker extends NodeVisitor {
     const c = this.c;
     if (c !== undefined) c.addDiagnostic(diagnostic);
     else this.diagnostics!.push(diagnostic);
+  }
+
+  /**
+   * Gives the scanner's copy of the file's text back to the thread's pool, once the grammar checks of the
+   * file are done (the next file's scanner takes it, a parse thread's next parser too).
+   */
+  releaseScanner(): void {
+    const scanner = this.scanner;
+    if (scanner === undefined) return;
+    scanner.release();
+    this.scanner = undefined;
   }
 
   /** A scanner over the file's text, for rescanning tokens. */

@@ -1273,8 +1273,9 @@ export class TextRange {
 let rangeScanner: Scanner | undefined;
 let rangeScannerFile: SourceFile | undefined;
 
-/** Forgets the file the range scanner last visited. */
+/** Forgets the file the range scanner last visited; its copy of the text goes back to the thread's pool. */
 export function forgetRangeScannerFile(): void {
+  if (rangeScanner !== undefined) rangeScanner.release();
   rangeScanner = undefined;
   rangeScannerFile = undefined;
 }
