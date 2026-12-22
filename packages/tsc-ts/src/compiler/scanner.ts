@@ -394,14 +394,18 @@ function finishHash(hash: number): number {
 // nothing (a parse thread's arena, a checker inside its young budget) would otherwise keep a copy of
 // every large text it scanned, natively 6 MB for `checker.ts`, each time a scanner is made for it.
 const emptyCodeUnits = new Uint16Array(4);
-// A buffer that has to grow is made twice as large up to this many units, so ever larger small
-// texts make few buffers; past it, as large as the text.
-const doublingCodeUnits = 262144;
+// The room of a pool's first buffer: texts of any usual length. A buffer this large is zero pages the host maps
+// (garnet does from a megabyte on, Node through calloc), and only those a text reaches become memory, so one of
+// them is less than the ever larger buffers on the way to a program's largest text would leave behind.
+const reservedCodeUnits = 4194304;
 let pooledChars: Uint16Array | undefined = undefined;
 let pooledCharsBuf: Buffer | undefined = undefined;
 // The buffer of a scanner that copies code units on demand, all zero: `loadUnits` copies into it,
 // and the scanner reads the zeros where it has copied nothing as the end of the text.
 let pooledDemandChars: Uint16Array | undefined = undefined;
+// Whether the pools have had their first buffer. Another scanner made while it is taken gets one as large as its text.
+let madeReservedChars = false;
+let madeReservedDemandChars = false;
 /** What the scanner takes of its host, garnet's `__garnet_node`; undefined under Node. */
 interface ScannerHost {
   /** Fills code units with zeros and gives their memory back to the system until they are written again. */
@@ -452,7 +456,9 @@ class CookedValue {
   }
 
   private grow(length: number): void {
-    const units = new Uint16Array(Math.max(length, this.units.length * 2));
+    // Past the short ones the next buffer is one of mapped pages, with room for any usual text.
+    const size = this.units.length < 16384 ? this.units.length * 8 : reservedCodeUnits;
+    const units = new Uint16Array(Math.max(length, size));
     units.set(this.units);
     this.units = units;
     this.bytes = Buffer.from(units.buffer);
@@ -461,9 +467,12 @@ class CookedValue {
   take(): string {
     const length = this.length | 0;
     if (length < 2) return length === 0 ? '' : String.fromCharCode(this.units[0]!);
-    return readString !== undefined
-      ? readString(this.bytes, 0, length * 2, 1)
-      : this.bytes.toString('utf16le', 0, length * 2);
+    const value =
+      readString !== undefined
+        ? readString(this.bytes, 0, length * 2, 1)
+        : this.bytes.toString('utf16le', 0, length * 2);
+    if (zeroPages !== undefined && length >= largeCodeUnits) zeroPages(this.units);
+    return value;
   }
 }
 const cooked = new CookedValue();
@@ -994,9 +1003,9 @@ export class Scanner {
       pooledChars = undefined;
       pooledCharsBuf = undefined;
     } else {
-      // The pool's smaller buffer stays there: the larger of the two is pooled when this one is released.
-      const cap = pooled !== undefined && needed <= doublingCodeUnits ? Math.max(needed, pooled.length * 2) : needed;
-      chars = new Uint16Array(cap);
+      // A pool's smaller buffer stays there: the larger of the two is pooled when this one is released.
+      chars = new Uint16Array(madeReservedChars ? needed : Math.max(needed, reservedCodeUnits));
+      madeReservedChars = true;
       buf = Buffer.from(chars.buffer);
     }
     buf.write(text, 'utf16le');
@@ -1017,7 +1026,8 @@ export class Scanner {
       this.chars = pooled;
       pooledDemandChars = undefined;
     } else {
-      this.chars = new Uint16Array(needed);
+      this.chars = new Uint16Array(madeReservedDemandChars ? needed : Math.max(needed, reservedCodeUnits));
+      madeReservedDemandChars = true;
     }
     this.charsBuf = undefined;
     this.loadedBlocks = new Uint8Array(((text.length + unitBlockSize - 1) / unitBlockSize) | 0);

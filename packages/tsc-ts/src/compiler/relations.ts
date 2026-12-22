@@ -242,6 +242,7 @@ import {
   maybeTypeOfKind,
 } from './checker-utilities.js';
 import { CheckFlags, declarationAt, declarationCount, getDeclarations, getSymbolId, internalSymbolNamePrefix, type Symbol, SymbolFlags, type SymbolTable } from './symbol.js';
+import { giveNumbers, takeNumbers } from './table-pool.js';
 
 // ---- Results and caches
 
@@ -345,8 +346,8 @@ export class Relation {
 
   private init(): void {
     const cap = this.initialCap | 0;
-    this.slots = new Int32Array(cap << 1);
-    this.tags = new Int32Array(cap >> 2);
+    this.slots = takeNumbers(cap << 1);
+    this.tags = takeNumbers(cap >> 2);
     this.groupMask = ((cap >> 2) - 1) | 0;
     this.growAt = (cap * 5) >>> 3;
   }
@@ -388,8 +389,8 @@ export class Relation {
     const oldTags = this.tags;
     const oldGroups = oldTags.length | 0;
     const groups = (oldGroups <= 16384 ? oldGroups << 2 : oldGroups << 1) | 0;
-    const slots = new Int32Array(groups << 3);
-    const tags = new Int32Array(groups);
+    const slots = takeNumbers(groups << 3);
+    const tags = takeNumbers(groups);
     const mask = (groups - 1) | 0;
     for (let g0 = 0; g0 < oldGroups; g0 = (g0 + 1) | 0) {
       let m = oldTags[g0]! & 0x80808080;
@@ -413,6 +414,8 @@ export class Relation {
         slots[p + 1] = sW;
       }
     }
+    giveNumbers(oldSlots);
+    giveNumbers(oldTags);
     this.slots = slots;
     this.tags = tags;
     this.groupMask = mask;

@@ -3,6 +3,7 @@
 import type { ProgramLifetime } from '@scriptc/types';
 import type { Node } from './ast.js';
 import { getSymbolId, type Symbol, type SymbolTable } from './symbol.js';
+import { giveNumbers, takeNumbers } from './table-pool.js';
 
 export const enum TypeFlags {
   None = 0,
@@ -546,7 +547,7 @@ export class TypeListCache<V> {
     let keys = this.twoKeys;
     let vals = this.twoVals;
     if (keys === undefined) {
-      keys = new Int32Array(16);
+      keys = takeNumbers(16);
       vals = new Array<V | undefined>(8).fill(undefined);
       this.twoKeys = keys;
       this.twoVals = vals;
@@ -554,10 +555,17 @@ export class TypeListCache<V> {
     } else if (this.twoCount >= (vals!.length >> 1)) {
       const oldCap = vals!.length;
       const newCap = oldCap << 1;
-      const nKeys = new Int32Array(newCap << 1);
-      const nVals = new Array<V | undefined>(newCap).fill(undefined);
+      const nKeys = takeNumbers(newCap << 1);
       const nMask = (newCap - 1) | 0;
-      for (let j = 0; j < oldCap; j = (j + 1) | 0) {
+      // The values move within their array, which grows in place. Taken in probe order from behind an empty
+      // slot, an entry goes to one of the new slots or no further than it was, never to the slot of an entry
+      // still to come.
+      vals!.length = newCap;
+      vals!.fill(undefined, oldCap);
+      let empty = 0 | 0;
+      while ((keys[empty << 1]! | 0) !== 0) empty = (empty + 1) | 0;
+      for (let n = 1 | 0; n < oldCap; n = (n + 1) | 0) {
+        const j = (empty + n) & (oldCap - 1);
         const jp = j << 1;
         const oa = keys[jp]! | 0;
         if (oa === 0) continue;
@@ -568,10 +576,13 @@ export class TypeListCache<V> {
         const np = ni << 1;
         nKeys[np] = oa;
         nKeys[np + 1] = ob;
-        nVals[ni] = vals![j];
+        if (ni !== j) {
+          vals![ni] = vals![j];
+          vals![j] = undefined;
+        }
       }
+      giveNumbers(keys);
       this.twoKeys = keys = nKeys;
-      this.twoVals = vals = nVals;
     }
     const mask = (vals!.length - 1) | 0;
     let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
@@ -756,7 +767,7 @@ export class TypeListCache<V> {
         values![0] = value;
         return;
       }
-      slots = new Int32Array(16);
+      slots = takeNumbers(16);
       this.slots = slots;
       this.mask = 7;
       this.growAt = 4;
@@ -813,7 +824,7 @@ export class TypeListCache<V> {
     const oldSlots = this.slots!;
     const oldLen = oldSlots.length;
     const newCap = oldLen;
-    const slots = new Int32Array(newCap << 1);
+    const slots = takeNumbers(newCap << 1);
     const mask = (newCap - 1) | 0;
     for (let j = 0; j < oldLen; j = (j + 2) | 0) {
       const e1 = oldSlots[j + 1]! | 0;
@@ -825,6 +836,7 @@ export class TypeListCache<V> {
       slots[p] = h;
       slots[p + 1] = e1;
     }
+    giveNumbers(oldSlots);
     this.slots = slots;
     this.mask = mask;
     this.growAt = newCap >> 1;
@@ -936,7 +948,7 @@ export class ReferenceCache {
     let keys = this.twoKeys;
     let vals = this.twoVals;
     if (keys === undefined) {
-      keys = new Int32Array(16);
+      keys = takeNumbers(16);
       vals = new Array<TypeReference | undefined>(8).fill(undefined);
       this.twoKeys = keys;
       this.twoVals = vals;
@@ -944,10 +956,15 @@ export class ReferenceCache {
     } else if (this.twoCount >= (vals!.length >> 1)) {
       const oldCap = vals!.length;
       const newCap = oldCap << 1;
-      const nKeys = new Int32Array(newCap << 1);
-      const nVals = new Array<TypeReference | undefined>(newCap).fill(undefined);
+      const nKeys = takeNumbers(newCap << 1);
       const nMask = (newCap - 1) | 0;
-      for (let j = 0; j < oldCap; j = (j + 1) | 0) {
+      // The values move within their array, which grows in place. (TypeListCache.set2Table has the order's reason.)
+      vals!.length = newCap;
+      vals!.fill(undefined, oldCap);
+      let empty = 0 | 0;
+      while ((keys[empty << 1]! | 0) !== 0) empty = (empty + 1) | 0;
+      for (let n = 1 | 0; n < oldCap; n = (n + 1) | 0) {
+        const j = (empty + n) & (oldCap - 1);
         const jp = j << 1;
         const oa = keys[jp]! | 0;
         if (oa === 0) continue;
@@ -958,10 +975,13 @@ export class ReferenceCache {
         const np = ni << 1;
         nKeys[np] = oa;
         nKeys[np + 1] = ob;
-        nVals[ni] = vals![j];
+        if (ni !== j) {
+          vals![ni] = vals![j];
+          vals![j] = undefined;
+        }
       }
+      giveNumbers(keys);
       this.twoKeys = keys = nKeys;
-      this.twoVals = vals = nVals;
     }
     const mask = (vals!.length - 1) | 0;
     let i = (Math.imul(aId, 0x9e3779b1) ^ Math.imul(bId, 0x85ebca6b)) | 0;
@@ -1047,7 +1067,7 @@ export class ReferenceCache {
         this.first = reference;
         return;
       }
-      slots = new Int32Array(16);
+      slots = takeNumbers(16);
       this.slots = slots;
       this.mask = 7;
       this.growAt = 4;
@@ -1074,7 +1094,7 @@ export class ReferenceCache {
     const oldSlots = this.slots!;
     const oldLen = oldSlots.length;
     const newCap = oldLen;
-    const slots = new Int32Array(newCap << 1);
+    const slots = takeNumbers(newCap << 1);
     const mask = (newCap - 1) | 0;
     for (let j = 0; j < oldLen; j = (j + 2) | 0) {
       const e1 = oldSlots[j + 1]! | 0;
@@ -1086,6 +1106,7 @@ export class ReferenceCache {
       slots[p] = h;
       slots[p + 1] = e1;
     }
+    giveNumbers(oldSlots);
     this.slots = slots;
     this.mask = mask;
     this.growAt = newCap >> 1;

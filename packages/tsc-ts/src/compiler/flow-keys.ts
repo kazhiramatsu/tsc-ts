@@ -4,6 +4,7 @@
 // and of its flow container, then a '.' and a name for each property. A text for each lookup was as much
 // garbage as the types found; a table of the texts' parts gives the same references the same number.
 import type { ProgramLifetime } from '@scriptc/types';
+import { giveNumbers, takeNumbers } from './table-pool.js';
 
 const enum KeyKind {
   // A reference's fourth word is its flow container's node id, 0 or more, when it has no property.
@@ -88,8 +89,9 @@ export class FlowKeyTable implements ProgramLifetime {
   private addKey(slot: number, a: number, b: number, c: number, d: number): number {
     const at = (this.count << 2) | 0;
     if (at === this.words.length) {
-      const words = new Int32Array(at * 2);
+      const words = takeNumbers(at * 2);
       words.set(this.words);
+      giveNumbers(this.words);
       this.words = words;
     }
     const words = this.words;
@@ -105,7 +107,7 @@ export class FlowKeyTable implements ProgramLifetime {
   }
 
   private growSlots(): void {
-    const slots = new Int32Array(this.slots.length * 2);
+    const slots = takeNumbers(this.slots.length * 2);
     const words = this.words;
     const mask = (slots.length - 1) | 0;
     for (let key = 1 | 0; key <= this.count; key = (key + 1) | 0) {
@@ -114,6 +116,7 @@ export class FlowKeyTable implements ProgramLifetime {
       while (slots[slot] !== 0) slot = (slot + 1) & mask;
       slots[slot] = key;
     }
+    giveNumbers(this.slots);
     this.slots = slots;
   }
 }
