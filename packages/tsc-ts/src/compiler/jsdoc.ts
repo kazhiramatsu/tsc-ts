@@ -1370,7 +1370,10 @@ function trimEndUnicodeSpace(s: string): string {
 
 /** The UTF-8 length of `s`, as tsgo measures text (a lone surrogate counts as U+FFFD). */
 function utf8Length(s: string): number {
-  return Buffer.byteLength(s, 'utf8');
+  // The tokens of a comment are short and nearly always ASCII: the loop costs less than the call.
+  const length = s.length;
+  for (let i = 0; i < length; i++) if (s.charCodeAt(i) > 0x7f) return Buffer.byteLength(s, 'utf8');
+  return length;
 }
 
 /** `s` from the UTF-8 byte offset `offset` on (rounded up to a character boundary). */

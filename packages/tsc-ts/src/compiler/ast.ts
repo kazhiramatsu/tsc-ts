@@ -478,17 +478,24 @@ export class ParseOptions {
   readonly externalModuleIndicatorOptions: ExternalModuleIndicatorOptions;
   /** Skip parsing `.d.ts` interface and type-literal member bodies until first checked (`--fast`). */
   readonly lazyDtsMembers: boolean;
+  /**
+   * Leave the comments of a `.d.ts` file that hold `@see` or `@link` unparsed, as the other comments of a
+   * TypeScript file are: the parse then counts fewer nodes and identifiers than tsgo's.
+   */
+  readonly skipDtsJSDoc: boolean;
 
   constructor(
     path: string,
     scriptKind: ScriptKind,
     externalModuleIndicatorOptions: ExternalModuleIndicatorOptions,
     lazyDtsMembers = false,
+    skipDtsJSDoc = lazyDtsMembers,
   ) {
     this.path = path;
     this.scriptKind = scriptKind;
     this.externalModuleIndicatorOptions = externalModuleIndicatorOptions;
     this.lazyDtsMembers = lazyDtsMembers;
+    this.skipDtsJSDoc = skipDtsJSDoc;
   }
 }
 

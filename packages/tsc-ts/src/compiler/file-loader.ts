@@ -143,6 +143,8 @@ export class CompilerHost extends ModuleResolutionHost {
   loadingSourceFileMetadata: SourceFileMetadata | undefined = undefined;
   /** Whether `.d.ts` interface/type-literal member bodies are parsed on demand (`--fast` + `skipLibCheck`). */
   lazyDtsMembers = false;
+  /** Whether the `@see` and `@link` comments of declaration files stay unparsed (`ParseOptions.skipDtsJSDoc`). */
+  skipDtsJSDoc = false;
 
   /** Parses a file, or returns `undefined` if it can't be read. */
   getSourceFile(
@@ -161,7 +163,7 @@ export class CompilerHost extends ModuleResolutionHost {
     return parseSourceFile(
       fileName,
       text,
-      new ParseOptions(path, scriptKind, externalModuleIndicatorOptions, this.lazyDtsMembers),
+      new ParseOptions(path, scriptKind, externalModuleIndicatorOptions, this.lazyDtsMembers, this.skipDtsJSDoc),
     );
   }
 
@@ -691,6 +693,15 @@ export class FileLoader {
     this.options = options;
     host.lazyDtsMembers =
       isFastMode() && (options.skipLibCheck === true || options.noCheck === true) && process.env.TSC_TS_LAZY_DTS !== '0';
+    // Only the check of a declaration file reads these comments. Their nodes are in the weights that spread
+    // the files over the checkers, and their identifiers in a count that is printed: where neither is used,
+    // the parse leaves them out.
+    host.skipDtsJSDoc =
+      host.lazyDtsMembers ||
+      ((options.skipLibCheck === true || options.noCheck === true) &&
+        (options.singleThreaded === true || options.checkers === 1) &&
+        options.diagnostics !== true &&
+        options.extendedDiagnostics !== true);
     this.defaultLibraryPath = getNormalizedAbsolutePath(host.defaultLibraryPath, host.currentDirectory);
     this.supportedExtensions = getSupportedExtensions(options);
     this.supportedExtensionsWithJson = getSupportedExtensionsWithJsonIfResolveJsonModule(options);
@@ -1531,7 +1542,7 @@ export class FileLoader {
     task.file = parseSourceFile(
       task.normalizedFilePath,
       text,
-      new ParseOptions(task.path, ScriptKind.TS, options, this.host.lazyDtsMembers),
+      new ParseOptions(task.path, ScriptKind.TS, options, this.host.lazyDtsMembers, this.host.skipDtsJSDoc),
     );
   }
 

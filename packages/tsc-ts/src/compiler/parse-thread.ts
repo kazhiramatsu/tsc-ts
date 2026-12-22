@@ -123,6 +123,7 @@ class PreparingHost extends CompilerHost {
           ? new ExternalModuleIndicatorOptions(externalModuleIndicatorOptions.jsx, externalModuleIndicatorOptions.force)
           : externalModuleIndicatorOptions,
         this.lazyDtsMembers,
+        this.skipDtsJSDoc,
       ),
     );
     const t2 = timeline ? performance.now() : 0;

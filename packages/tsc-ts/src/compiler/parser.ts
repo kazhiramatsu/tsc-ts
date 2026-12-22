@@ -443,7 +443,8 @@ export function parseSourceFile(fileName: string, text: string, options?: ParseO
   const moduleOptions =
     options === undefined ? new ExternalModuleIndicatorOptions(false, false) : options.externalModuleIndicatorOptions;
   const lazyDtsMembers = options !== undefined && options.lazyDtsMembers;
-  const p = new Parser(fileName, path, text, scriptKind, moduleOptions, false, lazyDtsMembers);
+  const skipDtsJSDoc = options !== undefined && options.skipDtsJSDoc;
+  const p = new Parser(fileName, path, text, scriptKind, moduleOptions, false, lazyDtsMembers, skipDtsJSDoc);
   p.nextToken();
   if (scriptKind === ScriptKind.JSON) {
     // Like other files (parseSourceFileWorker): reading the caches later never writes to the file.
@@ -588,6 +589,7 @@ export class Parser extends ScannerErrorReporter {
     /** The scanner copies the code units of only the ranges it is asked to (`Scanner.loadUnits`). */
     unitsOnDemand = false,
     lazyDtsMembers = false,
+    skipDtsJSDoc = false,
   ) {
     super();
     if (scriptKind === ScriptKind.Unknown) throw new Error('ScriptKind must be specified when parsing ' + fileName);
@@ -600,7 +602,7 @@ export class Parser extends ScannerErrorReporter {
     // Skipped declaration files are never checked for unused identifiers.
     // Keep @see and @link on the ordinary on-demand path with the other TS
     // comments, retaining the flags needed for @deprecated and documentation.
-    this.skipJSDocAttach = lazyDtsMembers && isDeclarationFileName(fileName);
+    this.skipJSDocAttach = skipDtsJSDoc && isDeclarationFileName(fileName);
     this.lazyDtsMembers = lazyDtsMembers && isDeferredDtsFileName(fileName);
     this.lastObjectMembersDeferred = false;
     this.diagnostics = [];
