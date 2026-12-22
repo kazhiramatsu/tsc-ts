@@ -92,7 +92,9 @@ import {
   tupleTargetOf,
   typesOf,
   compareTypes,
+  recycleTypeList,
 } from './checker-type-factory.js';
+import type { CallState } from './checker-calls.js';
 import {
   getDeclaredTypeOfClassOrInterface,
   getDeclaredTypeOfSymbol,
@@ -179,6 +181,7 @@ import {
   instantiateSignatureEx,
   instantiateType,
   instantiateTypes,
+  isUnchangedByMappers,
 } from './instantiation.js';
 import {
   type TypeComparer,
@@ -267,33 +270,128 @@ const enum ExpandingFlags {
 const noCandidates: Type[] = [];
 const emptyInferences: InferenceInfo[] = [];
 
+/** What an `InferenceInfo` knows besides its types, in one word. */
+const enum InferenceInfoBits {
+  /** All inferences are to top-level occurrences. */
+  TopLevel = 1 << 0,
+  Fixed = 1 << 1,
+  /** Another info has the same candidate lists: they are copied before one is changed (`own`). */
+  SharedLists = 1 << 2,
+  /** The implied arity plus one, from this bit up. */
+  ArityShift = 3,
+  ArityMask = -8,
+}
+
 /** Inferences for one type parameter. */
 export class InferenceInfo {
-  readonly typeParameter: Type;
+  /** Only `reset` changes it. */
+  typeParameter: Type;
   /** Covariant candidates. */
   candidates: Type[] = noCandidates;
   contraCandidates: Type[] = noCandidates;
   inferredType: Type | undefined = undefined;
   priority: InferencePriority = InferencePriority.MaxValue;
-  /** Whether all inferences are to top-level occurrences. */
-  topLevel = true;
-  isFixed = false;
-  impliedArity = -1;
+  private bits: number = InferenceInfoBits.TopLevel | 0;
 
   constructor(typeParameter: Type) {
     this.typeParameter = typeParameter;
   }
 
+  /** Whether all inferences are to top-level occurrences. */
+  get topLevel(): boolean {
+    return (this.bits & InferenceInfoBits.TopLevel) !== 0;
+  }
+
+  set topLevel(value: boolean) {
+    this.bits = value ? this.bits | InferenceInfoBits.TopLevel : this.bits & ~InferenceInfoBits.TopLevel;
+  }
+
+  get isFixed(): boolean {
+    return (this.bits & InferenceInfoBits.Fixed) !== 0;
+  }
+
+  /** Commits to the inferred type. */
+  fix(): void {
+    this.bits |= InferenceInfoBits.Fixed;
+  }
+
+  /** The number of arguments a rest type parameter stands for, or -1. */
+  get impliedArity(): number {
+    return (this.bits >> InferenceInfoBits.ArityShift) - 1;
+  }
+
+  set impliedArity(value: number) {
+    this.bits = (this.bits & ~InferenceInfoBits.ArityMask) | ((value + 1) << InferenceInfoBits.ArityShift);
+  }
+
+  /** Whether nothing but the type parameter tells the info from a new one, but for its implied arity. */
+  get isUnstarted(): boolean {
+    return (
+      this.candidates.length === 0 &&
+      this.contraCandidates.length === 0 &&
+      this.inferredType === undefined &&
+      !this.isFixed
+    );
+  }
+
+  /** Whether `other` has the same priority, flags and implied arity. */
+  hasStateOf(other: InferenceInfo): boolean {
+    return this.priority === other.priority && ((this.bits ^ other.bits) & ~InferenceInfoBits.SharedLists) === 0;
+  }
+
+  /** Takes everything but the type parameter of `other`, whose candidate lists both have until one changes its own. */
+  copyFrom(other: InferenceInfo): void {
+    this.candidates = other.candidates;
+    this.contraCandidates = other.contraCandidates;
+    this.inferredType = other.inferredType;
+    this.priority = other.priority;
+    if (other.candidates !== noCandidates || other.contraCandidates !== noCandidates)
+      other.bits |= InferenceInfoBits.SharedLists;
+    this.bits = other.bits;
+  }
+
+  /** Takes the candidates of `other` and what they imply, not whether it is fixed or its inferred type. */
+  copyCandidatesFrom(other: InferenceInfo): void {
+    const fixed = this.bits & InferenceInfoBits.Fixed;
+    const inferredType = this.inferredType;
+    this.copyFrom(other);
+    this.inferredType = inferredType;
+    this.bits = (this.bits & ~InferenceInfoBits.Fixed) | fixed;
+  }
+
   clone(): InferenceInfo {
     const info = new InferenceInfo(this.typeParameter);
-    if (this.candidates.length !== 0) info.candidates = this.candidates.slice();
-    if (this.contraCandidates.length !== 0) info.contraCandidates = this.contraCandidates.slice();
-    info.inferredType = this.inferredType;
-    info.priority = this.priority;
-    info.topLevel = this.topLevel;
-    info.isFixed = this.isFixed;
-    info.impliedArity = this.impliedArity;
+    info.copyFrom(this);
     return info;
+  }
+
+  /** The info as a new one for `typeParameter`. */
+  reset(typeParameter: Type): void {
+    this.typeParameter = typeParameter;
+    this.candidates = noCandidates;
+    this.contraCandidates = noCandidates;
+    this.inferredType = undefined;
+    this.priority = InferencePriority.MaxValue;
+    this.bits = InferenceInfoBits.TopLevel | 0;
+  }
+
+  addCandidate(candidate: Type): void {
+    if ((this.bits & InferenceInfoBits.SharedLists) !== 0) this.own();
+    if (this.candidates === noCandidates) this.candidates = [candidate];
+    else this.candidates.push(candidate);
+  }
+
+  addContraCandidate(candidate: Type): void {
+    if ((this.bits & InferenceInfoBits.SharedLists) !== 0) this.own();
+    if (this.contraCandidates === noCandidates) this.contraCandidates = [candidate];
+    else this.contraCandidates.push(candidate);
+  }
+
+  /** Copies candidate lists another info has too. */
+  private own(): void {
+    if (this.candidates !== noCandidates) this.candidates = this.candidates.slice();
+    if (this.contraCandidates !== noCandidates) this.contraCandidates = this.contraCandidates.slice();
+    this.bits &= ~InferenceInfoBits.SharedLists;
   }
 }
 
@@ -305,6 +403,14 @@ export class IntraExpressionInferenceSite {
     this.node = node;
     this.type = type;
   }
+}
+
+/** What few inference contexts have (`InferenceContext.rare`). */
+class RareContextState {
+  returnMapper: TypeMapper | undefined = undefined;
+  outerReturnMapper: TypeMapper | undefined = undefined;
+  inferredTypeParameters: Type[] | undefined = undefined;
+  intraExpressionInferenceSites: IntraExpressionInferenceSite[] | undefined = undefined;
 }
 
 /**
@@ -322,12 +428,7 @@ export class InferenceContext extends TypeMapper {
   readonly compareTypes: TypeComparer;
   /** Combined after the non-fixing mapper (conditional types' `infer` constraints), if any. */
   nonFixingOuter: TypeMapper | undefined = undefined;
-  /** Maps to inferences from the return type, if any. */
-  returnMapper: TypeMapper | undefined = undefined;
-  outerReturnMapper: TypeMapper | undefined = undefined;
-  inferredTypeParameters: Type[] | undefined = undefined;
-  /** Created on the first site; most contexts get none. */
-  intraExpressionInferenceSites: IntraExpressionInferenceSite[] | undefined = undefined;
+  private rare: RareContextState | undefined = undefined;
 
   constructor(
     c: Checker,
@@ -342,6 +443,44 @@ export class InferenceContext extends TypeMapper {
     this.signature = signature;
     this.flags = flags;
     this.compareTypes = compareTypes;
+  }
+
+  /** Maps to inferences from the return type, if any. */
+  get returnMapper(): TypeMapper | undefined {
+    const rare = this.rare;
+    return rare !== undefined ? rare.returnMapper : undefined;
+  }
+
+  set returnMapper(mapper: TypeMapper | undefined) {
+    if (mapper !== undefined || this.rare !== undefined) (this.rare ??= new RareContextState()).returnMapper = mapper;
+  }
+
+  get outerReturnMapper(): TypeMapper | undefined {
+    const rare = this.rare;
+    return rare !== undefined ? rare.outerReturnMapper : undefined;
+  }
+
+  set outerReturnMapper(mapper: TypeMapper | undefined) {
+    (this.rare ??= new RareContextState()).outerReturnMapper = mapper;
+  }
+
+  get inferredTypeParameters(): Type[] | undefined {
+    const rare = this.rare;
+    return rare !== undefined ? rare.inferredTypeParameters : undefined;
+  }
+
+  set inferredTypeParameters(typeParameters: Type[] | undefined) {
+    (this.rare ??= new RareContextState()).inferredTypeParameters = typeParameters;
+  }
+
+  get intraExpressionInferenceSites(): IntraExpressionInferenceSite[] | undefined {
+    const rare = this.rare;
+    return rare !== undefined ? rare.intraExpressionInferenceSites : undefined;
+  }
+
+  set intraExpressionInferenceSites(sites: IntraExpressionInferenceSite[] | undefined) {
+    if (sites !== undefined || this.rare !== undefined)
+      (this.rare ??= new RareContextState()).intraExpressionInferenceSites = sites;
   }
 
   /** Fixes inferences. */
@@ -365,7 +504,7 @@ export class InferenceContext extends TypeMapper {
         // Infer from intra-expression sites before committing to an inference.
         inferFromIntraExpressionSites(this.c, this);
         clearCachedInferences(inferences);
-        inference.isFixed = true;
+        inference.fix();
       }
       return getInferredType(this.c, this, i);
     }
@@ -398,10 +537,61 @@ export function createInferenceContext(
   flags: InferenceFlags,
   compareTypes: TypeComparer | undefined,
 ): InferenceContext {
+  return new InferenceContext(
+    c,
+    newInferences(typeParameters),
+    signature,
+    flags,
+    compareTypes ?? getComparer(c, ComparerKind.Assignable),
+  );
+}
+
+function newInferences(typeParameters: readonly Type[]): InferenceInfo[] {
   const n = typeParameters.length;
-  const inferences = n === 1 ? [new InferenceInfo(typeParameters[0]!)] : new Array<InferenceInfo>(n);
-  if (n !== 1) for (let i = 0; i < n; i++) inferences[i] = new InferenceInfo(typeParameters[i]!);
-  return new InferenceContext(c, inferences, signature, flags, compareTypes ?? getComparer(c, ComparerKind.Assignable));
+  if (n === 1) return [new InferenceInfo(typeParameters[0]!)];
+  const inferences = new Array<InferenceInfo>(n);
+  for (let i = 0; i < n; i++) inferences[i] = new InferenceInfo(typeParameters[i]!);
+  return inferences;
+}
+
+/**
+ * New inferences for the type parameters of `signature` that no mapper is made of, from the lists
+ * `takeInferredPart` gave back.
+ */
+export function takeInferences(c: Checker, signature: Signature): InferenceInfo[] {
+  const typeParameters = signature.typeParameters;
+  const n = typeParameters.length;
+  const free = c.inferenceCaches.freeInferences;
+  const inferences = n < free.length ? free[n]!.pop() : undefined;
+  if (inferences === undefined) return newInferences(typeParameters);
+  for (let i = 0; i < n; i++) inferences[i]!.reset(typeParameters[i]!);
+  return inferences;
+}
+
+/**
+ * The mapper to those of `inferences`, from `takeInferences`, that have candidates, for a context like
+ * `context`; undefined where none has. The list is given back, with a new info for each the mapper has.
+ */
+export function takeInferredPart(
+  c: Checker,
+  inferences: InferenceInfo[],
+  context: InferenceContext,
+): TypeMapper | undefined {
+  let part: InferenceInfo[] | undefined = undefined;
+  const n = inferences.length;
+  for (let i = 0; i < n; i++) {
+    const info = inferences[i]!;
+    if (!hasInferenceCandidates(info)) continue;
+    if (part === undefined) part = [info];
+    else part.push(info);
+    inferences[i] = new InferenceInfo(info.typeParameter);
+  }
+  const free = c.inferenceCaches.freeInferences;
+  while (free.length <= n) free.push([]);
+  free[n]!.push(inferences);
+  return part !== undefined
+    ? new InferenceContext(c, part, context.signature, context.flags, getComparer(c, ComparerKind.Assignable)).mapper
+    : undefined;
 }
 
 export function cloneInferenceContext(
@@ -416,13 +606,6 @@ export function cloneInferenceContext(
     context.flags | extraFlags,
     context.compareTypes,
   );
-}
-
-export function cloneInferredPartOfContext(c: Checker, context: InferenceContext): InferenceContext | undefined {
-  const inferences: InferenceInfo[] = [];
-  for (const i of context.inferences) if (hasInferenceCandidates(i)) inferences.push(i.clone());
-  if (inferences.length === 0) return undefined;
-  return new InferenceContext(c, inferences, context.signature, context.flags, context.compareTypes);
 }
 
 export function getMapperFromContext(context: InferenceContext | undefined): TypeMapper | undefined {
@@ -735,13 +918,7 @@ export function inferTypes(
       if (known !== undefined) {
         if (!havePropertiesResolved(c, known.searched)) {
           for (let k = 0; k < n; k = (k + 1) | 0) {
-            const info = inferences[k]!;
-            const saved = known.infos[k]!;
-            info.candidates = saved.candidates.length === 0 ? noCandidates : saved.candidates.slice();
-            info.contraCandidates = saved.contraCandidates.length === 0 ? noCandidates : saved.contraCandidates.slice();
-            info.priority = saved.priority;
-            info.topLevel = saved.topLevel;
-            info.impliedArity = saved.impliedArity;
+            inferences[k]!.copyCandidatesFrom(known.infos[k]!);
           }
           if (known.cleared) clearCachedInferences(inferences);
           const outer = c.unresolvedPropertySearches;
@@ -817,9 +994,7 @@ export function inferTypes(
 
 /** Whether no inference has a candidate or an inferred type, or is fixed, as in a new context. */
 function isUnstarted(inferences: readonly InferenceInfo[]): boolean {
-  for (const i of inferences)
-    if (i.candidates.length !== 0 || i.contraCandidates.length !== 0 || i.inferredType !== undefined || i.isFixed)
-      return false;
+  for (const i of inferences) if (!i.isUnstarted) return false;
   return true;
 }
 
@@ -991,17 +1166,7 @@ function havePropertiesResolved(c: Checker, types: readonly Type[]): boolean {
 }
 
 function copyInferences(inferences: InferenceInfo[], from: readonly InferenceInfo[]): void {
-  for (let k = 0; k < inferences.length; k++) {
-    const info = inferences[k]!;
-    const known = from[k]!;
-    if (known.candidates.length !== 0) info.candidates = known.candidates.slice();
-    if (known.contraCandidates.length !== 0) info.contraCandidates = known.contraCandidates.slice();
-    info.inferredType = known.inferredType;
-    info.priority = known.priority;
-    info.topLevel = known.topLevel;
-    info.isFixed = known.isFixed;
-    info.impliedArity = known.impliedArity;
-  }
+  for (let k = 0; k < inferences.length; k++) inferences[k]!.copyFrom(from[k]!);
 }
 
 function sameTypes(a: readonly Type[], b: readonly Type[]): boolean {
@@ -1018,10 +1183,7 @@ function sameInferences(a: readonly InferenceInfo[], b: readonly InferenceInfo[]
       !sameTypes(x.candidates, y.candidates) ||
       !sameTypes(x.contraCandidates, y.contraCandidates) ||
       x.inferredType !== y.inferredType ||
-      x.priority !== y.priority ||
-      x.topLevel !== y.topLevel ||
-      x.isFixed !== y.isFixed ||
-      x.impliedArity !== y.impliedArity
+      !x.hasStateOf(y)
     )
       return false;
   }
@@ -1083,16 +1245,6 @@ const enum MatchKind {
   TypeOrBaseIdentical,
   CloselyMatched,
   Identical,
-}
-
-class MatchedTypes {
-  readonly sources: Type[];
-  readonly targets: Type[];
-
-  constructor(sources: Type[], targets: Type[]) {
-    this.sources = sources;
-    this.targets = targets;
-  }
 }
 
 function typesMatch(c: Checker, s: Type, t: Type, kind: MatchKind): boolean {
@@ -1261,25 +1413,30 @@ class InferenceState {
     if ((target.flags & TypeFlags.Union) !== 0) {
       const sourceTypes = (source.flags & TypeFlags.Union) !== 0 ? typesOf(source) : [source];
       // Infer between identically matching constituents, then closely matching ones, removing them.
-      const temp = this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.TypeOrBaseIdentical);
-      const matched = this.inferFromMatchingTypes(temp.sources, temp.targets, MatchKind.CloselyMatched);
-      if (matched.targets.length === 0) return;
-      target = getUnionType(c, matched.targets);
-      if (matched.sources.length === 0) {
+      const caches = c.inferenceCaches;
+      this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.TypeOrBaseIdentical);
+      this.inferFromMatchingTypes(caches.unmatchedSources, caches.unmatchedTargets, MatchKind.CloselyMatched);
+      const unmatchedSources = caches.unmatchedSources;
+      const unmatchedTargets = caches.unmatchedTargets;
+      if (unmatchedTargets.length === 0) return;
+      target = getUnionType(c, unmatchedTargets);
+      if (unmatchedSources.length === 0) {
         // Everything matched; infer from the full source at lower priority so that `string` to
         // `string | T` still infers `string` for T.
         this.inferWithPriority(source, target, InferencePriority.NakedTypeVariable);
         return;
       }
-      source = getUnionType(c, matched.sources);
+      source = getUnionType(c, unmatchedSources);
     } else if ((target.flags & TypeFlags.Intersection) !== 0 && !everyNonGenericObjectType(c, typesOf(target))) {
       // Reduce intersections unless they're simple combinations of object types.
       if ((source.flags & TypeFlags.Union) === 0) {
         const sourceTypes = (source.flags & TypeFlags.Intersection) !== 0 ? typesOf(source) : [source];
-        const matched = this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.Identical);
-        if (matched.sources.length === 0 || matched.targets.length === 0) return;
-        source = getIntersectionType(c, matched.sources);
-        target = getIntersectionType(c, matched.targets);
+        this.inferFromMatchingTypes(sourceTypes, typesOf(target), MatchKind.Identical);
+        const unmatchedSources = c.inferenceCaches.unmatchedSources;
+        const unmatchedTargets = c.inferenceCaches.unmatchedTargets;
+        if (unmatchedSources.length === 0 || unmatchedTargets.length === 0) return;
+        source = getIntersectionType(c, unmatchedSources);
+        target = getIntersectionType(c, unmatchedTargets);
       }
     }
     if ((target.flags & (TypeFlags.IndexedAccess | TypeFlags.Substitution)) !== 0) {
@@ -1381,14 +1538,12 @@ class InferenceState {
         // Contravariant inferences only in purely contravariant positions.
         if (this.contravariant && !this.bivariant) {
           if (!inference.contraCandidates.includes(candidate)) {
-            if (inference.contraCandidates === noCandidates) inference.contraCandidates = [];
-            inference.contraCandidates.push(candidate);
+            inference.addContraCandidate(candidate);
             clearCachedInferences(this.inferences);
             this.clearedInferences = true;
           }
         } else if (!inference.candidates.includes(candidate)) {
-          if (inference.candidates === noCandidates) inference.candidates = [];
-          inference.candidates.push(candidate);
+          inference.addCandidate(candidate);
           clearCachedInferences(this.inferences);
           this.clearedInferences = true;
         }
@@ -1602,7 +1757,8 @@ class InferenceState {
     );
   }
 
-  inferFromMatchingTypes(sources: Type[], targets: Type[], kind: MatchKind): MatchedTypes {
+  /** Infers between the types of the two lists that match; leaves the others in `unmatchedSources` and `unmatchedTargets`. */
+  inferFromMatchingTypes(sources: Type[], targets: Type[], kind: MatchKind): void {
     const c = this.c;
     let matchedSources: Type[] | undefined;
     let matchedTargets: Type[] | undefined;
@@ -1612,14 +1768,19 @@ class InferenceState {
         const s = sources[si]!;
         if (typesMatch(c, s, t, kind)) {
           if (kind !== MatchKind.CloselyMatched) this.inferFromTypes(s, t);
-          if (matchedSources === undefined) matchedSources = [s];
-          else if (!matchedSources.includes(s)) matchedSources.push(s);
-          if (matchedTargets === undefined) matchedTargets = [t];
-          else if (!matchedTargets.includes(t)) matchedTargets.push(t);
+          if (matchedSources === undefined) matchedSources = c.freeTypeLists.pop() ?? [];
+          if (!matchedSources.includes(s)) matchedSources.push(s);
+          if (matchedTargets === undefined) matchedTargets = c.freeTypeLists.pop() ?? [];
+          if (!matchedTargets.includes(t)) matchedTargets.push(t);
         }
       }
     }
-    if (matchedSources === undefined && matchedTargets === undefined) return new MatchedTypes(sources, targets);
+    const caches = c.inferenceCaches;
+    if (matchedSources === undefined && matchedTargets === undefined) {
+      caches.unmatchedSources = sources;
+      caches.unmatchedTargets = targets;
+      return;
+    }
     if (kind === MatchKind.CloselyMatched && matchedTargets !== undefined && matchedSources !== undefined) {
       // Infer to closely matched targets in decreasing depth of generic instantiations: an inference
       // from a more deeply nested type argument has had more layers of instantiation stripped away. For
@@ -1641,6 +1802,7 @@ class InferenceState {
         const s = sources[i]!;
         if (!matchedSources.includes(s)) remSources.push(s);
       }
+      recycleTypeList(c, matchedSources);
     }
     let remTargets = targets;
     if (matchedTargets !== undefined) {
@@ -1649,8 +1811,10 @@ class InferenceState {
         const t = targets[i]!;
         if (!matchedTargets.includes(t)) remTargets.push(t);
       }
+      recycleTypeList(c, matchedTargets);
     }
-    return new MatchedTypes(remSources, remTargets);
+    caches.unmatchedSources = remSources;
+    caches.unmatchedTargets = remTargets;
   }
 
   inferToMultipleTypes(source: Type, targets: Type[], targetFlags: TypeFlags): void {
@@ -3148,7 +3312,9 @@ export function getInferredType(c: Checker, context: InferenceContext, index: nu
     inferredType ?? ((context.flags & InferenceFlags.AnyDefault) !== 0 ? c.anyType : c.unknownType);
   const constraint = getConstraintOfTypeParameter(c, inference.typeParameter);
   if (constraint !== undefined) {
-    const instantiatedConstraint = instantiateType(c, constraint, context.nonFixingMapper);
+    const instantiatedConstraint = isUnchangedByMappers(c, constraint)
+      ? constraint
+      : instantiateType(c, constraint, context.nonFixingMapper);
     // A pure return type inference is still filtered in a recursive call resolution: its result can become
     // the type of the enclosing declaration.
     if (
@@ -3426,6 +3592,13 @@ export function inferTypesForConditional(
 
 /** Caches and stacks for inference, contextual typing and call resolution. */
 export class InferenceCaches {
+  /** The types the last `inferFromMatchingTypes` found no match for. */
+  unmatchedSources: Type[] = [];
+  unmatchedTargets: Type[] = [];
+  /** States of calls resolved, to use again. */
+  readonly freeCallStates: CallState[] = [];
+  /** Lists of inferences given back (`takeInferences`), by length. */
+  readonly freeInferences: InferenceInfo[][][] = [];
   /**
    * Contextual types pushed for nodes being checked, innermost last. The first `contextualDepth`
    * entries are live; popping keeps the slots after them for reuse.

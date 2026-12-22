@@ -120,7 +120,13 @@ import {
   initializeGlobals,
   mergeAmbientModulesAndAugmentations,
 } from './checker-symbols.js';
-import { PermissiveMapper, ReportingMapper, RestrictiveMapper, UniqueLiteralMapper } from './instantiation.js';
+import {
+  PermissiveMapper,
+  type ReferenceFinder,
+  ReportingMapper,
+  RestrictiveMapper,
+  UniqueLiteralMapper,
+} from './instantiation.js';
 import {
   Relation,
   RelationKey,
@@ -138,6 +144,7 @@ import {
   type FlowState,
   type FlowWalk,
 } from './checker-narrowing.js';
+import { FlowKeyTable } from './flow-keys.js';
 import type { FlowNode, FlowReduceLabel } from './flow.js';
 import { JsxState } from './checker-jsx.js';
 import type { IterationTypes } from './checker-iteration.js';
@@ -789,6 +796,10 @@ export class Checker implements TypeChecking {
   readonly activeMapperAliasCaches: (Map<string, Type> | undefined)[] = [];
   /** Empty lists for type arguments that are compared with cached instantiations before any is kept. */
   readonly freeTypeLists: Type[][] = [];
+  /** Finders not at work (`containsTypeParameterReference`). */
+  readonly freeReferenceFinders: ReferenceFinder[] = [];
+  /** The `this` type of a `then` method that the type last found to be no promise does not satisfy. */
+  thenThisTypeForError: Type | undefined = undefined;
   /**
    * The ids of the anonymous and mapped types whose declaration has no outer type parameters
    * to instantiate (`getObjectTypeInstantiation`).
@@ -893,9 +904,11 @@ export class Checker implements TypeChecking {
    */
   readonly flowStates: FlowState[] = [];
   flowStateDepth = 0;
-  readonly flowLoopCaches = new Map<FlowNode, Map<string, Type>>();
+  /** The numbers of the references that the two caches below are keyed by. */
+  readonly flowKeys = new FlowKeyTable();
+  readonly flowLoopCaches = new Map<FlowNode, Map<number, Type>>();
   /** The last long walk of each reference key outside loops: see `FlowWalk`. */
-  readonly flowWalks = new Map<string, FlowWalk>();
+  readonly flowWalks = new Map<number, FlowWalk>();
   flowLoopStack: FlowLoopInfo[] = [];
   /** Types of expressions whose computation needed flow analysis, outside loop back edges. */
   flowTypeCache: Map<Node, Type> | undefined = undefined;
@@ -1531,6 +1544,7 @@ export function disposeChecker(c: Checker): void {
   c.globalTypeCache.clear();
   c.globalSymbolCache.clear();
   c.markerTypes.clear();
+  c.flowKeys.clear();
   c.flowLoopCaches.clear();
   c.flowWalks.clear();
   c.flowNodeReachable.clear();

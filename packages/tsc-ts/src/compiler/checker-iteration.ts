@@ -954,9 +954,9 @@ export function getAwaitedTypeNoAliasEx(
     c.cachedTypesById.set(key, t);
     return t;
   }
-  const promised = getPromisedTypeOfPromiseWorker(c, t, undefined);
-  if (promised.promisedType !== undefined) {
-    const promisedType = promised.promisedType;
+  const promisedType = getPromisedTypeOfPromiseEx(c, t, undefined);
+  const thisTypeForError = promisedType === undefined ? c.thenThisTypeForError : undefined;
+  if (promisedType !== undefined) {
     // A promise of itself, directly or through other promises, never resolves.
     if (t === promisedType || c.awaitedTypeStack.includes(promisedType.id)) {
       if (errorNode !== undefined)
@@ -977,11 +977,11 @@ export function getAwaitedTypeNoAliasEx(
   if (isThenableType(c, t)) {
     if (errorNode !== undefined && message !== undefined) {
       let chain: Diagnostic | undefined;
-      if (promised.thisTypeForError !== undefined)
+      if (thisTypeForError !== undefined)
         chain = createDiagnosticForNode(
           errorNode,
           Diagnostics.The_this_context_of_type_0_is_not_assignable_to_method_s_this_of_type_1,
-          [typeToString(c, t), typeToString(c, promised.thisTypeForError)],
+          [typeToString(c, t), typeToString(c, thisTypeForError)],
         );
       const diagnostic = createDiagnosticForNode(errorNode, message, []);
       if (chain !== undefined) {
@@ -1059,50 +1059,37 @@ export function getAwaitedTypeOfPromise(c: Checker, t: Type): Type | undefined {
 
 // ---- Promises
 
-class PromisedType {
-  readonly promisedType: Type | undefined;
-  /** The `this` type of a `then` method that the promise doesn't satisfy. */
-  readonly thisTypeForError: Type | undefined;
-
-  constructor(promisedType: Type | undefined, thisTypeForError: Type | undefined) {
-    this.promisedType = promisedType;
-    this.thisTypeForError = thisTypeForError;
-  }
-}
-
-function noPromisedType(): PromisedType {
-  return new PromisedType(undefined, undefined);
+function noPromisedType(c: Checker): undefined {
+  c.thenThisTypeForError = undefined;
+  return undefined;
 }
 
 /** The type of the `value` parameter of a promise's `onfulfilled` callback, or undefined for non-promises. */
 export function getPromisedTypeOfPromise(c: Checker, t: Type): Type | undefined {
-  return getPromisedTypeOfPromiseWorker(c, t, undefined).promisedType;
+  return getPromisedTypeOfPromiseEx(c, t, undefined);
 }
 
+/** `getPromisedTypeOfPromise`; where it finds none, it leaves why in `Checker.thenThisTypeForError`. */
 export function getPromisedTypeOfPromiseEx(c: Checker, t: Type, errorNode: Node | undefined): Type | undefined {
-  return getPromisedTypeOfPromiseWorker(c, t, errorNode).promisedType;
-}
-
-function getPromisedTypeOfPromiseWorker(c: Checker, t: Type, errorNode: Node | undefined): PromisedType {
   //  { then(onfulfilled: (value: T) => any): any }
-  if ((t.flags & TypeFlags.Any) !== 0) return noPromisedType();
+  if ((t.flags & TypeFlags.Any) !== 0) return noPromisedType(c);
   const key = cachedTypeKey(CachedTypeKind.PromisedTypeOfPromise, t.id);
   const cached = c.cachedTypesById.get(key);
-  if (cached !== undefined) return new PromisedType(cached, undefined);
+  if (cached !== undefined) return cached;
   if (isReferenceToType(t, getGlobalPromiseType(c))) {
     const result = getTypeArguments(c, t)[0]!;
     c.cachedTypesById.set(key, result);
-    return new PromisedType(result, undefined);
+    return result;
   }
   // Primitives with a `then` aren't adopted.
   if (allTypesAssignableToKind(c, getBaseConstraintOrType(c, t), TypeFlags.Primitive | TypeFlags.Never))
-    return noPromisedType();
+    return noPromisedType(c);
   const thenFunction = getTypeOfPropertyOfType(c, t, 'then');
-  if (thenFunction !== undefined && (thenFunction.flags & TypeFlags.Any) !== 0) return noPromisedType();
+  if (thenFunction !== undefined && (thenFunction.flags & TypeFlags.Any) !== 0) return noPromisedType(c);
   const thenSignatures = thenFunction !== undefined ? getSignaturesOfType(c, thenFunction, SignatureKind.Call) : [];
   if (thenSignatures.length === 0) {
     if (errorNode !== undefined) c.error(errorNode, Diagnostics.A_promise_must_have_a_then_method);
-    return noPromisedType();
+    return noPromisedType(c);
   }
   let thisTypeForError: Type | undefined;
   const candidates: Signature[] = [];
@@ -1120,19 +1107,20 @@ function getPromisedTypeOfPromiseWorker(c: Checker, t: Type, errorNode: Node | u
         typeToString(c, t),
         typeToString(c, thisTypeForError!),
       );
-    return new PromisedType(undefined, thisTypeForError);
+    c.thenThisTypeForError = thisTypeForError;
+    return undefined;
   }
   const onfulfilledParameterType = getTypeWithFacts(
     c,
     getUnionType(c, getTypesOfFirstParameterOfSignatures(c, candidates)),
     TypeFacts.NEUndefinedOrNull,
   );
-  if ((onfulfilledParameterType.flags & TypeFlags.Any) !== 0) return noPromisedType();
+  if ((onfulfilledParameterType.flags & TypeFlags.Any) !== 0) return noPromisedType(c);
   const onfulfilledParameterSignatures = getSignaturesOfType(c, onfulfilledParameterType, SignatureKind.Call);
   if (onfulfilledParameterSignatures.length === 0) {
     if (errorNode !== undefined)
       c.error(errorNode, Diagnostics.The_first_parameter_of_the_then_method_of_a_promise_must_be_a_callback);
-    return noPromisedType();
+    return noPromisedType(c);
   }
   const result = getUnionTypeEx(
     c,
@@ -1142,7 +1130,7 @@ function getPromisedTypeOfPromiseWorker(c: Checker, t: Type, errorNode: Node | u
     undefined,
   );
   c.cachedTypesById.set(key, result);
-  return new PromisedType(result, undefined);
+  return result;
 }
 
 function getTypesOfFirstParameterOfSignatures(c: Checker, signatures: readonly Signature[]): Type[] {

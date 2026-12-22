@@ -186,11 +186,11 @@ import {
   InferenceFlags,
   InferencePriority,
   cloneInferenceContext,
-  cloneInferredPartOfContext,
   createInferenceContext,
   createOuterReturnMapper,
   getInferredTypes,
-  getMapperFromContext,
+  takeInferences,
+  takeInferredPart,
   everyInferenceHasCandidates,
   someInferenceHasCandidates,
   inferTypes,
@@ -206,7 +206,7 @@ import {
   getContextualTypeForElementExpression,
   getInferenceContext,
 } from './checker-contextual.js';
-import { couldContainTypeVariables } from './instantiation.js';
+import { couldContainTypeVariables, isUnchangedByMappers } from './instantiation.js';
 import { typeToString } from './type-printer.js';
 import { checkTypeRelatedToAndOptionallyElaborate } from './checker-elaboration.js';
 import { getGlobalValueSymbol, getSymbolOfDeclaration, resolveName } from './checker-symbols.js';
@@ -942,10 +942,10 @@ function getMutableArrayOrTupleType(c: Checker, t: Type): Type {
 // ---- Overload resolution
 
 /** The state of one `resolveCall`, shared by its `chooseOverload` passes. */
-class CallState {
-  readonly node: Node;
-  readonly typeArguments: readonly Node[];
-  readonly args: NodeList;
+export class CallState {
+  node: Node;
+  typeArguments: readonly Node[];
+  args: NodeList;
   candidates: Signature[];
   argCheckMode: CheckMode = CheckMode.Normal;
   isSingleNonGenericCandidate = false;
@@ -960,6 +960,33 @@ class CallState {
     this.typeArguments = typeArguments;
     this.args = args;
     this.candidates = candidates;
+  }
+
+  /** A state for a call, one that `free` gave back if there is one. */
+  static take(
+    c: Checker,
+    node: Node,
+    typeArguments: readonly Node[],
+    args: NodeList,
+    candidates: Signature[],
+  ): CallState {
+    const s = c.inferenceCaches.freeCallStates.pop();
+    if (s === undefined) return new CallState(node, typeArguments, args, candidates);
+    s.node = node;
+    s.typeArguments = typeArguments;
+    s.args = args;
+    s.candidates = candidates;
+    s.argCheckMode = CheckMode.Normal;
+    s.isSingleNonGenericCandidate = false;
+    s.recursiveResolution = false;
+    s.candidatesForArgumentError = undefined;
+    s.candidateForArgumentArityError = undefined;
+    s.candidateForTypeArgumentError = undefined;
+    return s;
+  }
+
+  free(c: Checker): void {
+    c.inferenceCaches.freeCallStates.push(this);
   }
 }
 
@@ -1014,7 +1041,7 @@ export function resolveCall(
   const candidates =
     signatures.length === 1 && callChainFlags === 0 ? signatures : reorderCandidates(c, signatures, callChainFlags);
   if (candidates.length === 0) return c.unknownSignature;
-  const s = new CallState(node, typeArguments, getEffectiveCallArguments(c, node), candidates);
+  const s = CallState.take(c, node, typeArguments, getEffectiveCallArguments(c, node), candidates);
   // Context-sensitive arguments are excluded from a first inference and applicability pass, then
   // included in a second pass with their contextual types fixed.
   s.isSingleNonGenericCandidate = candidates.length === 1 && candidates[0]!.typeParameters.length === 0;
@@ -1036,7 +1063,10 @@ export function resolveCall(
   if (candidates.length > 1) result = chooseOverload(c, s, c.subtypeRelation);
   if (result === undefined) result = chooseOverload(c, s, c.assignableRelation);
   c.callResolutionDepth = callResolutionDepth;
-  if (result !== undefined) return result;
+  if (result !== undefined) {
+    s.free(c);
+    return result;
+  }
   result = getCandidateForOverloadFailure(c, node, s.candidates, s.args, checkMode);
   // Cache now so that error reporting below handles circularities like getResolvedSignature would.
   c.resolvedSignatures.set(node.id, result);
@@ -1503,10 +1533,14 @@ function inferTypeArguments(
       // A return type inference from a binding pattern only feeds `returnMapper`.
       if (!isFromBindingPattern) {
         // Snapshot what has been inferred for an outer call so far, without disturbing it.
-        const outerMapper = getMapperFromContext(
-          outerContext !== undefined ? cloneInferenceContext(c, outerContext, InferenceFlags.NoDefault) : undefined,
-        );
-        const instantiatedType = instantiateType(c, contextualType, outerMapper);
+        const instantiatedType =
+          outerContext === undefined || isUnchangedByMappers(c, contextualType)
+            ? contextualType
+            : instantiateType(
+                c,
+                contextualType,
+                cloneInferenceContext(c, outerContext, InferenceFlags.NoDefault).mapper,
+              );
         // A generic contextual signature is instantiated with its own type parameters so that they
         // are inferred rather than erased.
         const contextualSignature = getSingleCallSignature(c, instantiatedType);
@@ -1533,20 +1567,18 @@ function inferTypeArguments(
       }
       // A separate pass for the mapper used to instantiate generic contextual types, from the outer
       // return mapper so that inferences can't reference the type parameters being inferred.
-      const returnContext = createInferenceContext(c, signature.typeParameters, signature, context.flags, undefined);
+      const returnInferences = takeInferences(c, signature);
       const outerReturnMapper = outerContext !== undefined ? createOuterReturnMapper(c, outerContext) : undefined;
       const returnSourceType = instantiateType(c, contextualType, outerReturnMapper);
       inferTypesFromUnstarted(
         c,
         signature,
-        returnContext.inferences,
+        returnInferences,
         returnSourceType,
         inferenceTargetType,
         InferencePriority.ReturnType,
       );
-      context.returnMapper = someInferenceHasCandidates(returnContext.inferences)
-        ? getMapperFromContext(cloneInferredPartOfContext(c, returnContext))
-        : undefined;
+      context.returnMapper = takeInferredPart(c, returnInferences, context);
     }
   }
   if (isJsxOpeningLikeElement(node)) return inferJsxTypeArguments(c, node, signature, checkMode, context);

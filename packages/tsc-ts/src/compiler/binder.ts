@@ -536,6 +536,8 @@ class Binder extends NodeVisitor {
   deferredContainer: Node | undefined = undefined;
   deferredMembers: SymbolTable | undefined = undefined;
   deferredParentSymbol: Symbol | undefined = undefined;
+  /** Branch labels to use again (`closeFlowLabel`), each the antecedent of the one before it. */
+  private freeLabel: FlowNode | undefined = undefined;
 
   constructor(file: SourceFile) {
     super();
@@ -1623,7 +1625,11 @@ class Binder extends NodeVisitor {
   // Flow graph
 
   createBranchLabel(): FlowNode {
-    return new FlowNode(FlowFlags.BranchLabel, undefined, undefined);
+    const label = this.freeLabel;
+    if (label === undefined) return new FlowNode(FlowFlags.BranchLabel, undefined, undefined);
+    this.freeLabel = label.antecedent;
+    label.antecedent = undefined;
+    return label;
   }
 
   createLoopLabel(): FlowNode {
@@ -1693,6 +1699,27 @@ class Binder extends NodeVisitor {
   finishFlowLabel(label: FlowNode): FlowNode {
     if (label.antecedents !== undefined) return label;
     return label.antecedent ?? this.unreachableFlow;
+  }
+
+  /** `finishFlowLabel` for a branch label nothing but the caller refers to: one that joins no paths is used again. */
+  closeFlowLabel(label: FlowNode): FlowNode {
+    if (label.antecedents !== undefined) return label;
+    const flow = label.antecedent ?? this.unreachableFlow;
+    this.freeFlowLabel(label);
+    return flow;
+  }
+
+  private freeFlowLabel(label: FlowNode): void {
+    label.antecedents = undefined;
+    label.antecedent = this.freeLabel;
+    this.freeLabel = label;
+  }
+
+  /** The flow after an expression whose paths join in `label`: the one before it, where the expression has no effect on it. */
+  private flowAfterExpression(label: FlowNode, flowBefore: FlowNode): FlowNode {
+    if (this.hasFlowEffects) return this.closeFlowLabel(label);
+    this.freeFlowLabel(label);
+    return flowBefore;
   }
 
   setContinueTarget(node: Node, target: FlowNode): FlowNode {
@@ -1792,10 +1819,10 @@ class Binder extends NodeVisitor {
     this.addAntecedent(preWhileLabel, this.currentFlow);
     this.currentFlow = preWhileLabel;
     this.bindCondition(node.expression, preBodyLabel, postWhileLabel);
-    this.currentFlow = this.finishFlowLabel(preBodyLabel);
+    this.currentFlow = this.closeFlowLabel(preBodyLabel);
     this.bindIterativeStatement(node.statement, postWhileLabel, preWhileLabel);
     this.addAntecedent(preWhileLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(postWhileLabel);
+    this.currentFlow = this.closeFlowLabel(postWhileLabel);
   }
 
   bindDoStatement(node: DoStatement): void {
@@ -1808,7 +1835,7 @@ class Binder extends NodeVisitor {
     this.addAntecedent(preConditionLabel, this.currentFlow);
     this.currentFlow = this.finishFlowLabel(preConditionLabel);
     this.bindCondition(node.expression, preDoLabel, postDoLabel);
-    this.currentFlow = this.finishFlowLabel(postDoLabel);
+    this.currentFlow = this.closeFlowLabel(postDoLabel);
   }
 
   bindForStatement(node: ForStatement): void {
@@ -1828,13 +1855,13 @@ class Binder extends NodeVisitor {
     this.addAntecedent(preLoopLabel, this.currentFlow);
     this.currentFlow = preLoopLabel;
     this.bindCondition(node.condition, preBodyLabel, postLoopLabel);
-    this.currentFlow = this.finishFlowLabel(preBodyLabel);
+    this.currentFlow = this.closeFlowLabel(preBodyLabel);
     this.bindIterativeStatement(node.statement, postLoopLabel, preIncrementorLabel);
     this.addAntecedent(preIncrementorLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(preIncrementorLabel);
+    this.currentFlow = this.closeFlowLabel(preIncrementorLabel);
     this.bindOptional(node.incrementor);
     this.addAntecedent(preLoopLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(postLoopLabel);
+    this.currentFlow = this.closeFlowLabel(postLoopLabel);
   }
 
   bindForInOrForOfStatement(node: ForInOrOfStatement): void {
@@ -1855,7 +1882,7 @@ class Binder extends NodeVisitor {
     if (node.initializer.kind !== SyntaxKind.VariableDeclarationList) this.bindAssignmentTargetFlow(node.initializer);
     this.bindIterativeStatement(node.statement, postLoopLabel, preLoopLabel);
     this.addAntecedent(preLoopLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(postLoopLabel);
+    this.currentFlow = this.closeFlowLabel(postLoopLabel);
   }
 
   bindIfStatement(node: IfStatement): void {
@@ -1863,13 +1890,13 @@ class Binder extends NodeVisitor {
     const elseLabel = this.createBranchLabel();
     const postIfLabel = this.createBranchLabel();
     this.bindCondition(node.expression, thenLabel, elseLabel);
-    this.currentFlow = this.finishFlowLabel(thenLabel);
+    this.currentFlow = this.closeFlowLabel(thenLabel);
     this.bind(node.thenStatement);
     this.addAntecedent(postIfLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(elseLabel);
+    this.currentFlow = this.closeFlowLabel(elseLabel);
     this.bindOptional(node.elseStatement);
     this.addAntecedent(postIfLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(postIfLabel);
+    this.currentFlow = this.closeFlowLabel(postIfLabel);
   }
 
   bindBreakOrContinueStatement(label: Node | undefined, isBreak: boolean): void {
@@ -2006,7 +2033,7 @@ class Binder extends NodeVisitor {
         : this.preSwitchCaseFlow!;
       this.addAntecedent(preCaseLabel, preCaseFlow);
       this.addAntecedent(preCaseLabel, fallthroughFlow);
-      this.currentFlow = this.finishFlowLabel(preCaseLabel);
+      this.currentFlow = this.closeFlowLabel(preCaseLabel);
       const clause = clauses.slots[clauses.start + i]!;
       this.bind(clause);
       fallthroughFlow = this.currentFlow;
@@ -2092,7 +2119,7 @@ class Binder extends NodeVisitor {
         const saveHasFlowEffects = this.hasFlowEffects;
         this.hasFlowEffects = false;
         this.bindLogicalLikeExpression(node, postExpressionLabel, postExpressionLabel);
-        this.currentFlow = this.hasFlowEffects ? this.finishFlowLabel(postExpressionLabel) : saveCurrentFlow;
+        this.currentFlow = this.flowAfterExpression(postExpressionLabel, saveCurrentFlow);
         this.hasFlowEffects = this.hasFlowEffects || saveHasFlowEffects;
       } else this.bindLogicalLikeExpression(node, this.currentTrueTarget!, this.currentFalseTarget!);
       return;
@@ -2121,7 +2148,7 @@ class Binder extends NodeVisitor {
     if (operator === SyntaxKind.AmpersandAmpersandToken || operator === SyntaxKind.AmpersandAmpersandEqualsToken)
       this.bindCondition(node.left, preRightLabel, falseTarget);
     else this.bindCondition(node.left, trueTarget, preRightLabel);
-    this.currentFlow = this.finishFlowLabel(preRightLabel);
+    this.currentFlow = this.closeFlowLabel(preRightLabel);
     this.bind(node.operatorToken);
     if (isLogicalOrCoalescingAssignmentOperator(operator)) {
       this.bindWithTargets(node.right, trueTarget, falseTarget);
@@ -2139,15 +2166,15 @@ class Binder extends NodeVisitor {
     const saveHasFlowEffects = this.hasFlowEffects;
     this.hasFlowEffects = false;
     this.bindCondition(node.condition, trueLabel, falseLabel);
-    this.currentFlow = this.finishFlowLabel(trueLabel);
+    this.currentFlow = this.closeFlowLabel(trueLabel);
     this.bind(node.questionToken);
     this.bind(node.whenTrue);
     this.addAntecedent(postExpressionLabel, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(falseLabel);
+    this.currentFlow = this.closeFlowLabel(falseLabel);
     this.bind(node.colonToken);
     this.bind(node.whenFalse);
     this.addAntecedent(postExpressionLabel, this.currentFlow);
-    this.currentFlow = this.hasFlowEffects ? this.finishFlowLabel(postExpressionLabel) : saveCurrentFlow;
+    this.currentFlow = this.flowAfterExpression(postExpressionLabel, saveCurrentFlow);
     this.hasFlowEffects = this.hasFlowEffects || saveHasFlowEffects;
   }
 
@@ -2174,7 +2201,7 @@ class Binder extends NodeVisitor {
       const saveCurrentFlow = this.currentFlow;
       const saveHasFlowEffects = this.hasFlowEffects;
       this.bindOptionalChain(node, postExpressionLabel, postExpressionLabel);
-      this.currentFlow = this.hasFlowEffects ? this.finishFlowLabel(postExpressionLabel) : saveCurrentFlow;
+      this.currentFlow = this.flowAfterExpression(postExpressionLabel, saveCurrentFlow);
       this.hasFlowEffects = this.hasFlowEffects || saveHasFlowEffects;
     } else this.bindOptionalChain(node, this.currentTrueTarget!, this.currentFalseTarget!);
   }
@@ -2186,7 +2213,7 @@ class Binder extends NodeVisitor {
   bindOptionalChain(node: Node, trueTarget: FlowNode, falseTarget: FlowNode): void {
     const preChainLabel = isOptionalChainRoot(node) ? this.createBranchLabel() : undefined;
     this.bindOptionalExpression(getExpression(node)!, preChainLabel ?? trueTarget, falseTarget);
-    if (preChainLabel !== undefined) this.currentFlow = this.finishFlowLabel(preChainLabel);
+    if (preChainLabel !== undefined) this.currentFlow = this.closeFlowLabel(preChainLabel);
     const savedTrueTarget = this.currentTrueTarget;
     const savedFalseTarget = this.currentFalseTarget;
     this.currentTrueTarget = trueTarget;
@@ -2258,7 +2285,7 @@ class Binder extends NodeVisitor {
     const exitFlow = this.createBranchLabel();
     this.addAntecedent(exitFlow, entryFlow);
     this.addAntecedent(exitFlow, this.currentFlow);
-    this.currentFlow = this.finishFlowLabel(exitFlow);
+    this.currentFlow = this.closeFlowLabel(exitFlow);
   }
 
   // Declarations by kind

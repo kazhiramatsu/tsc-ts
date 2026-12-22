@@ -411,6 +411,11 @@ function isModuleWrapperSymbol(symbol: Symbol): boolean {
   );
 }
 
+/** Whether `instantiateType` returns `type` itself for every mapper. */
+export function isUnchangedByMappers(c: Checker, type: Type): boolean {
+  return !couldContainTypeVariables(c, type) && (type.alias === undefined || !aliasCouldContainTypeVariables(c, type));
+}
+
 /** Whether `type` could reference a type parameter we infer for. Cached on the type. */
 export function couldContainTypeVariables(c: Checker, type: Type): boolean {
   if ((type.flags & TypeFlags.StructuredOrInstantiable) === 0) return false;
@@ -989,9 +994,9 @@ function getObjectTypeInstantiationSlow(
   );
 }
 
-class ReferenceFinder extends NodeVisitor {
+export class ReferenceFinder extends NodeVisitor {
   readonly c: Checker;
-  readonly tp: TypeParameter;
+  tp: TypeParameter;
 
   constructor(c: Checker, tp: TypeParameter) {
     super();
@@ -1079,9 +1084,19 @@ class ReferenceFinder extends NodeVisitor {
   }
 }
 
+function takeReferenceFinder(c: Checker, tp: TypeParameter): ReferenceFinder {
+  const finder = c.freeReferenceFinders.pop();
+  if (finder === undefined) return new ReferenceFinder(c, tp);
+  finder.tp = tp;
+  return finder;
+}
+
 /** Whether `node` has a reference to `tp` (or one that may be to it, such as a type query). */
 export function containsTypeParameterReference(c: Checker, tp: Type, node: Node): boolean {
-  return new ReferenceFinder(c, tp as TypeParameter).containsReference(node);
+  const finder = takeReferenceFinder(c, tp as TypeParameter);
+  const result = finder.containsReference(node);
+  c.freeReferenceFinders.push(finder);
+  return result;
 }
 
 export function isNodeDescendantOf(node: Node, ancestor: Node): boolean {
@@ -1094,16 +1109,17 @@ export function isNodeDescendantOf(node: Node, ancestor: Node): boolean {
  * statement blocks, or for references and type queries we can't rule out.
  */
 export function isTypeParameterPossiblyReferenced(c: Checker, tp: Type, node: Node): boolean {
-  const typeParameter = tp as TypeParameter;
   if (tp.symbol === undefined || declarationCount(tp.symbol) !== 1) return true;
-  const finder = new ReferenceFinder(c, typeParameter);
   const container = tp.symbol.declaration!.parent;
   for (let n: Node | undefined = node; n !== container; n = n.parent) {
     if (n === undefined || n.kind === SyntaxKind.Block) return true;
-    if (n.kind === SyntaxKind.ConditionalType && finder.containsReference((n as ConditionalTypeNode).extendsType))
+    if (
+      n.kind === SyntaxKind.ConditionalType &&
+      containsTypeParameterReference(c, tp, (n as ConditionalTypeNode).extendsType)
+    )
       return true;
   }
-  return finder.containsReference(node);
+  return containsTypeParameterReference(c, tp, node);
 }
 
 export function instantiateAnonymousType(

@@ -232,7 +232,8 @@ export class FlowState {
   declaredType: Type;
   initialType: Type;
   flowContainer: Node | undefined;
-  refKey: string | undefined = undefined;
+  /** The reference's number (`FlowKeyTable`), 0 when it has none, -1 until something asks. */
+  refKey = -1;
   depth = 0;
   sharedFlowStart = 0;
   incomplete = false;
@@ -278,7 +279,7 @@ export class FlowState {
     this.declaredType = declaredType;
     this.initialType = initialType;
     this.flowContainer = flowContainer;
-    this.refKey = undefined;
+    this.refKey = -1;
     this.depth = 0;
     this.sharedFlowStart = 0;
     this.incomplete = false;
@@ -667,10 +668,10 @@ function hasKeyCharacterInName(c: Checker, node: Node): boolean {
 /** A loop junction being analyzed for a reference, with the types seen on its paths so far. */
 export class FlowLoopInfo {
   readonly flow: FlowNode;
-  readonly refKey: string;
+  readonly refKey: number;
   readonly types: Type[];
 
-  constructor(flow: FlowNode, refKey: string, types: Type[]) {
+  constructor(flow: FlowNode, refKey: number, types: Type[]) {
     this.flow = flow;
     this.refKey = refKey;
     this.types = types;
@@ -823,7 +824,7 @@ export function getFlowTypeOfReferenceAt(
       walk.start = anchor;
       walk.type = evolvedType;
       walk.depth = f.maxDepth | 0;
-    } else c.flowWalks.set(f.refKey!, new FlowWalk(anchor, evolvedType, f.maxDepth | 0));
+    } else c.flowWalks.set(f.refKey, new FlowWalk(anchor, evolvedType, f.maxDepth | 0));
   }
   if (stateDepth !== 0 || !f.memoPinnedShared) c.sharedFlowCount = f.sharedFlowStart;
   c.flowStateDepth = stateDepth;
@@ -941,8 +942,8 @@ function getTypeAtFlowNodeWorker(c: Checker, f: FlowState, start: FlowNode): Typ
       f.anchorSteps++;
       if (f.keepsWalk && !f.lookedUp) {
         f.lookedUp = true;
-        if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
-        if (f.refKey !== '' && !hasKeyCharacterInName(c, f.reference)) {
+        if (f.refKey < 0) f.refKey = getFlowReferenceKey(c, f, f.reference);
+        if (f.refKey !== 0 && !hasKeyCharacterInName(c, f.reference)) {
           walk = c.flowWalks.get(f.refKey);
           f.walk = walk;
           // Only the first frame's nodes have the walk's result as their type.
@@ -1824,12 +1825,12 @@ export function recombineUnknownType(c: Checker, t: Type): Type {
 }
 
 function getTypeAtFlowLoopLabel(c: Checker, f: FlowState, flow: FlowNode): Type {
-  if (f.refKey === undefined) f.refKey = getFlowReferenceKey(c, f);
-  if (f.refKey === '') return complete(f, f.declaredType);
+  if (f.refKey < 0) f.refKey = getFlowReferenceKey(c, f, f.reference);
+  if (f.refKey === 0) return complete(f, f.declaredType);
   const key = f.refKey;
   let cache = c.flowLoopCaches.get(flow);
   if (cache === undefined) {
-    cache = new Map<string, Type>();
+    cache = new Map<number, Type>();
     c.flowLoopCaches.set(flow, cache);
   }
   const cached = cache.get(key);
@@ -1878,54 +1879,47 @@ function getTypeAtFlowLoopLabel(c: Checker, f: FlowState, flow: FlowNode): Type 
   return complete(f, result);
 }
 
-/** A key identifying a dotted-name reference and its declared/initial types; '' when not a dotted name. */
-function getFlowReferenceKey(c: Checker, f: FlowState): string {
-  return writeFlowCacheKey(c, f.reference, f.declaredType, f.initialType, f.flowContainer) ?? '';
-}
-
-function writeFlowCacheKey(
-  c: Checker,
-  node: Node,
-  declaredType: Type,
-  initialType: Type,
-  flowContainer: Node | undefined,
-): string | undefined {
+/** The number of the dotted name `node` with the declared and initial types of `f`; 0 when it is not a dotted name. */
+function getFlowReferenceKey(c: Checker, f: FlowState, node: Node): number {
   switch (node.kind) {
     case SyntaxKind.Identifier:
     case SyntaxKind.ThisKeyword: {
-      let key = '';
+      let symbolId = 0;
       if (node.kind === SyntaxKind.Identifier && !isThisInTypeQuery(node)) {
         const symbol = getResolvedSymbol(c, node);
-        if (symbol === c.unknownSymbol) return undefined;
-        key = String(getSymbolId(symbol));
+        if (symbol === c.unknownSymbol) return 0;
+        symbolId = getSymbolId(symbol);
       }
-      key += ':' + declaredType.id;
-      if (initialType !== declaredType) key += '=' + initialType.id;
-      if (flowContainer !== undefined) key += '@' + getNodeId(flowContainer);
-      return key;
+      const container = f.flowContainer;
+      return c.flowKeys.ofRoot(
+        symbolId,
+        f.declaredType.id,
+        f.initialType.id,
+        container !== undefined ? getNodeId(container) : 0,
+      );
     }
     case SyntaxKind.NonNullExpression:
     case SyntaxKind.ParenthesizedExpression:
-      return writeFlowCacheKey(c, getExpression(node)!, declaredType, initialType, flowContainer);
+      return getFlowReferenceKey(c, f, getExpression(node)!);
     case SyntaxKind.QualifiedName: {
-      const left = writeFlowCacheKey(c, (node as QualifiedName).left, declaredType, initialType, flowContainer);
-      return left === undefined ? undefined : left + '.' + getText((node as QualifiedName).right);
+      const left = getFlowReferenceKey(c, f, (node as QualifiedName).left);
+      return left === 0 ? 0 : c.flowKeys.ofProperty(left, getText((node as QualifiedName).right));
     }
     case SyntaxKind.PropertyAccessExpression:
     case SyntaxKind.ElementAccessExpression: {
       const name = getAccessedPropertyName(c, node);
       if (name !== undefined) {
-        const left = writeFlowCacheKey(c, getExpression(node)!, declaredType, initialType, flowContainer);
-        return left === undefined ? undefined : left + '.' + name;
+        const left = getFlowReferenceKey(c, f, getExpression(node)!);
+        return left === 0 ? 0 : c.flowKeys.ofProperty(left, name);
       }
       // `obj[key]` for a key that isn't reassigned.
-      if (node.kind !== SyntaxKind.ElementAccessExpression) return undefined;
+      if (node.kind !== SyntaxKind.ElementAccessExpression) return 0;
       const argument = (node as ElementAccessExpression).argumentExpression;
-      if (argument.kind !== SyntaxKind.Identifier) return undefined;
+      if (argument.kind !== SyntaxKind.Identifier) return 0;
       const symbol = getResolvedSymbol(c, argument);
-      if (!isUnreassignedVariable(c, symbol)) return undefined;
-      const left = writeFlowCacheKey(c, getExpression(node)!, declaredType, initialType, flowContainer);
-      return left === undefined ? undefined : left + '.@' + getSymbolId(symbol);
+      if (!isUnreassignedVariable(c, symbol)) return 0;
+      const left = getFlowReferenceKey(c, f, getExpression(node)!);
+      return left === 0 ? 0 : c.flowKeys.ofElement(left, getSymbolId(symbol));
     }
     // Pseudo-references of getNarrowedTypeOfSymbol.
     case SyntaxKind.ObjectBindingPattern:
@@ -1934,9 +1928,9 @@ function writeFlowCacheKey(
     case SyntaxKind.FunctionExpression:
     case SyntaxKind.ArrowFunction:
     case SyntaxKind.MethodDeclaration:
-      return '#' + getNodeId(node) + '#' + declaredType.id;
+      return c.flowKeys.ofPseudoReference(getNodeId(node), f.declaredType.id);
   }
-  return undefined;
+  return 0;
 }
 
 // ---- Narrowing by expressions
