@@ -1427,7 +1427,7 @@ export class Parser extends ScannerErrorReporter {
       case ParsingContext.SwitchClauses:
         return this.token() === SyntaxKind.CaseKeyword || this.token() === SyntaxKind.DefaultKeyword;
       case ParsingContext.TypeMembers:
-        return this.lookAhead(scanTypeMemberStart);
+        return this.isTypeMemberStart();
       case ParsingContext.ClassMembers:
         // Semicolons are class elements, except in error recovery.
         return this.lookAhead(scanClassMemberStart) || (this.token() === SyntaxKind.SemicolonToken && !inErrorRecovery);
@@ -3415,7 +3415,7 @@ export class Parser extends ScannerErrorReporter {
 
   parseTypeOperatorOrHigher(): TypeNode {
     // A dot after a contextual type prefix starts a qualified name.
-    if (isContextualTypePrefixKeyword(this.token()) && this.lookAhead(nextTokenIsDot)) {
+    if (isContextualTypePrefixKeyword(this.token()) && this.nextTokenIsDotAhead()) {
       const saveContextFlags = this.contextFlags;
       this.setContextFlags(NodeFlags.DisallowConditionalTypesContext, false);
       const result = this.parsePostfixTypeOrHigher();
@@ -3508,6 +3508,12 @@ export class Parser extends ScannerErrorReporter {
     return type;
   }
 
+  /** `lookAhead(nextTokenIsDot)`, without the scan where the next character is no dot. */
+  nextTokenIsDotAhead(): boolean {
+    const next = this.scanner.peekNextCharacter();
+    return (next === 0 || next === CharacterCodes.dot) && this.lookAhead(nextTokenIsDot);
+  }
+
   parseNonArrayType(): TypeNode {
     switch (this.token()) {
       case SyntaxKind.AnyKeyword:
@@ -3520,6 +3526,8 @@ export class Parser extends ScannerErrorReporter {
       case SyntaxKind.UndefinedKeyword:
       case SyntaxKind.NeverKeyword:
       case SyntaxKind.ObjectKeyword: {
+        const next = this.scanner.peekNextCharacter();
+        if (next !== 0 && next !== CharacterCodes.dot) return this.parseKeywordTypeNode();
         const state = this.beginSpeculation();
         const keywordTypeNode = this.parseKeywordTypeNode();
         // Followed by a dot, these are a dotted type reference.
@@ -4129,7 +4137,8 @@ export class Parser extends ScannerErrorReporter {
   parseTypeOrTypePredicate(): TypeNode {
     // `x is T`: the identifier is parsed only once `is` is known to follow it.
     if (this.isIdentifier()) {
-      if (this.lookAhead(nextTokenIsIsKeywordOnSameLine)) {
+      const next = this.scanner.peekNextCharacter();
+      if ((next === 0 || next === CharacterCodes.i) && this.lookAhead(nextTokenIsIsKeywordOnSameLine)) {
         const pos = this.nodePos();
         const id = this.parseIdentifier(IdentifierUse.Name);
         this.nextToken();
@@ -4591,6 +4600,11 @@ export class Parser extends ScannerErrorReporter {
 
   /** Advances past a modifier if the next token can follow it; otherwise leaves the state unchanged. */
   tryNextTokenCanFollowModifier(): boolean {
+    if (this.token() === SyntaxKind.ConstKeyword) {
+      // `const` is only a modifier before `enum`.
+      const next = this.scanner.peekNextCharacter();
+      if (next !== 0 && next !== CharacterCodes.e) return false;
+    }
     const state = this.beginSpeculation();
     const result = this.nextTokenCanFollowModifier();
     if (!result) this.rewind(state);
@@ -6441,6 +6455,14 @@ export class Parser extends ScannerErrorReporter {
 
   // Lookahead predicates
 
+  /** `scanTypeMemberStart` without the scan where the character after a name decides it. */
+  isTypeMemberStart(): boolean {
+    const token = this.token();
+    if (token === SyntaxKind.OpenBracketToken) return true;
+    if (!isModifierKind(token) && this.isLiteralPropertyName() && this.scanner.nextTokenEndsMemberName()) return true;
+    return this.lookAhead(scanTypeMemberStart);
+  }
+
   /** Whether the current token can start a signature member, after any modifiers. */
   scanTypeMemberStart(): boolean {
     const token = this.token();
@@ -6604,7 +6626,37 @@ export class Parser extends ScannerErrorReporter {
   }
 
   isStartOfDeclaration(): boolean {
-    return this.lookAhead(scanStartOfDeclaration);
+    // Most statements are decided by their first token (`scanStartOfDeclaration`, which reads on from the rest).
+    switch (this.token()) {
+      case SyntaxKind.VarKeyword:
+      case SyntaxKind.LetKeyword:
+      case SyntaxKind.ConstKeyword:
+      case SyntaxKind.FunctionKeyword:
+      case SyntaxKind.ClassKeyword:
+      case SyntaxKind.EnumKeyword:
+        return true;
+      case SyntaxKind.UsingKeyword:
+      case SyntaxKind.AwaitKeyword:
+      case SyntaxKind.InterfaceKeyword:
+      case SyntaxKind.TypeKeyword:
+      case SyntaxKind.DeferKeyword:
+      case SyntaxKind.ModuleKeyword:
+      case SyntaxKind.NamespaceKeyword:
+      case SyntaxKind.AbstractKeyword:
+      case SyntaxKind.AccessorKeyword:
+      case SyntaxKind.AsyncKeyword:
+      case SyntaxKind.DeclareKeyword:
+      case SyntaxKind.PrivateKeyword:
+      case SyntaxKind.ProtectedKeyword:
+      case SyntaxKind.PublicKeyword:
+      case SyntaxKind.ReadonlyKeyword:
+      case SyntaxKind.GlobalKeyword:
+      case SyntaxKind.ImportKeyword:
+      case SyntaxKind.ExportKeyword:
+      case SyntaxKind.StaticKeyword:
+        return this.lookAhead(scanStartOfDeclaration);
+    }
+    return false;
   }
 
   scanStartOfDeclaration(): boolean {

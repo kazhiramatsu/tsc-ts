@@ -1251,6 +1251,80 @@ export class Scanner {
     this.skipJSDocLeadingAsterisks = state.skipJSDocLeadingAsterisks;
   }
 
+  /**
+   * The first character of the token after the current one, for a question about that token the character alone
+   * can answer. 0 where only a scan can tell: a comment or a conflict marker may start there, the asterisk of a
+   * JSDoc line, an escape, a character outside ASCII, the end of the text.
+   */
+  peekNextCharacter(): number {
+    const chars = this.chars;
+    const start = this.pos | 0;
+    let p = start;
+    // `chars[end]` is guaranteed 0, which ends the loop.
+    let c = chars[p]! | 0;
+    while (
+      c === CharacterCodes.space ||
+      c === CharacterCodes.lineFeed ||
+      c === CharacterCodes.carriageReturn ||
+      c === CharacterCodes.tab
+    ) {
+      p = (p + 1) | 0;
+      c = chars[p]! | 0;
+    }
+    if (
+      c < CharacterCodes.space ||
+      c > CharacterCodes.maxAsciiCharacter ||
+      c === CharacterCodes.slash ||
+      c === CharacterCodes.asterisk ||
+      c === CharacterCodes.backslash
+    )
+      return 0;
+    if (
+      p !== start &&
+      (c === CharacterCodes.equals ||
+        c === CharacterCodes.bar ||
+        c === CharacterCodes.lessThan ||
+        c === CharacterCodes.greaterThan)
+    ) {
+      // Conflict markers stand at the start of a line.
+      const previous = chars[(p - 1) | 0]! | 0;
+      if (previous === CharacterCodes.lineFeed || previous === CharacterCodes.carriageReturn) return 0;
+    }
+    return c;
+  }
+
+  /**
+   * Whether the token after the current one is `:`, `(`, `,`, `;`, `}` or `?`, by its characters. False says
+   * nothing where a scan could still tell (`peekNextCharacter`).
+   */
+  nextTokenEndsMemberName(): boolean {
+    const chars = this.chars;
+    let p = this.pos | 0;
+    let c = chars[p]! | 0;
+    while (
+      c === CharacterCodes.space ||
+      c === CharacterCodes.lineFeed ||
+      c === CharacterCodes.carriageReturn ||
+      c === CharacterCodes.tab
+    ) {
+      p = (p + 1) | 0;
+      c = chars[p]! | 0;
+    }
+    switch (c) {
+      case CharacterCodes.colon:
+      case CharacterCodes.openParen:
+      case CharacterCodes.comma:
+      case CharacterCodes.semicolon:
+      case CharacterCodes.closeBrace:
+        return true;
+      case CharacterCodes.question: {
+        const next = chars[(p + 1) | 0]! | 0;
+        return next !== CharacterCodes.dot && next !== CharacterCodes.question;
+      }
+    }
+    return false;
+  }
+
   /** Runs `callback` and restores the scanner state afterwards. */
   lookAhead<T>(callback: () => T): T {
     const state = this.mark();
