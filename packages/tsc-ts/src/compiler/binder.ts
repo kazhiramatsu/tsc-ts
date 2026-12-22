@@ -316,6 +316,86 @@ class ExpandoAssignment {
   }
 }
 
+function listAssignedIdentifiers(target: Node, targets: Node[]): void {
+  switch (target.kind) {
+    case SyntaxKind.Identifier:
+      targets.push(target);
+      return;
+    case SyntaxKind.ParenthesizedExpression:
+    case SyntaxKind.NonNullExpression:
+    case SyntaxKind.SpreadElement:
+    case SyntaxKind.SpreadAssignment:
+      listAssignedIdentifiers(getExpression(target)!, targets);
+      return;
+    case SyntaxKind.ShorthandPropertyAssignment:
+      listAssignedIdentifiers(getName(target)!, targets);
+      return;
+    case SyntaxKind.PropertyAssignment:
+      listAssignedIdentifiers(getInitializer(target)!, targets);
+      return;
+    case SyntaxKind.ArrayLiteralExpression:
+    case SyntaxKind.ObjectLiteralExpression: {
+      const list = target.kind === SyntaxKind.ArrayLiteralExpression ? getElements(target)! : getProperties(target)!;
+      for (let i = 0, end = list.length | 0; i < end; i++) listAssignedIdentifiers(list.slots[list.start + i]!, targets);
+    }
+  }
+}
+
+/** Whether what is below `node`, a type or a declaration of one, is left out of the marking of assignments. */
+export function isUnmarkedAssignmentScope(node: Node): boolean {
+  switch (node.kind) {
+    case SyntaxKind.InterfaceDeclaration:
+    case SyntaxKind.TypeAliasDeclaration:
+    case SyntaxKind.JSTypeAliasDeclaration:
+    case SyntaxKind.EnumDeclaration:
+      return true;
+  }
+  return node.kind >= SyntaxKind.FirstTypeNode && node.kind <= SyntaxKind.LastTypeNode;
+}
+
+/** Whether `node`, a container the binder has bound, declares what may be unused. */
+function declaresPotentiallyUnused(node: Node): boolean {
+  switch (node.kind) {
+    // The type parameters of a class or an interface, and the members of a class, are its symbol's.
+    case SyntaxKind.ClassDeclaration:
+    case SyntaxKind.ClassExpression:
+    case SyntaxKind.InterfaceDeclaration:
+      return true;
+    case SyntaxKind.ModuleDeclaration:
+      if (getBody(node) === undefined || isGlobalScopeAugmentation(node)) return false;
+      break;
+    case SyntaxKind.TypeAliasDeclaration:
+    case SyntaxKind.JSTypeAliasDeclaration: {
+      const type = (node as TypeAliasDeclaration).type;
+      if (type !== undefined && type.kind === SyntaxKind.IntrinsicKeyword) return false;
+      break;
+    }
+    case SyntaxKind.Block:
+    case SyntaxKind.CaseBlock:
+    case SyntaxKind.ForStatement:
+    case SyntaxKind.ForInStatement:
+    case SyntaxKind.ForOfStatement:
+    case SyntaxKind.ClassStaticBlockDeclaration:
+    case SyntaxKind.Constructor:
+    case SyntaxKind.FunctionExpression:
+    case SyntaxKind.FunctionDeclaration:
+    case SyntaxKind.ArrowFunction:
+    case SyntaxKind.MethodDeclaration:
+    case SyntaxKind.GetAccessor:
+    case SyntaxKind.SetAccessor:
+    case SyntaxKind.MethodSignature:
+    case SyntaxKind.CallSignature:
+    case SyntaxKind.ConstructSignature:
+    case SyntaxKind.FunctionType:
+    case SyntaxKind.ConstructorType:
+      break;
+    default:
+      return false;
+  }
+  const locals = getLocals(node);
+  return locals !== undefined && locals.size !== 0;
+}
+
 /** Binds `file` unless it is already bound. */
 export function bindSourceFile(file: SourceFile): void {
   if (file.isBound) return;
@@ -324,6 +404,22 @@ export function bindSourceFile(file: SourceFile): void {
   if (binder.expandoAssignments !== undefined) binder.bindDeferredExpandoAssignments(binder.expandoAssignments);
   file.symbolCount = binder.symbolCount;
   file.checkWeight = binder.checkWeight;
+  const targets = binder.assignmentTargets;
+  if (targets.length !== 0) {
+    // Function declarations are bound before the statements around them.
+    let last = -1;
+    for (const target of targets) {
+      if (target.pos < last) {
+        targets.sort((a, b) => a.pos - b.pos);
+        break;
+      }
+      last = target.pos;
+    }
+    file.assignmentTargets = targets;
+    file.hasAssignmentInType = binder.hasAssignmentInType;
+  }
+  file.unusedIdentifierScopes = binder.unusedIdentifierScopes;
+  file.hasDecoratorOrWith = binder.hasDecoratorOrWith;
   file.isBound = true;
 }
 
@@ -429,6 +525,11 @@ class Binder extends NodeVisitor {
   checkWeight = 0;
   notConstEnumOnlyModules: Set<Symbol> | undefined;
   expandoAssignments: ExpandoAssignment[] | undefined;
+  // What later passes over the file look for (`SourceFile.assignmentTargets`).
+  readonly assignmentTargets: Node[] = [];
+  hasAssignmentInType = false;
+  readonly unusedIdentifierScopes: Node[] = [];
+  hasDecoratorOrWith = false;
   /** For the module instance states of the file's module declarations (`getModuleInstanceState`). */
   private statementsByName: StatementsByName | undefined;
   /** When lazily binding deferred `.d.ts` type members, redirect writes for `deferredContainer` to `deferredMembers`. */
@@ -962,6 +1063,8 @@ class Binder extends NodeVisitor {
             break;
         }
         this.checkStrictModeBinaryExpression(node as BinaryExpression);
+        if (isAssignmentOperator((node as BinaryExpression).operatorToken.kind))
+          this.listAssignment(node, (node as BinaryExpression).left);
         break;
       case SyntaxKind.CatchClause:
         this.checkStrictModeCatchClause(node as CatchClause);
@@ -971,14 +1074,30 @@ class Binder extends NodeVisitor {
         break;
       case SyntaxKind.PostfixUnaryExpression:
         this.checkStrictModeEvalOrArguments(node, (node as PostfixUnaryExpression).operand);
+        this.listAssignment(node, (node as PostfixUnaryExpression).operand);
         break;
       case SyntaxKind.PrefixUnaryExpression: {
         const operator = (node as PrefixUnaryExpression).operator;
-        if (operator === SyntaxKind.PlusPlusToken || operator === SyntaxKind.MinusMinusToken)
+        if (operator === SyntaxKind.PlusPlusToken || operator === SyntaxKind.MinusMinusToken) {
           this.checkStrictModeEvalOrArguments(node, (node as PrefixUnaryExpression).operand);
+          this.listAssignment(node, (node as PrefixUnaryExpression).operand);
+        }
         break;
       }
+      case SyntaxKind.ForInStatement:
+      case SyntaxKind.ForOfStatement: {
+        const initializer = (node as ForInOrOfStatement).initializer;
+        if (initializer.kind !== SyntaxKind.VariableDeclarationList) this.listAssignment(node, initializer);
+        break;
+      }
+      case SyntaxKind.Decorator:
+        this.hasDecoratorOrWith = true;
+        break;
+      case SyntaxKind.InferType:
+        if (!this.file.isDeclarationFile) this.unusedIdentifierScopes.push(node);
+        break;
       case SyntaxKind.WithStatement:
+        this.hasDecoratorOrWith = true;
         this.errorOnFirstToken(node, Diagnostics.X_with_statements_are_not_allowed_in_strict_mode, noArgs);
         break;
       case SyntaxKind.LabeledStatement: {
@@ -1110,10 +1229,13 @@ class Binder extends NodeVisitor {
       case SyntaxKind.ModuleDeclaration:
         this.bindModuleDeclaration(node as ModuleDeclaration);
         break;
+      case SyntaxKind.ExportSpecifier:
+        this.assignmentTargets.push(node);
+        this.noteAssignmentInType(node);
+      // falls through
       case SyntaxKind.ImportEqualsDeclaration:
       case SyntaxKind.NamespaceImport:
       case SyntaxKind.ImportSpecifier:
-      case SyntaxKind.ExportSpecifier:
         this.declareSymbolAndAddToSymbolTable(node, SymbolFlags.Alias, SymbolFlags.AliasExcludes);
         break;
       case SyntaxKind.NamespaceExportDeclaration:
@@ -1158,6 +1280,23 @@ class Binder extends NodeVisitor {
     }
   }
 
+  /** Lists the identifiers `target` assigns to: all of those `getAssignmentTarget` answers `assignment` for. */
+  listAssignment(assignment: Node, target: Node): void {
+    const targets = this.assignmentTargets;
+    const start = targets.length;
+    if (target.kind === SyntaxKind.Identifier) targets.push(target);
+    else listAssignedIdentifiers(target, targets);
+    if (targets.length !== start) this.noteAssignmentInType(assignment);
+  }
+
+  /** Notes for the marking whether `node`, an assignment or an export specifier, is in what it leaves out. */
+  private noteAssignmentInType(node: Node): void {
+    if (this.hasAssignmentInType) return;
+    let outer = node.parent;
+    while (outer !== undefined && !isUnmarkedAssignmentScope(outer)) outer = outer.parent;
+    if (outer !== undefined) this.hasAssignmentInType = true;
+  }
+
   /**
    * Binds the children of a container. Containers are chained in declaration order for the
    * checker's local name lookups.
@@ -1188,7 +1327,10 @@ class Binder extends NodeVisitor {
       this.seenThisKeyword = saveSeenThisKeyword;
     } else this.bindChildren(node);
     if (node.kind === SyntaxKind.SourceFile) this.finishSourceFile(node as SourceFile);
-    else if (isAmbientModule(node)) this.bindCommonJSTypeExports(getSymbol(node));
+    else {
+      if (isAmbientModule(node)) this.bindCommonJSTypeExports(getSymbol(node));
+      if (!this.file.isDeclarationFile && declaresPotentiallyUnused(node)) this.unusedIdentifierScopes.push(node);
+    }
     this.container = saveContainer;
     this.thisContainer = saveThisContainer;
     this.blockScopeContainer = saveBlockScopeContainer;

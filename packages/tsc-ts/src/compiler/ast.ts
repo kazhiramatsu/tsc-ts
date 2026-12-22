@@ -8463,6 +8463,15 @@ export class SourceFile extends Node {
   aliasMarkerNeedsFullWalk: boolean;
   /** Set by the binder when a property of a function or object is assigned, an expando declaration. */
   hasExpandoAssignment: boolean;
+  // The binder lists the nodes the checker looks for in a whole file, so that it doesn't walk the tree again.
+  /** The identifiers assigned to and the export specifiers, by position (`markAssignments`, checker-narrowing.ts). */
+  assignmentTargets: readonly Node[];
+  /** Whether one of `assignmentTargets` is in an enum, an interface, a type alias or a type. */
+  hasAssignmentInType: boolean;
+  /** The scopes and declarations below the file that declare what may be unused; none in a declaration file. */
+  unusedIdentifierScopes: readonly Node[];
+  /** Whether the file has a decorator or a `with` statement, whose children may be left unchecked. */
+  hasDecoratorOrWith: boolean;
 
   // Set by the grammar checks of a parse thread (checker-grammar.ts).
   /** The diagnostics the parse thread's grammar walk reported for this file. */
@@ -8528,6 +8537,10 @@ export class SourceFile extends Node {
     this.globalExports = undefined;
     this.aliasMarkerNeedsFullWalk = false;
     this.hasExpandoAssignment = false;
+    this.assignmentTargets = emptyNodes;
+    this.hasAssignmentInType = false;
+    this.unusedIdentifierScopes = emptyNodes;
+    this.hasDecoratorOrWith = false;
     this.grammarDiagnostics = undefined;
     this.grammarResidualNodes = undefined;
     this.grammarAmbientReports = emptyNumbers;

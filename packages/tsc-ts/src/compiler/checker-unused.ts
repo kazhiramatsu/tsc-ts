@@ -16,7 +16,6 @@ import {
   type ShorthandPropertyAssignment,
   type VariableDeclarationList,
   NodeFlags,
-  NodeVisitor,
   type SourceFile,
   type TypeAliasDeclaration,
   getBody,
@@ -233,80 +232,31 @@ function isFunctionLikeDeclaration(node: Node): boolean {
 /** Reports the unused identifiers of a checked file; declaration files have none. */
 export function checkUnusedIdentifiers(c: Checker, file: SourceFile): void {
   if (file.isDeclarationFile) return;
-  const collector = new PotentiallyUnusedCollector(c.legacyDecorators);
-  collector.visitNode(file);
-  for (const node of collector.nodes) {
-    checkUnusedIdentifiersOfNode(c, node);
+  const mayBeUnchecked = file.hasDecoratorOrWith;
+  for (const node of file.unusedIdentifierScopes) {
+    if (!mayBeUnchecked || !isInUncheckedCode(c, node)) checkUnusedIdentifiersOfNode(c, node);
   }
+  if (isExternalOrCommonJSModule(file)) checkUnusedLocalsAndParameters(c, file);
 }
 
-/** The checked declarations and scopes that can declare unused identifiers. */
-class PotentiallyUnusedCollector extends NodeVisitor {
-  readonly nodes: Node[] = [];
-  private readonly legacyDecorators: boolean;
-
-  constructor(legacyDecorators: boolean) {
-    super();
-    this.legacyDecorators = legacyDecorators;
-  }
-
-  visitNode(node: Node): boolean {
-    // The body of a `with` statement isn't checked.
-    if (node.kind === SyntaxKind.WithStatement) this.visitNode(getExpression(node)!);
-    else if (!this.isUnchecked(node)) node.forEachChild(this);
-    if (isPotentiallyUnusedContainer(node)) this.nodes.push(node);
-    return false;
-  }
-
-  /**
-   * Whether the checker skips the children of `node`: a decorator of a declaration that can't be decorated
-   * is reported as an error and not checked further. (The expression of a `return` outside a function
-   * body, or in a class static block, is still checked.)
-   */
-  private isUnchecked(node: Node): boolean {
-    if (node.kind !== SyntaxKind.Decorator) return false;
-    const declaration = node.parent!;
-    return !nodeCanBeDecorated(this.legacyDecorators, declaration, declaration.parent, declaration.parent?.parent);
-  }
-}
-
-function isPotentiallyUnusedContainer(node: Node): boolean {
-  switch (node.kind) {
-    case SyntaxKind.SourceFile:
-      return isExternalOrCommonJSModule(node as SourceFile);
-    case SyntaxKind.Block:
-    case SyntaxKind.CaseBlock:
-    case SyntaxKind.ForStatement:
-    case SyntaxKind.ForInStatement:
-    case SyntaxKind.ForOfStatement:
-    case SyntaxKind.ClassStaticBlockDeclaration: {
-      const locals = getLocals(node);
-      return locals !== undefined && locals.size !== 0;
+/**
+ * Whether the checker skips code around `node`: the body of a `with` statement, and a decorator of a declaration
+ * that can't be decorated, which is an error of its own. (The expression of a `return` outside a function body,
+ * or in a class static block, is still checked.)
+ */
+function isInUncheckedCode(c: Checker, node: Node): boolean {
+  let child = node;
+  let parent = node.parent;
+  while (parent !== undefined) {
+    if (parent.kind === SyntaxKind.WithStatement) {
+      if (getExpression(parent) !== child) return true;
+    } else if (parent.kind === SyntaxKind.Decorator) {
+      const declaration = parent.parent!;
+      if (!nodeCanBeDecorated(c.legacyDecorators, declaration, declaration.parent, declaration.parent?.parent))
+        return true;
     }
-    case SyntaxKind.ModuleDeclaration:
-      return getBody(node) !== undefined && !isGlobalScopeAugmentation(node);
-    case SyntaxKind.TypeAliasDeclaration:
-    case SyntaxKind.JSTypeAliasDeclaration: {
-      const type = (node as TypeAliasDeclaration).type;
-      return type === undefined || type.kind !== SyntaxKind.IntrinsicKeyword;
-    }
-    case SyntaxKind.ClassDeclaration:
-    case SyntaxKind.ClassExpression:
-    case SyntaxKind.InterfaceDeclaration:
-    case SyntaxKind.InferType:
-    case SyntaxKind.Constructor:
-    case SyntaxKind.FunctionExpression:
-    case SyntaxKind.FunctionDeclaration:
-    case SyntaxKind.ArrowFunction:
-    case SyntaxKind.MethodDeclaration:
-    case SyntaxKind.GetAccessor:
-    case SyntaxKind.SetAccessor:
-    case SyntaxKind.MethodSignature:
-    case SyntaxKind.CallSignature:
-    case SyntaxKind.ConstructSignature:
-    case SyntaxKind.FunctionType:
-    case SyntaxKind.ConstructorType:
-      return true;
+    child = parent;
+    parent = parent.parent;
   }
   return false;
 }
@@ -318,7 +268,6 @@ function checkUnusedIdentifiersOfNode(c: Checker, node: Node): void {
       checkUnusedClassMembers(c, node);
       checkUnusedTypeParameters(c, node);
       return;
-    case SyntaxKind.SourceFile:
     case SyntaxKind.ModuleDeclaration:
     case SyntaxKind.Block:
     case SyntaxKind.CaseBlock:

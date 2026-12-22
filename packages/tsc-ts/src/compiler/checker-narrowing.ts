@@ -14,6 +14,7 @@ import {
   type PrefixUnaryExpression,
   type PropertyAccessExpression,
   type QualifiedName,
+  type SourceFile,
   type SwitchStatement,
   type ShorthandPropertyAssignment,
   getExpression,
@@ -24,7 +25,6 @@ import {
   ExportSpecifier,
   ModifierFlags,
   NodeFlags,
-  NodeVisitor,
   getArguments,
   getDotDotDotToken,
   getParameters,
@@ -129,7 +129,7 @@ import {
 import { instantiateType, isNodeDescendantOf } from './instantiation.js';
 import { IterationUse, checkIteratedTypeOrElementType } from './checker-iteration.js';
 import { checkSuperExpression } from './checker-super.js';
-import { getSymbolNameForPrivateIdentifier } from './binder.js';
+import { getSymbolNameForPrivateIdentifier, isUnmarkedAssignmentScope } from './binder.js';
 import {
   getTemplateTypeFromMappedType,
   isNoInferType,
@@ -3724,6 +3724,7 @@ function ensureAssignmentsMarked(c: Checker, symbol: Symbol): void {
   if ((links.flags & NodeCheckFlags.AssignmentsMarked) !== 0) return;
   links.flags |= NodeCheckFlags.AssignmentsMarked;
   // An enclosing function already marked everything inside it.
+  let root = parent;
   let outer = parent.parent;
   while (outer !== undefined) {
     if (
@@ -3731,65 +3732,77 @@ function ensureAssignmentsMarked(c: Checker, symbol: Symbol): void {
       ((c.existingNodeLinks(outer)?.flags ?? 0) & NodeCheckFlags.AssignmentsMarked) !== 0
     )
       return;
+    root = outer;
     outer = outer.parent;
   }
-  c.assignmentMarker.visitNode(parent);
+  markAssignments(c, root as SourceFile, parent);
 }
 
 const maxAssignmentPos = 2147483647;
 
-/** Records the last assignment position of parameters and mutable locals in one walk. */
-export class AssignmentMarker extends NodeVisitor {
-  readonly c: Checker;
-
-  constructor(c: Checker) {
-    super();
-    this.c = c;
+/**
+ * Records the last assignment position of the parameters and mutable locals `container`, a function or the file,
+ * assigns to. An assignment in a type below it, or in the declaration of one, doesn't count.
+ */
+function markAssignments(c: Checker, file: SourceFile, container: Node): void {
+  const targets = file.assignmentTargets;
+  if (targets.length === 0) return;
+  const inType = file.hasAssignmentInType;
+  if (inType && isUnmarkedAssignmentScope(container)) return;
+  const start = container.pos;
+  const end = container.end;
+  let low = 0;
+  let high = targets.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (targets[middle]!.pos < start) low = middle + 1;
+    else high = middle;
   }
-
-  visitNode(node: Node): boolean {
-    const c = this.c;
-    switch (node.kind) {
-      case SyntaxKind.Identifier: {
-        const kind = getAssignmentTargetKind(node);
-        if (kind === AssignmentKind.None) return false;
-        const symbol = getResolvedSymbol(c, node);
-        if (!isParameterOrMutableLocalVariable(c, symbol)) return false;
-        const links = c.symbolLinks(symbol);
-        if (links.lastAssignmentPos !== maxAssignmentPos) {
-          const referencing = findFunctionOrSourceFile(node);
-          const declaring = findFunctionOrSourceFile(symbol.valueDeclaration);
-          links.lastAssignmentPos =
-            referencing === declaring ? extendAssignmentPosition(node, symbol.valueDeclaration!) : maxAssignmentPos;
-        }
-        if (kind === AssignmentKind.Definite) links.hasDefiniteAssignment = true;
-        return false;
-      }
-      case SyntaxKind.ExportSpecifier: {
-        const specifier = node as ExportSpecifier;
-        const declaration = specifier.parent!.parent as ExportDeclaration;
-        const name = specifier.propertyName ?? specifier.name;
-        if (
-          !specifier.isTypeOnly &&
-          !declaration.isTypeOnly &&
-          declaration.moduleSpecifier === undefined &&
-          name.kind !== SyntaxKind.StringLiteral
-        ) {
-          const symbol = resolveEntityName(c, name, SymbolFlags.Value, true, true, undefined);
-          if (symbol !== undefined && isParameterOrMutableLocalVariable(c, symbol))
-            c.symbolLinks(symbol).lastAssignmentPos = maxAssignmentPos;
-        }
-        return false;
-      }
-      case SyntaxKind.InterfaceDeclaration:
-      case SyntaxKind.TypeAliasDeclaration:
-      case SyntaxKind.JSTypeAliasDeclaration:
-      case SyntaxKind.EnumDeclaration:
-        return false;
-    }
-    if (node.kind >= SyntaxKind.FirstTypeNode && node.kind <= SyntaxKind.LastTypeNode) return false;
-    return node.forEachChild(this);
+  for (let i = low; i < targets.length; i++) {
+    const node = targets[i]!;
+    if (node.pos >= end) return;
+    if (inType && isInUnmarkedAssignmentScope(node, container)) continue;
+    if (node.kind === SyntaxKind.Identifier) markAssignment(c, node);
+    else markExportSpecifier(c, node as ExportSpecifier);
   }
+}
+
+function isInUnmarkedAssignmentScope(node: Node, container: Node): boolean {
+  let outer = node.parent!;
+  while (outer !== container) {
+    if (isUnmarkedAssignmentScope(outer)) return true;
+    outer = outer.parent!;
+  }
+  return false;
+}
+
+function markAssignment(c: Checker, node: Node): void {
+  const symbol = getResolvedSymbol(c, node);
+  if (!isParameterOrMutableLocalVariable(c, symbol)) return;
+  const links = c.symbolLinks(symbol);
+  if (links.lastAssignmentPos !== maxAssignmentPos) {
+    const referencing = findFunctionOrSourceFile(node);
+    const declaring = findFunctionOrSourceFile(symbol.valueDeclaration);
+    links.lastAssignmentPos =
+      referencing === declaring ? extendAssignmentPosition(node, symbol.valueDeclaration!) : maxAssignmentPos;
+  }
+  if (getAssignmentTargetKind(node) === AssignmentKind.Definite) links.hasDefiniteAssignment = true;
+}
+
+/** An exported variable can be assigned to until the module ends. */
+function markExportSpecifier(c: Checker, specifier: ExportSpecifier): void {
+  const declaration = specifier.parent!.parent as ExportDeclaration;
+  const name = specifier.propertyName ?? specifier.name;
+  if (
+    specifier.isTypeOnly ||
+    declaration.isTypeOnly ||
+    declaration.moduleSpecifier !== undefined ||
+    name.kind === SyntaxKind.StringLiteral
+  )
+    return;
+  const symbol = resolveEntityName(c, name, SymbolFlags.Value, true, true, undefined);
+  if (symbol !== undefined && isParameterOrMutableLocalVariable(c, symbol))
+    c.symbolLinks(symbol).lastAssignmentPos = maxAssignmentPos;
 }
 
 function extendAssignmentPosition(nodeIn: Node, declaration: Node): number {

@@ -133,7 +133,6 @@ import { TypeNodeVisitor, checkSourceFile, produceDeferredDiagnostics } from './
 import { checkObjectLiteralDeprecations } from './checker-deprecation.js';
 import { InferenceCaches } from './checker-inference.js';
 import {
-  AssignmentMarker,
   type FlowLoopInfo,
   type FlowMemoEntry,
   type FlowState,
@@ -909,7 +908,6 @@ export class Checker implements TypeChecking {
   lastFlowNodeReachable = false;
   /** Symbols whose explicit type is being found, for flow analysis of self-referential `for...of`. */
   readonly resolvingExplicitTypeOfSymbol = new Set<Symbol>();
-  readonly assignmentMarker: AssignmentMarker;
   readonly primitiveTypeAliasSuggestions = new Map<string, Symbol>();
 
   /** Renamed binding elements in parameters of bodiless signatures, checked for use with their file. */
@@ -1047,7 +1045,6 @@ export class Checker implements TypeChecking {
     this.resolver = new CheckerNameResolver(this);
     this.suggestionResolver = new SuggestionNameResolver(this);
     this.typeNodeVisitor = new TypeNodeVisitor(this);
-    this.assignmentMarker = new AssignmentMarker(this);
 
     this.anyType = this.newIntrinsicType(TypeFlags.Any, 'any', ObjectFlags.None);
     this.autoType = this.newIntrinsicType(TypeFlags.Any, 'any', ObjectFlags.NonInferrableType);
